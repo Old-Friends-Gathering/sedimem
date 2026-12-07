@@ -28,7 +28,7 @@
 常用命令：
 
 ```bash
-# 全部 p1b 测试（249 条：22 条 r2 保护测试 + 227 条真实现测试）
+# 全部 p1b 测试（250 条：22 条 r2 保护测试 + 228 条真实现测试）
 node --test pilot/p1b/tests/*.test.mjs
 
 # 参考集重跑（gate 口径，产物进 gitignored out/）

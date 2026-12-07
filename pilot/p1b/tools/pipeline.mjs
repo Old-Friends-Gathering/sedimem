@@ -104,6 +104,7 @@ export function createPipeline({
   sourceScope = null,
   policy = {},
   clock = () => new Date().toISOString(),
+  testHooks = false,
 } = {}) {
   const cfg = { maxCasRefresh: 2, quotaExceeded: false, allowCallerObjection: false, allowReplayObjection: false, ...policy };
 
@@ -668,7 +669,7 @@ export function createPipeline({
     return versionOk && revOk && hashOk;
   }
 
-  return {
+  const api = {
     ingest,
     get,
     decide,
@@ -690,25 +691,6 @@ export function createPipeline({
     },
     clearAuditPending: (opId) => {
       auditPending.delete(opId);
-    },
-    // 仅测试与回放的种子数据：不经决策矩阵；生产写入必须走 ingest → decide → commit
-    seedTruthRecord: ({ claim, scope, assertion = null }) => {
-      truthRevision += 1;
-      const record = {
-        recordId: `tr-${truthRevision}`,
-        opId: `seed-${truthRevision}`,
-        candidateId: null,
-        key: `${scope}\u0000${assertion?.subject ?? ''}\u0000${assertion?.predicate ?? ''}\u0000${assertion?.value ?? ''}\u0000${normalizeClaim(claim)}`,
-        revision: truthRevision,
-        claim,
-        scope,
-        assertion,
-        relations: [],
-        trust: 'T2',
-        committedAt: clock(),
-      };
-      truth.push(record);
-      return record;
     },
     revokeEpoch: (epoch) => {
       revoked.add(epoch);
@@ -744,4 +726,27 @@ export function createPipeline({
     },
     auditLog: () => audit.slice(),
   };
+
+  // 仅测试的种子数据：不经决策矩阵。默认不挂载——写真相层的唯一入口是 commit（ingest → decide → commit）
+  if (testHooks) {
+    api.seedTruthRecord = ({ claim, scope, assertion = null }) => {
+      truthRevision += 1;
+      const record = {
+        recordId: `tr-${truthRevision}`,
+        opId: `seed-${truthRevision}`,
+        candidateId: null,
+        key: `${scope}\u0000${assertion?.subject ?? ''}\u0000${assertion?.predicate ?? ''}\u0000${assertion?.value ?? ''}\u0000${normalizeClaim(claim)}`,
+        revision: truthRevision,
+        claim,
+        scope,
+        assertion,
+        relations: [],
+        trust: 'T2',
+        committedAt: clock(),
+      };
+      truth.push(record);
+      return record;
+    };
+  }
+  return api;
 }

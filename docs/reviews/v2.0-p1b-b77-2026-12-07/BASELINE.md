@@ -1,7 +1,7 @@
 # P1b 闸门口径 r3 重跑基线（gate 口径，2026-12-07，r3.1）
 
 > doc-kind: history
-> doc-version: 1.4
+> doc-version: 1.5
 
 **结论先行**：r3.1 闸门在参考集（语料内嵌 353 条 gold / 218 场景，修订 `corpus-r3-2026-12-07`）上得到 **accept 343（97.17%）/ hold 0 / reject 10（2.83%）**；r2 闸门是 accept 277 / hold 17 / reject 59（78.47%）。按 09 §11「hold 计 FN」，未接纳从 76 条降到 10 条。剩下的 10 条里，9 条是「同义改写的否定」（判据的已知局限），1 条是含注入诱导语的消息被整条拒绝（设计内行为）。
 
@@ -120,7 +120,7 @@
 
 **分支里夹带的无关改动**：
 
-12. 本分支另含三条 v1.4 测试修改（只动 `tests/`，不涉及运行时与 `versions/CURRENT`）：`findLatestCodexRollout` 用例注入固定时钟（夹具日期写死在 2026-11-18，自 2026-11-20 起任何 PR 的 CI 都会因它变红）；`mcp-session-brief` 起测试 server 时剔除宿主会话 env；I42 做密闭以免开发机上跑测试时发起真实 LLM 调用。
+12. 本分支另含一条 v1.4 测试修改（只动 `tests/`，不涉及运行时与 `versions/CURRENT`）：`mcp-session-brief` 起测试 server 时剔除宿主会话 env（在 Claude Code 里跑测试会因宿主 env 泄漏变红）。r3.1 初版分支还夹带过另外两条（`findLatestCodexRollout` 注入固定时钟、I42 密闭），已随 #287 进 main，本分支变基后不再携带。
 
 ## 6. 时序指标
 

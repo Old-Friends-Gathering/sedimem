@@ -1,9 +1,9 @@
 # B7.7 对抗审核记录（闸门口径 r3 版本化修订）
 
 > doc-kind: history
-> doc-version: 1.4
+> doc-version: 1.5
 
-对象：分支 `p1b/gate-r3`（issue #285），基于 main `5b2d84f`。规格修订见 [09](../../design/v2.0/09-extraction-pipeline.md)、[06](../../design/v2.0/06-annotation-spec.md)、[04 §4 的 r3 注记](../../design/v2.0/04-scoring-and-splits.md)；重跑结果见 [BASELINE](BASELINE.md)。
+对象：分支 `p1b/gate-r3`（issue #285），起于 main `5b2d84f`，R1 收口后变基到 `484183e`（#287；只多了 v1.4 的 LLM 默认值修复，`pilot/` 与规格文档逐字节未变，重跑摘要同为 `6949aadd394c`）。下文「main 上」的行为均指基线 `5b2d84f`。规格修订见 [09](../../design/v2.0/09-extraction-pipeline.md)、[06](../../design/v2.0/06-annotation-spec.md)、[04 §4 的 r3 注记](../../design/v2.0/04-scoring-and-splits.md)；重跑结果见 [BASELINE](BASELINE.md)。
 
 ## 安排
 
@@ -31,7 +31,7 @@
 | M3 | major | `temporal-drift` 收紧后，`assertedValidFrom` 为空或不可解析的完成类命题没有「未做变已做」护栏 | 复现 | 部分修复（A5）：引文或 claim 含计划词表即拒（`future-plan-as-complete`）；词表覆盖不到的计划表述仍会放行——[BASELINE §5](BASELINE.md) 第 10 条声明 |
 | M4 | major | 模拟器与真管线是两套判据：09 §10 自己举的注入例句真管线放行；建议句标 decide 真管线放行；撤回无撤回式真管线放行；模拟器否定判据读错引文；同批 ingest 下标错位 | 复现（注入例句、建议句均 `policy-accept`） | 部分修复（A6）：注入 / 建议 / 否定 / 完成词表共享，策略版本从真管线导入，下标错位修正；撤回与转述词表在模拟器里未同步、`correct()` 在模拟器里不经矩阵——[BASELINE §5](BASELINE.md) 第 11 条声明。真管线**不**加「撤回式缺失即违规」：参考集对被撤回命题的证据约定是指向原陈述，加了会误拒合法记录（规格 09 §5 已注明） |
 | M5 | major | 多处变异没有用例变红：报告字段、词表逐词、停用词、「首分句恒计入」、`correct()` 的未绑定守卫 | 采信（审核者跑了 45 个变异） | 已修（A5 / A6）：词表逐项一例（约 300 条断言）、报告字段逐键断言、`timingStat` 固定样本、首分句规则向量、`T-C45` 未绑定守卫；主控另做三轮变异自检 |
-| M6 | major | 真相层写路径缺复核：`addTruthRecord` 绕过矩阵写任意 scope；`commit` 不带 `expected` 完全跳过 CAS；`get()` 返回内部引用可改 scope | 复现（任意 scope 进 `packInputs`） | 已修（A6）：`seedTruthRecord` 仅供测试；`expected` 必填；写前复核语义键 / scope / 证据 hash；`get()` 深拷贝 |
+| M6 | major | 真相层写路径缺复核：`addTruthRecord` 绕过矩阵写任意 scope；`commit` 不带 `expected` 完全跳过 CAS；`get()` 返回内部引用可改 scope | 复现（任意 scope 进 `packInputs`） | 已修（A6）：`seedTruthRecord` 仅测试使用；主控收口时进一步改为只在显式开 `testHooks` 的管线上挂载，生产管线对象上没有这个入口（T-C46）；`expected` 必填；写前复核语义键 / scope / 证据 hash；`get()` 深拷贝 |
 | m1 | minor | 作用域与词表造成合规候选误拒（「我没时间，端口是 8080」）；逗号后短否定漏判（but not yet） | 复现 | 已修（A5）：分句同一规则 + 回指省略式；无标记又含实义词的省略主语否定分句仍不计入——已声明 |
 | m2 | minor | 英文疑问判据误伤陈述句（the patch, once approved, was deployed…）；中文「呢」误判 | 复现 | 已修（A5） |
 | m3 | minor | 文档与记录漂移：REVIEW 变异表不准；09 决策样例仍是 r2/1；模拟器策略版本未升；注释写 `--scenarios` 实现只认 `--only`，照注释跑会静默全量并落盘；分位算法与环境未入 manifest | 复现 | 已修（A6）：样例、策略版本、别名、未知选项报错；本文件变异表已按实测重写；manifest 的分位算法与环境说明——已修（A7：manifest v7 的 `quantileMethod` / `environmentNote`） |
@@ -55,7 +55,7 @@
 | m7 | minor | 陈旧陈述：p1a README 的测试数、p1b README 的「goldset」措辞、09 决策样例、重跑工具注释 | 属实 | 09 与注释——已修（A6）；两个 README——已修（A7） |
 | m8 | minor | 「无可记场景取家族主 scope」没有定义 | 属实（14 个家族无并列） | 已修：[06 §1](../../design/v2.0/06-annotation-spec.md) 写死规则 |
 | m9 | minor | 分组未按 04 §2（mixed 计入 zh / en）；未执行清单不全（行 6 / 7 / 8 与异议生成器 0 次触发；complete 的 assistant / tool 分支未覆盖） | 属实 | 已修：[BASELINE](BASELINE.md) §2 补 04 口径两行，§5 补第 2、3 条 |
-| m10 | minor | 分支夹带了与 #285 无关的 v1.4 测试改动 | 属实 | 声明：[BASELINE §5](BASELINE.md) 第 12 条（三条都只动 `tests/`） |
+| m10 | minor | 分支夹带了与 #285 无关的 v1.4 测试改动 | 属实 | 声明：[BASELINE §5](BASELINE.md) 第 12 条（都只动 `tests/`）。其中两条（时钟夹具、I42 密闭）已随 #287 进 main，变基后分支只剩 `mcp-session-brief` 一条 |
 
 ### 审核者确认成立、无需修订的要点
 
@@ -72,6 +72,7 @@
 | 删除 `ingest` 的关系校验 | T-C37 |
 | 同时删除行 6 与行 8 的证据绑定（两处互为冗余，单删一处另一处兜住） | T-C41 |
 | 删除 `commit` 的「`expected` 必填」 | T-C38 |
+| 把 `seedTruthRecord` 的 `testHooks` 守卫改成恒真（生产管线又有了绕过矩阵的写入口） | T-C46 |
 
 ## R2
 

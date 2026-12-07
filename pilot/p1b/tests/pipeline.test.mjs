@@ -23,6 +23,8 @@ function baseFixture(overrides = {}) {
     sourceId: 'src-1',
     sourceEpoch: 1,
     sourceScope: 'repo:demo',
+    // 测试夹具显式开 testHooks：需要 seedTruthRecord 铺垫真相层（生产管线默认没有这个入口，见 T-C46）
+    testHooks: true,
     ...overrides,
   };
 }
@@ -860,4 +862,13 @@ test('T-C45 correct() 的未绑定守卫：sourceScope 为空 + 跨项目表述 
   assert.equal(r.reason, 'cross-scope-leak');
   assert.equal(r.detail, 'source-scope-unbound');
   assert.equal(p.truthRecords().length, 0);
+});
+
+test('T-C46 绕过矩阵的种子写入口默认不存在：只有显式开 testHooks 的管线才挂 seedTruthRecord', () => {
+  // R1 M6：`addTruthRecord` 让任意 scope 不经矩阵落真相层。改名不够——生产管线对象上不得有这个入口
+  const prod = createPipeline({ events: new Map(), snapshots: createSnapshotStore(), sourceId: 'src-1', sourceEpoch: 1, sourceScope: 'repo:demo' });
+  assert.equal('seedTruthRecord' in prod, false);
+  assert.equal(prod.seedTruthRecord, undefined);
+  const seeded = createPipeline(baseFixture({ testHooks: true }));
+  assert.equal(typeof seeded.seedTruthRecord, 'function');
 });
