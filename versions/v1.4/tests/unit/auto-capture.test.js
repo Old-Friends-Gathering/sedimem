@@ -36,6 +36,9 @@ function makeFixture() {
   const txFile = path.join(sessionsRoot, slug, 'sess-1', 'session.v4.jsonl.zstd');
   mkdirSync(path.dirname(txFile), { recursive: true });
   writeFileSync(txFile, 'x'.repeat(2000));
+  // B10：转录 mtime 对齐夹具 clock（1_000_000）——cwd 兜底时限（[now-90s, now+1h]）按同一时钟域判定
+  const fixedWhen = new Date(1_000_000);
+  utimesSync(txFile, fixedWhen, fixedWhen);
   // 账本目录已存在（挂车捕获只维护已有账本）：segments.jsonl 是账本存在标记之一
   mkdirSync(path.join(memoHome, 'sessions', '20261114-2222-fix'), { recursive: true });
   writeFileSync(path.join(memoHome, 'sessions', '20261114-2222-fix', 'segments.jsonl'), '');
@@ -88,6 +91,7 @@ test('maybeAutoCapture: 增长低于阈值且间隔未到 → below-threshold', 
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
   writeFileSync(f.txFile, 'x'.repeat(2100)); // 增长 100 < 阈值 captureTokens(1000)×bytesPerToken(1)
+  utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟（时限判定同一时钟域）
   const clock2 = { nowMs: () => 1_000_000 + 6_000 }; // 过 cooldown(5s) 但未到 interval(60s)
   const r = await maybeAutoCapture({ ...f.base, clock: clock2 });
   assert.equal(r.ran, false);
@@ -102,6 +106,7 @@ test('maybeAutoCapture: 增长小但间隔已到 → 不再按 interval 兜底�
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
   writeFileSync(f.txFile, 'x'.repeat(2100));
+  utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟
   const clock2 = { nowMs: () => 1_000_000 + 61_000 };
   const r = await maybeAutoCapture({ ...f.base, clock: clock2 });
   assert.equal(r.ran, false);
@@ -116,6 +121,7 @@ test('maybeAutoCapture: 增长达阈值 → 立即捕获（不等间隔，过 co
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
   writeFileSync(f.txFile, 'x'.repeat(6000)); // 增长 4000 ≥ 阈值 1000
+  utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟
   const clock2 = { nowMs: () => 1_000_000 + 6_000 }; // 过 cooldown(5s)
   const r = await maybeAutoCapture({ ...f.base, clock: clock2 });
   assert.equal(r.ran, true);
@@ -130,6 +136,7 @@ test('maybeAutoCapture: 冷却期内 → cooldown；force 绕过', async () => {
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
   writeFileSync(f.txFile, 'x'.repeat(8000));
+  utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟
   const r = await maybeAutoCapture(f.base); // 距上次成功 < cooldownMs(5s)
   assert.equal(r.ran, false);
   assert.equal(r.reason, 'cooldown');
@@ -322,6 +329,7 @@ test('maybeAutoCapture: llmPort 未 ready → 不透传（captureTask 内部回�
 // —— 未知宿主兜底链的末位：DSH cwd slug（docs/06 绑定顺序 ③，v1.4.x 起就有，不得被 cwd 兜底改写删掉）——
 // 与 Codex / Claude / agy 兜底同受两道限制：mtime 必须在 now - cwdFallbackMaxAgeMs 之后；猜测不登记。
 const NOW_MS = 1_000_000; // makeFixture 的 clock 固定值
+const CWD_B10 = '/tmp/sedimem-b10-fixture-project';
 
 function hermeticRoots(f) {
   const empty = mkdtempSync(path.join(tmpdir(), 'sedimem-autocap-empty-'));
@@ -358,5 +366,139 @@ test('兜底链末位：DSH 转录超过时限（now - cwdFallbackMaxAgeMs - 1�
   assert.deepEqual(hostIds(f), []);
   rmSync(f.memoHome, { recursive: true, force: true });
   rmSync(f.cwd, { recursive: true, force: true });
+});
+
+// ── B10：cwd 兜底时限扩到全部无会话 id 的路径（周期扫描 / 收官捕获），并加上界 ──
+const B10_NOW = 10_000_000; // maybeAutoCapture 的注入 now（毫秒）
+
+/** 无 meta（无绑定 id）的账本夹具：模拟周期扫描（watcher → maybeAutoCapture 不带 sessionId）。 */
+function b10Fixture(mtimeMs) {
+  const memoHome = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-ac-'));
+  const cwd = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-cwd-'));
+  const sessionsRoot = path.join(memoHome, 'dsh-sessions');
+  const slug = cwdToSessionSlug(cwd);
+  const txFile = path.join(sessionsRoot, slug, 'sess-1', 'session.v4.jsonl.zstd');
+  mkdirSync(path.dirname(txFile), { recursive: true });
+  writeFileSync(txFile, 'x'.repeat(3000));
+  mkdirSync(path.join(memoHome, 'sessions', '20261114-2222-fix'), { recursive: true });
+  writeFileSync(path.join(memoHome, 'sessions', '20261114-2222-fix', 'segments.jsonl'), '');
+  const when = new Date(mtimeMs);
+  utimesSync(txFile, when, when);
+  const calls = [];
+  const captureTaskImpl = async (args) => {
+    calls.push(args);
+    return { created: 1, skipped: 0, segments: [{ source: { kind: 'dsh', sessionId: 'sess-1' } }] };
+  };
+  return {
+    memoHome, cwd, sessionsRoot, txFile, calls,
+    base: { memoHome, taskId: '20261114-2222-fix', cwd, sessionsRoot, policy: BASE_POLICY, clock: { nowMs: () => B10_NOW }, captureTaskImpl, now: B10_NOW },
+  };
+}
+
+test('B10 周期扫描：无绑定会话 + 刚写入的 DSH 转录 → 照常捕获', async () => {
+  const f = b10Fixture(B10_NOW - 1000);
+  const r = await maybeAutoCapture(f.base); // 不带 sessionId（watcher 的调用形态）
+  assert.equal(r.ran, true, `应捕获：${JSON.stringify(r)}`);
+  assert.equal(f.calls.length, 1);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('B10 周期扫描：无绑定会话 + 91 秒前的转录 → cwd-fallback-stale 不捕获（旧实现无时限，删时限此用例必红）', async () => {
+  const f = b10Fixture(B10_NOW - 91_000);
+  const r = await maybeAutoCapture(f.base);
+  assert.deepEqual([r.ran, r.reason], [false, 'cwd-fallback-stale'], `实际 ${JSON.stringify(r)}`);
+  assert.equal(f.calls.length, 0);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('B10 收官捕获：有绑定 id、转录 3 小时没动 → 照常捕获（按 id 定位的路径不受时限约束）', async () => {
+  const f = b10Fixture(B10_NOW - 3 * 3_600_000);
+  const { bindSession } = await import('../../src/session/ledger.js');
+  bindSession({ memoHome: f.memoHome, taskId: '20261114-2222-fix', hostSessionId: 'sess-1' });
+  const r = await maybeAutoCapture({ ...f.base, force: true, captureOnClose: true });
+  assert.equal(r.ran, true, `绑定 id 的收官捕获不受时限：${JSON.stringify(r)}`);
+  assert.equal(f.calls.length, 1);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('B10 收官捕获：无 id + 91 秒前的转录 → cwd-fallback-stale（收官捕获不再豁免）', async () => {
+  const f = b10Fixture(B10_NOW - 91_000);
+  const r = await maybeAutoCapture({ ...f.base, force: true, captureOnClose: true });
+  assert.deepEqual([r.ran, r.reason], [false, 'cwd-fallback-stale']);
+  assert.equal(f.calls.length, 0);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('B10 上界：Codex rollout mtime 未来 6 小时 → 挂车与周期扫描都不捕；未来 30 分钟 → 可捕（删上界此用例必红）', async () => {
+  const t = new Date(B10_NOW);
+  const yyyy = String(t.getFullYear());
+  const mm = String(t.getMonth() + 1).padStart(2, '0');
+  const dd = String(t.getDate()).padStart(2, '0');
+  const codexSid = '44444444-4444-4444-8444-444444444444';
+  const build = (mtimeMs) => {
+    const memoHome = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-codex-'));
+    const codexRoot = path.join(memoHome, 'codex');
+    const codexFile = path.join(codexRoot, yyyy, mm, dd, `rollout-x-${codexSid}.jsonl`);
+    mkdirSync(path.dirname(codexFile), { recursive: true });
+    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(B10_NOW).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD_B10 } })}\n`);
+    const when = new Date(mtimeMs);
+    utimesSync(codexFile, when, when);
+    mkdirSync(path.join(memoHome, 'sessions', '20261114-2222-fix'), { recursive: true });
+    writeFileSync(path.join(memoHome, 'sessions', '20261114-2222-fix', 'segments.jsonl'), '');
+    const calls = [];
+    const captureTaskImpl = async (args) => {
+      calls.push(args);
+      return { created: 1, skipped: 0, segments: [{ source: { kind: args.sourceKind, sessionId: args.sessionId } }] };
+    };
+    return {
+      memoHome, codexRoot, codexFile, calls,
+      base: {
+        memoHome, taskId: '20261114-2222-fix', cwd: CWD_B10, sessionsRoot: path.join(memoHome, 'absent-dsh'),
+        codexRoot, claudeRoot: path.join(memoHome, 'absent-claude'), agyRoot: path.join(memoHome, 'absent-agy'),
+        agySummariesDb: path.join(memoHome, 'absent-summaries.db'),
+        policy: BASE_POLICY, clock: { nowMs: () => B10_NOW }, captureTaskImpl, now: B10_NOW, env: {},
+      },
+    };
+  };
+  // 挂车路径：未来 6h → null（fresh 的未来上界）；未来 30min → 捕获 codex
+  const f6 = build(B10_NOW + 6 * 3_600_000);
+  const p6 = await postToolAutoCapture({ state: { scope: 'session:20261114-2222-fix', cwd: CWD_B10 }, toolName: 'memory_write', overrides: f6.base });
+  assert.equal(p6, null, `未来 6h 的 rollout 不得被挂车捕获：${JSON.stringify(p6)}`);
+  assert.equal(f6.calls.length, 0);
+  const f30 = build(B10_NOW + 30 * 60_000);
+  const p30 = await postToolAutoCapture({ state: { scope: 'session:20261114-2222-fix', cwd: CWD_B10 }, toolName: 'memory_write', overrides: f30.base });
+  assert.equal(p30?.ran, true, `未来 30min（抖动余量内）应可捕：${JSON.stringify(p30)}`);
+  assert.equal(f30.calls[0].sourceKind, 'codex');
+  // 周期扫描路径：未来 6h → cwd-fallback-stale（maybeAutoCapture 的时限含上界）
+  const w6 = build(B10_NOW + 6 * 3_600_000);
+  const r6 = await maybeAutoCapture(w6.base);
+  assert.deepEqual([r6.ran, r6.reason], [false, 'cwd-fallback-stale'], `实际 ${JSON.stringify(r6)}`);
+  assert.equal(w6.calls.length, 0);
+  for (const f of [f6, f30, w6]) rmSync(f.memoHome, { recursive: true, force: true });
+});
+
+test('B10 上界：DSH 转录 mtime 未来 6 小时 → 挂车兜底与周期扫描都不捕（时钟回拨形态）', async () => {
+  const f = b10Fixture(B10_NOW + 6 * 3_600_000);
+  const empty = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-dsh-empty-'));
+  const p = await postToolAutoCapture({
+    state: { scope: 'session:20261114-2222-fix', cwd: f.cwd }, toolName: 'memory_write',
+    overrides: {
+      ...f.base,
+      env: {},
+      codexRoot: path.join(empty, 'codex'), claudeRoot: path.join(empty, 'claude'),
+      agyRoot: path.join(empty, 'agy'), agySummariesDb: path.join(empty, 'agy.sqlite'),
+    },
+  });
+  assert.equal(p, null, `未来 6h 的 DSH 转录不得被挂车兜底捕获：${JSON.stringify(p)}`);
+  assert.equal(f.calls.length, 0);
+  const r = await maybeAutoCapture(f.base);
+  assert.deepEqual([r.ran, r.reason], [false, 'cwd-fallback-stale']);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+  rmSync(empty, { recursive: true, force: true });
 });
 

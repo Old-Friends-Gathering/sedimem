@@ -623,11 +623,13 @@ test('B7③ 嵌套宿主（DSH_SESSION_ID + CLAUDECODE/CLAUDE_CODE_SESSION_ID）
       overrides: {
         ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
         env: { DSH_SESSION_ID: 'dsh-outer', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: SID_A },
+        // B10：该 env 签名正反嵌套同形，二义走祖先消歧——注入「最近祖先是 claude」的正向嵌套链
+        ancestry: ['/bin/sh scripts/sedimem-run.sh mcp', 'node /usr/local/bin/claude'],
       },
     });
     assert.equal(r?.ran, true);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].sourceKind, 'claude', '嵌套宿主用最内层 Claude');
+    assert.equal(calls[0].sourceKind, 'claude', '嵌套宿主用最内层 Claude（祖先链消歧）');
     assert.equal(calls[0].claudeFile, claudeFile, '捕获的是 Claude 那份转录');
     assert.deepEqual(b7BoundIds(taskId), [SID_A], 'hostSessionIds 里只有内层 Claude 的 id');
   } finally {
@@ -646,6 +648,12 @@ test('B7④ 歧义宿主（DSH_SESSION_ID + ANTIGRAVITY_CONVERSATION_ID 并存�
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
     writeFileSync(claudeFile, '{}\n');
     utimesSync(claudeFile, new Date(now), new Date(now));
+    // B10（M5 夹具）：再放一份 90 秒内的同 cwd DSH 转录——歧义 fail-closed 那一行若被删，
+    // 歧义 env 落进 cwd 兜底时这份新鲜转录必须不被捕（0 次调用才是非空转的断言）
+    const dshFile = path.join(home, 'dsh', cwdToSessionSlug(CWD), 'dsh-outer', 'session.v4.jsonl.zstd');
+    mkdirSync(path.dirname(dshFile), { recursive: true });
+    writeFileSync(dshFile, 'z');
+    utimesSync(dshFile, new Date(now), new Date(now));
     b7Ledger(home, taskId);
     b7PresetRegistrationTarget(taskId);
     const calls = [];
@@ -655,11 +663,44 @@ test('B7④ 歧义宿主（DSH_SESSION_ID + ANTIGRAVITY_CONVERSATION_ID 并存�
       overrides: {
         ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
         env: { DSH_SESSION_ID: 'dsh-outer', ANTIGRAVITY_CONVERSATION_ID: 'agy-x' },
+        // B10：注入中性祖先链（不含命中宿主），消不了歧 → fail-closed，与运行环境无关
+        ancestry: ['/bin/sh scripts/sedimem-run.sh mcp', 'node versions/v1.4/src/mcp/server.js'],
       },
     });
     assert.equal(r, null, '歧义宿主 → 直接返回 null');
-    assert.equal(calls.length, 0);
+    assert.equal(calls.length, 0, '同 cwd 的新鲜 DSH / Claude 转录都不得被歧义 env 捕获');
     assert.deepEqual(b7BoundIds(taskId), [], 'hostSessionIds 为空');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B10·M5 歧义 fail-closed：歧义 env + 显式 overrides.sessionId 也返回 null、0 次调用（删掉 fail-closed 行此用例必红）', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-m5-'));
+  const taskId = 'task-b10-m5';
+  try {
+    const now = Date.now();
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: {
+        ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+        env: { DSH_SESSION_ID: 'dsh-outer', ANTIGRAVITY_CONVERSATION_ID: 'agy-x' },
+        ancestry: ['/bin/sh scripts/sedimem-run.sh mcp', 'node versions/v1.4/src/mcp/server.js'],
+        sessionId: SID_B, // 显式注入也救不了歧义 env：fail-closed 优先
+      },
+    });
+    assert.equal(r, null, '歧义宿主 + 显式 sessionId → 仍 fail-closed 返回 null');
+    assert.equal(calls.length, 0);
+    assert.deepEqual(b7BoundIds(taskId), [], '显式 id 也不得在歧义 env 下登记');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1031,6 +1072,82 @@ test('B8 claudeRecordToTurn：小写标签 / 中断标记 / isCompactSummary / r
   assert.equal(CLAUDE_HOST_INJECTED_RE.test('<Big-Tag>大写开头不算</Big-Tag>'), false);
 });
 
+test('B10·m1 成对 reminder 删完后剩余文本再跑宿主注入判据：reminder + 别的宿主标签 → null（与无 reminder 前缀的同一正文一致）', () => {
+  // B8 曾把「<system-reminder>a</system-reminder>\n<task-notification>…</task-notification」当成用户 turn
+  assert.equal(claudeRecordToTurn(userRec('<system-reminder>a</system-reminder>\n<task-notification>后台任务完成</task-notification>')), null);
+  assert.equal(claudeRecordToTurn(userRec('<system-reminder>x</system-reminder>\n<command-name>/clear</command-name>\n<command-message>clear</command-message>')), null);
+  assert.equal(claudeRecordToTurn(userRec('<system-reminder>x</system-reminder>\n[Request interrupted by user for tool use]')), null);
+  // 对照：没有 reminder 前缀的同一正文本来就是 null，两种形态必须一致
+  assert.equal(claudeRecordToTurn(userRec('<task-notification>后台任务完成</task-notification>')), null);
+  // 剩余文本是真实发言 → 照常成 turn（m1 不误伤）
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('<system-reminder>a</system-reminder>\n把端口改成 8081')),
+    { role: 'user', text: '把端口改成 8081', ts: W_TS },
+  );
+});
+
+test('B10·m3 长路径兜底扫描：首行是无 cwd 的 summary 标题行时取第一条带 cwd 的记录；坏行跳过', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-firstcwd-'));
+  try {
+    const now = Date.now();
+    const dir = path.join(home, 'hashed-suffix-dir'); // slug 目录不存在 → 走兜底扫描
+    mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, `${SID_A}.jsonl`);
+    writeFileSync(f, `${[
+      JSON.stringify({ type: 'summary', summary: '会话标题（无 cwd）' }),
+      'not-json-on-purpose',
+      JSON.stringify({ type: 'user', cwd: CWD, uuid: 'u-fc1', timestamp: W_TS, message: { role: 'user', content: '正文' } }),
+    ].join('\n')}\n`);
+    utimesSync(f, new Date(now - 60_000), new Date(now - 60_000));
+    assert.equal(
+      findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }),
+      f,
+      '首行 summary 无 cwd → 兜底扫描取第一条带 cwd 的记录命中',
+    );
+    // 对照：整份都没有 cwd → 扫描不命中
+    const g = path.join(home, 'no-cwd-anywhere', `${SID_B}.jsonl`);
+    mkdirSync(path.dirname(g), { recursive: true });
+    writeFileSync(g, `${JSON.stringify({ type: 'summary', summary: '也没有 cwd' })}\n${JSON.stringify({ type: 'user', timestamp: W_TS, message: { role: 'user', content: 'x' } })}\n`);
+    utimesSync(g, new Date(now), new Date(now));
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: '/tmp/another-place-b10', now }), null);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B10 generation 取法：首条 user/assistant+uuid 记录优先——文件头的 summary uuid 不再决定代际；只有 summary 带 uuid 时退回它', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-gen-'));
+  try {
+    // 文件头 summary 带 uuid，其后是带 uuid 的 user 记录 → generation 取 user 的（宿主在文件头
+    // 前插入非消息记录不应让整份账本被判改写而全量重捕）
+    const f = path.join(home, `${SID_A}.jsonl`);
+    writeFileSync(f, `${[
+      JSON.stringify({ type: 'summary', summary: '标题', uuid: 'summary-uuid-1' }),
+      JSON.stringify({ type: 'user', uuid: 'u-after-summary', timestamp: W_TS, message: { role: 'user', content: '第一条发言' } }),
+    ].join('\n')}\n`);
+    assert.equal(readClaudeSession({ projectsRoot: home, file: f }).generation, 'u-after-summary',
+      'generation = 第一条 user/assistant+uuid 记录的 uuid');
+    // 只有 summary 带 uuid（消息记录都没有 uuid）→ 退回「第一条带 uuid 的记录」
+    const g = path.join(home, `${SID_B}.jsonl`);
+    writeFileSync(g, `${[
+      JSON.stringify({ type: 'summary', summary: '标题', uuid: 'summary-uuid-2' }),
+      JSON.stringify({ type: 'user', timestamp: W_TS, message: { role: 'user', content: '无 uuid 的发言' } }),
+    ].join('\n')}\n`);
+    assert.equal(readClaudeSession({ projectsRoot: home, file: g }).generation, 'summary-uuid-2',
+      '没有 user/assistant uuid → 退回第一条带 uuid 的记录');
+    // assistant 记录的 uuid 同样优先（user/assistant 都算消息记录）
+    const h = path.join(home, `${SID_C}.jsonl`);
+    writeFileSync(h, `${[
+      JSON.stringify({ type: 'summary', summary: '标题', uuid: 'summary-uuid-3' }),
+      JSON.stringify({ type: 'assistant', uuid: 'a-first', timestamp: W_TS, message: { role: 'assistant', content: '回答' } }),
+      JSON.stringify({ type: 'user', uuid: 'u-later', timestamp: W_TS, message: { role: 'user', content: '提问' } }),
+    ].join('\n')}\n`);
+    assert.equal(readClaudeSession({ projectsRoot: home, file: h }).generation, 'a-first');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('lead:claudeRecordToTurn — turn 带记录的 uuid（宿主按 uuid 删消息，账本锚要用它）；记录无 uuid 时不加键', () => {
   const withUuid = claudeRecordToTurn({ ...userRec('端口是 8080'), uuid: 'aaaa1111-0000-0000-0000-000000000001' });
   assert.equal(withUuid.uuid, 'aaaa1111-0000-0000-0000-000000000001');
@@ -1096,10 +1213,58 @@ test('B9 rewind：删尾 2 条（含末 turn uuid）再追加 2 条新 uuid → 
     const second = await captureTask(b9Task(home, taskId, file));
     assert.equal(second.created, 1, 'rewind 后不得静默跳过（旧行为会被 covered 吞掉）');
     assert.deepEqual(second.segments.map((s) => [s.fromSeq, s.toSeq]), [[1, 5]], '新发言按新内容从头计数，两条都进新段');
+    assert.deepEqual(second.staleTombstoneErrors, [], '打墓碑全部成功时错误清单为空');
+    // B10：失效旧段打墓碑（reason transcript-rewritten）——原行字节级保留，只追加一行墓碑
     const after = readFileSync(segmentsFile(home, taskId), 'utf8');
     const lines = after.split('\n').filter((l) => l.trim() !== '');
-    assert.equal(lines.length, 2, '旧段不删不改（append-only 历史）');
+    assert.equal(lines.length, 3, '旧段行 + 新段行 + 1 行墓碑（append-only 历史）');
     assert.ok(after.startsWith(before), '旧段那行字节级原样保留');
+    const tomb = JSON.parse(lines[2]);
+    assert.equal(tomb.kind, 'segment-tombstone');
+    assert.equal(tomb.id, segs1[0].id, '墓碑指向失效旧段');
+    assert.equal(tomb.reason, 'transcript-rewritten');
+    // readSegments 过滤带墓碑的段：读视图只剩新段，brief 不再把旧决定当现行事实
+    const live = readSegments({ memoHome: home, taskId }).segments;
+    assert.deepEqual(live.map((x) => x.id), [second.segments[0].id], '失效旧段已从读视图消失');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B10 rewind 后的读路径：brief.decisions 只剩新决定（旧行不并列），index 不再含失效段', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b10-tomb-'));
+  const taskId = 'task-b10-tomb';
+  try {
+    const file = path.join(home, `${SID_B}.jsonl`);
+    writeFileSync(file, `${[
+      cl(U1, 'user', '问题一'),
+      cl(A1, 'assistant', '决定：采用方案甲'),
+      cl(U2, 'user', '问题二'),
+      cl(A2, 'assistant', '决定：数据库用 MySQL'),
+    ].join('\n')}\n`);
+    await captureTask(b9Task(home, taskId, file));
+    const before = readFileSync(segmentsFile(home, taskId), 'utf8');
+    // rewind：被撤回的「数据库用 MySQL」只存在于失效旧段；新段里它不再出现
+    writeFileSync(file, `${[
+      cl(U1, 'user', '问题一'),
+      cl(A1, 'assistant', '决定：采用方案甲'),
+      cl(U3, 'user', '问题二（rewind 后重问）'),
+      cl(A3, 'assistant', '决定：数据库改用 PostgreSQL'),
+    ].join('\n')}\n`);
+    const second = await captureTask(b9Task(home, taskId, file));
+    assert.equal(second.created, 1);
+    const { briefJson } = await import('../../src/session/ledger-brief.js');
+    const brief = briefJson({ memoHome: home, taskId });
+    assert.deepEqual(brief.decisions.map((d) => d.text),
+      ['决定：采用方案甲', '决定：数据库改用 PostgreSQL'],
+      'brief.decisions 不再并列失效旧段里被撤回的「数据库用 MySQL」（只来自现行新段）');
+    const after = readFileSync(segmentsFile(home, taskId), 'utf8');
+    assert.ok(after.startsWith(before), 'segments.jsonl 旧行字节级原样');
+    const lines = after.split('\n').filter((l) => l.trim() !== '');
+    assert.equal(lines.length, 3, '旧段行 + 新段行 + 1 行墓碑');
+    const { readIndex } = await import('../../src/session/ledger.js');
+    const idx = readIndex({ memoHome: home, taskId });
+    assert.equal(idx.segments.length, 1, 'index 不再含失效旧段');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1130,8 +1295,11 @@ test('B9 compact：首条记录被替换（generation 变）+ 追加新发言 �
     assert.deepEqual(second.segments.map((s) => [s.fromSeq, s.toSeq]), [[1, 6]], '新代际从头计数，追加的发言也进段');
     assert.equal(second.segments[0].anchor.generation, NEW_U0);
     const after = readFileSync(segmentsFile(home, taskId), 'utf8');
-    assert.equal(after.split('\n').filter((l) => l.trim() !== '').length, 2, '旧段仍在');
+    // B10：旧段打墓碑后，读视图只剩新段；磁盘上是旧段行 + 新段行 + 1 行墓碑
+    assert.equal(after.split('\n').filter((l) => l.trim() !== '').length, 3, '旧段行保留 + 新段行 + 1 行墓碑');
     assert.ok(after.startsWith(before), '旧段未被改写');
+    assert.deepEqual(readSegments({ memoHome: home, taskId }).segments.map((x) => x.id),
+      [second.segments[0].id], '读视图只剩新段');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1172,7 +1340,7 @@ test('B9 未改写、只追加：第二次只捕获新增段（幂等语义不�
   }
 });
 
-test('B9 expand：旧代际 / 末 uuid 对不上的段抛 E_TRANSCRIPT_REWRITTEN；新段还原出新发言', async () => {
+test('B9 expand：失效旧段（墓碑前按 id 直展）抛 E_TRANSCRIPT_REWRITTEN；打墓碑后 E_NOT_FOUND；新段还原出新发言', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b9-expand-'));
   const taskId = 'task-b9-expand';
   try {
@@ -1182,13 +1350,19 @@ test('B9 expand：旧代际 / 末 uuid 对不上的段抛 E_TRANSCRIPT_REWRITTEN
     const oldId = first.segments[0].id;
     // rewind 改写
     writeFileSync(file, `${[cl(U1, 'user', '问题一'), cl(A1, 'assistant', '回答一'), cl(U3, 'user', '新问题三'), cl(A3, 'assistant', '新回答三')].join('\n')}\n`);
-    const second = await captureTask(b9Task(home, taskId, file));
-    const newId = second.segments[0].id;
-
+    // 墓碑前（改写后、下次捕获前）：按 id 直接展开失效段 → E_TRANSCRIPT_REWRITTEN（绝不静默错位）
     assert.throws(
       () => expandSegment({ memoHome: home, taskId, segmentId: oldId }),
       (e) => e.code === 'E_TRANSCRIPT_REWRITTEN' && e.message.includes('宿主已压缩或改写'),
-      '旧段不得静默还原出错位内容',
+      '失效旧段不得静默还原出错位内容',
+    );
+    const second = await captureTask(b9Task(home, taskId, file));
+    const newId = second.segments[0].id;
+    // B10：第二次捕获已给旧段打墓碑——它从读视图消失，按 id 直展得 E_NOT_FOUND（见 SEGMENT-SPEC §2）
+    assert.throws(
+      () => expandSegment({ memoHome: home, taskId, segmentId: oldId }),
+      (e) => e.code === 'E_NOT_FOUND',
+      '带墓碑的段在段列表已不可见，按 id 直展 → E_NOT_FOUND',
     );
     const res = expandSegment({ memoHome: home, taskId, segmentId: newId });
     assert.ok(res.text.includes('[3] user: 新问题三'), `实际：${res.text}`);

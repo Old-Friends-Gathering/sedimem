@@ -29,10 +29,11 @@ function hostFreeEnv() {
 }
 
 /** 极简 MCP stdio 客户端：串行发一行请求，等对应 id 的响应行 */
-function startServer(memoHome, memScope) {
+function startServer(memoHome, memScope, { envOverrides, cwd } = {}) {
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...hostFreeEnv(), MEMO_HOME: memoHome, MEMO_SCOPE: memScope ?? 'repo:mcp-brief-test' },
+    env: { ...hostFreeEnv(), MEMO_HOME: memoHome, MEMO_SCOPE: memScope ?? 'repo:mcp-brief-test', ...(envOverrides ?? {}) },
     stdio: ['pipe', 'pipe', 'pipe'],
+    ...(cwd ? { cwd } : {}),
   });
   child.stderr.resume(); // 测试不关心 server 日志
   let nextId = 1;
@@ -91,6 +92,69 @@ async function withServer(fn, { memScope } = {}) {
     rmSync(memoHome, { recursive: true, force: true });
   }
 }
+
+// ── B10：memory_session_close 的收官捕获走 detectHarnessEnv（不再只认 DSH_SESSION_ID）──
+// 收官捕获改回只认 DSH_SESSION_ID 的话，嵌套宿主关库会把「外层」DSH 转录写进内层账本——
+// 本用例在真实 stdio server 子进程里钉住「外层 DSH 的段绝不入账」。
+test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账（改回只认 DSH_SESSION_ID 此用例必红）', async () => {
+  const { cwdToSessionSlug } = await import('../../src/session/transcript.js');
+  const { cwdToClaudeSlug } = await import('../../src/session/transcript-claude.js');
+  const { mkdirSync, utimesSync, writeFileSync, readFileSync, existsSync } = await import('node:fs');
+  const zlib = await import('node:zlib');
+  const nodePath = await import('node:path');
+  const SID = '11111111-1111-4111-8111-111111111111';
+  const demoCwd = '/tmp/b10-close-demo-project';
+  const home = mkdtempSync(join(tmpdir(), 'memo-mcpbrief-close-'));
+  const memoHome = join(home, 'memo');
+  // 外层 DSH 转录（改回旧实现时会被收官捕获写进内层账本的那份）
+  const dshSlug = cwdToSessionSlug(demoCwd);
+  const dshFile = join(home, '.dsh', 'sessions', dshSlug, 'dsh-outer', 'session.v4.jsonl.zstd');
+  mkdirSync(nodePath.dirname(dshFile), { recursive: true });
+  const events = [
+    { type: 'turn/start', seq: 1, time: 1790000000000, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text: '外层 DSH 会话的发言' }], role: 'user' } },
+    { type: 'assistant/message', seq: 3, time: 1790000000002, data: { message: { content: [{ type: 'text', text: '决定：外层 DSH 会话的结论' }], role: 'assistant' } } },
+  ];
+  writeFileSync(dshFile, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
+  // 内层 Claude Code 转录
+  const claudeFile = join(home, '.claude', 'projects', cwdToClaudeSlug(demoCwd), `${SID}.jsonl`);
+  mkdirSync(nodePath.dirname(claudeFile), { recursive: true });
+  writeFileSync(claudeFile, `${JSON.stringify({ type: 'user', uuid: 'u-in1', cwd: demoCwd, timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '内层 Claude Code 会话的发言' } })}\n`);
+
+  const cli = startServer(memoHome, 'repo:b10-close-test', {
+    envOverrides: {
+      HOME: home, MEMO_CAPTURE_CWD: demoCwd,
+      DSH_SESSION_ID: 'dsh-outer', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: SID,
+    },
+  });
+  try {
+    await cli.call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'test', version: '1' } });
+    const started = await cli.tool('memory_session_start', { title: 'B10 收官捕获' });
+    const scope = started.structured.scope;
+    const taskId = scope.slice('session:'.length);
+    await cli.tool('memory_session_checkpoint', { scope, checkpoint: { intent: 'x', currentState: '进行中' } });
+    const closed = await cli.tool('memory_session_close', { scope });
+    assert.equal(closed.isError, false, closed.text);
+    const auto = closed.structured?.autoCapture;
+    // 收官捕获本身不登记（maybeAutoCapture 从不写 hostSessionIds）
+    const metaRaw = existsSync(join(memoHome, 'sessions', taskId, 'meta.json'))
+      ? readFileSync(join(memoHome, 'sessions', taskId, 'meta.json'), 'utf8') : '';
+    const meta = metaRaw ? JSON.parse(metaRaw) : {};
+    assert.ok(!Array.isArray(meta.hostSessionIds) || !meta.hostSessionIds.includes('dsh-outer'),
+      '外层 DSH 的会话 id 不得被收官捕获登记');
+    // 账本里绝不出现外层 DSH 转录的段（mutation 下 autoCapture 会把 dsh-outer 捕成段）
+    const segFile = join(memoHome, 'sessions', taskId, 'segments.jsonl');
+    const segs = existsSync(segFile)
+      ? readFileSync(segFile, 'utf8').split('\n').filter((l) => l.trim() !== '').map((l) => JSON.parse(l)).filter((r) => r.kind !== 'segment-tombstone')
+      : [];
+    for (const seg of segs) {
+      assert.notEqual(seg.source?.sessionId, 'dsh-outer', `外层 DSH 转录不得入账：${seg.summary}`);
+    }
+  } finally {
+    cli.kill();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 /** 预置任务：meta.json + 两段（seg_1 [0,2) / seg_2 [2,4)） */
 async function seedTask(memoHome) {

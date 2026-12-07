@@ -135,27 +135,16 @@ function resolveAnchorFile(anchorPath, { memoHome, taskId, sessionsRoot }) {
 }
 
 /**
- * DSH 转录（含历史段缺 source.kind 的形态）的 turn 还原：逐条记录跑 toTurns([rec])——
- * 一个记录最多产出一个 turn；记录自带数字 seq（DSH 事件带 seq）时挂到 turn 上，最终由
- * turnsWithSeq 统一取号（自带 seq 优先，否则「产生序」从 1 起）。
+ * DSH 转录（含历史段缺 source.kind 的形态）的 turn 还原。B10：与捕获同一个口径——直接复用
+ * transcript.js 的 toTurns（readDshTranscript 同款：跳过非消息记录、有 seq 的记录按 seq 升序），
+ * 再由 turnsWithSeq 按「产生 turn 的记录序」从 1 起编号。不再把事件自带的 rec.seq 挂到 turn 上
+ * （turn/start 这类非消息事件也占号，会让同一段 [fromSeq,toSeq) 展开出错位的两三行——R2-B1 M1）。
  * @param {object[]} records
  * @returns {Array<{turn: object, seq: number}>}
  */
 function dshTurnsWithSeq(records) {
-  const list = [];
-  for (const rec of Array.isArray(records) ? records : []) {
-    let turns;
-    try {
-      ({ turns } = toTurns([rec]));
-    } catch {
-      continue; // 单条坏记录不影响整段展开
-    }
-    const t = Array.isArray(turns) ? turns[0] : undefined;
-    if (!t) continue;
-    if (typeof t.text !== 'string' || t.text === '') continue;
-    list.push(Number.isFinite(rec.seq) ? { ...t, seq: rec.seq } : t);
-  }
-  return turnsWithSeq(list);
+  const { turns } = toTurns(Array.isArray(records) ? records : []);
+  return turnsWithSeq(turns);
 }
 
 /**

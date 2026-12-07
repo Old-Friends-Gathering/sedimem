@@ -16,6 +16,7 @@ import {
 import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../session/checkpoint.js';
 import { renderHandoff, writeHandoff } from '../session/handoff.js';
 import { maybeAutoCapture } from '../session/auto-capture.js';
+import { detectHarnessEnv, AMBIGUOUS_HARNESS } from '../session/harnesses.js';
 import { PROMOTE_KINDS } from '../session/cli-support.js';
 import { readSegments } from '../session/ledger.js';
 import { briefJson, readTaskMeta, renderBriefText } from '../session/ledger-brief.js';
@@ -299,12 +300,18 @@ async function closeSessionTool(a, state) {
 
     // 收官捕获（issue #223，兑现 policy.session.ledger.captureOnClose）：关库前账本可能
     // 落后于转录——force 一次自动捕获（绕过冷却/阈值，仍 rules 模式、仍 fail-closed）。
+    // B10：与挂车同一套宿主判定（detectHarnessEnv，祖先链消歧在内）——env 二义（嵌套宿主
+    // 继承了外层标记）时 fail-closed 不捕获；无歧义时取该宿主 sessionEnv 的会话 id（可为
+    // undefined → 无 id 路径受 cwd 兜底时限约束，绑定的会话不受影响）。不再只认 DSH_SESSION_ID。
     let closeCapture = null;
     try {
-      closeCapture = await maybeAutoCapture({
-        memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
-        sessionId: process.env.DSH_SESSION_ID || undefined,
-      });
+      const harness = detectHarnessEnv(process.env);
+      closeCapture = harness?.kind === AMBIGUOUS_HARNESS
+        ? { ran: false, reason: 'ambiguous-harness' }
+        : await maybeAutoCapture({
+          memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
+          sessionId: harness?.sessionId || undefined,
+        });
     } catch {
       closeCapture = null; // 绝不影响 close 本身
     }

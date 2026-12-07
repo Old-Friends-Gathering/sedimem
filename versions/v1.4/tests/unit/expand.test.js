@@ -117,15 +117,15 @@ function createAgyStepsDb(file, rows) {
   db.close();
 }
 
-describe('expand: fixture 两帧 zstd 的 seq 对齐', () => {
-  test('段 [2,4)：展开 user/assistant 两条，行首 seq 与转录一致', async () => {
-    const [seg] = await seedTask('t-basic', [[2, 4]]);
+describe('expand: fixture 两帧 zstd 的 seq 对齐（B10：DSH 序号按「产生 turn 的记录序」，turn/start 不占号）', () => {
+  test('段 [1,3)：展开 user/assistant 两条，行首 seq 与转录一致', async () => {
+    const [seg] = await seedTask('t-basic', [[1, 3]]);
 
     const res = expandSegment({ memoHome: home, taskId: 't-basic', segmentId: seg.id });
 
     assert.equal(res.text, [
-      '[2] user: 你好，这是第一帧的用户消息。',
-      '[3] assistant: 收到第一帧：上海天气晴。',
+      '[1] user: 你好，这是第一帧的用户消息。',
+      '[2] assistant: 收到第一帧：上海天气晴。',
     ].join('\n'));
     assert.equal(res.chars, res.text.length);
     assert.equal(res.file, undefined, '未传 toFile 时不写文件');
@@ -133,28 +133,28 @@ describe('expand: fixture 两帧 zstd 的 seq 对齐', () => {
 
     const turns = parseExpanded(res.text);
     assert.equal(turns.length, 2, '行数 = 区间内对话 turn 数（turn/start 不算）');
-    assert.deepEqual(turns.map((t) => t.seq), [2, 3]);
+    assert.deepEqual(turns.map((t) => t.seq), [1, 2]);
     assert.deepEqual(turns.map((t) => t.role), ['user', 'assistant']);
   });
 
-  test('跨帧区间 [3,6)：跨两帧 zstd 拼接后按 seq 对齐，turn/start(seq=4) 被跳过', async () => {
-    const [seg] = await seedTask('t-cross', [[3, 6]]);
+  test('跨帧区间 [2,4)：跨两帧 zstd 拼接后按序对齐（事件 seq 3/5 的两条 turn 在新口径下是第 2、3 条）', async () => {
+    const [seg] = await seedTask('t-cross', [[2, 4]]);
 
     const res = expandSegment({ memoHome: home, taskId: 't-cross', segmentId: seg.id });
     const turns = parseExpanded(res.text);
 
-    assert.deepEqual(turns.map((t) => t.seq), [3, 5], 'seq 4 是 turn/start，不产生行');
+    assert.deepEqual(turns.map((t) => t.seq), [2, 3], 'turn/start 不占号：4 条 turn 的序号是 1..4');
     assert.deepEqual(turns.map((t) => t.text), [
       '收到第一帧：上海天气晴。',
       '第二帧：请总结一下。',
     ]);
   });
 
-  test('整段 [2,7)：4 个 turn 全部展开，行数与 seq 一一对应', async () => {
-    const [seg] = await seedTask('t-all', [[2, 7]]);
+  test('整段 [1,5)：4 个 turn 全部展开，行数与 seq 一一对应', async () => {
+    const [seg] = await seedTask('t-all', [[1, 5]]);
     const res = expandSegment({ memoHome: home, taskId: 't-all', segmentId: seg.id });
     const turns = parseExpanded(res.text);
-    assert.deepEqual(turns.map((t) => t.seq), [2, 3, 5, 6]);
+    assert.deepEqual(turns.map((t) => t.seq), [1, 2, 3, 4]);
     assert.deepEqual(turns.map((t) => t.role), ['user', 'assistant', 'user', 'assistant']);
     assert.equal(turns[3].text, '第二帧总结：一切正常。', '第 2 帧 data.message.content 形状也要解出');
   });
@@ -162,7 +162,7 @@ describe('expand: fixture 两帧 zstd 的 seq 对齐', () => {
 
 describe('expand: toFile / 错误路径', () => {
   test('toFile=true 写到 sessions/<taskId>/expanded/<segmentId>.txt 并返回绝对路径', async () => {
-    const [seg] = await seedTask('t-file', [[2, 4]]);
+    const [seg] = await seedTask('t-file', [[1, 3]]);
 
     const res = expandSegment({ memoHome: home, taskId: 't-file', segmentId: seg.id, toFile: true });
 
@@ -173,7 +173,7 @@ describe('expand: toFile / 错误路径', () => {
   });
 
   test('toFile=显式路径：写到指定位置（本地 CLI --out）', async () => {
-    const [seg] = await seedTask('t-out', [[2, 4]]);
+    const [seg] = await seedTask('t-out', [[1, 3]]);
     const out = path.join(home, 'exports', 'seg.txt');
     const res = expandSegment({ memoHome: home, taskId: 't-out', segmentId: seg.id, toFile: out });
     assert.equal(res.file, out);
@@ -204,7 +204,7 @@ describe('expand: toFile / 错误路径', () => {
 
   test('anchor.path 为相对路径时按 sessionsRoot 解析', async () => {
     const sessionsRoot = path.dirname(FIXTURE_FILE);
-    const [seg] = await seedTask('t-rel', [[2, 4, {
+    const [seg] = await seedTask('t-rel', [[1, 3, {
       anchor: { path: path.basename(FIXTURE_FILE), fromSeq: 2, toSeq: 4 },
     }]]);
     const res = expandSegment({
@@ -324,7 +324,7 @@ describe('expand: B9 按来源还原', () => {
   });
 
   test('历史段（没有 source.kind）→ 仍走 DSH 现有路径', async () => {
-    const [seg] = await seedTask('t-b9-legacy', [[2, 4, { source: { path: FIXTURE_FILE, sessionId: 'x' } }]]);
+    const [seg] = await seedTask('t-b9-legacy', [[1, 3, { source: { path: FIXTURE_FILE, sessionId: 'x' } }]]);
     const res = expandSegment({ memoHome: home, taskId: 't-b9-legacy', segmentId: seg.id });
     assert.equal(parseExpanded(res.text).length, 2);
   });

@@ -33,6 +33,10 @@ import { createLlmPort } from '../llm/port.js';
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
+/** cwd 兜底 mtime 的未来上界余量：刚写完的文件 mtimeMs 常比 Date.now() 大零点几毫秒，
+ * +1h 覆盖抖动；更远的未来（时钟回拨 / 异常文件）不当作「新鲜」（B10，四种来源统一）。 */
+const CWD_FALLBACK_FUTURE_SLACK_MS = 3_600_000;
+
 /**
  * 默认阈值（可被 config/policy.json 的 session.ledger.autoCapture 整体覆盖）。
  * captureTokens=30000 落实设计决定（docs/research/task-context-ledger-design.md §捕获时机）：
@@ -356,6 +360,22 @@ export async function maybeAutoCapture({
           : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
     const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx, state, force, requireLedger });
     if (!d.ok) return { ran: false, reason: d.reason, ...(d.waitMs !== undefined ? { waitMs: d.waitMs } : {}) };
+    // B10：没有任何会话 id（显式参数 / 宿主 env / 绑定 id 都没有）而按 cwd 兜底解析到转录时，
+    // probe.mtimeMs 必须落在 [now - cwdFallbackMaxAgeMs, now + 3600000] 之内——周期扫描与收官
+    // 捕获（captureOnClose）一视同仁，收官捕获不再豁免；否则同 cwd 里几十小时前的陈旧转录会在
+    // 关库时入账。按 id（显式 / env / 绑定）定位的路径不受时限约束（绑定的会话停笔几小时后再
+    // 关库，收官捕获照常工作）。放在 decideAutoCapture 守卫之后：disabled / no-transcript 等
+    // 既有原因优先于这个新原因。
+    if (!sid && resolved?.kind && resolved.probe) {
+      const pol = autoCapturePolicy(policy);
+      const maxAgeMs = Number.isFinite(pol.cwdFallbackMaxAgeMs) && pol.cwdFallbackMaxAgeMs >= 0
+        ? pol.cwdFallbackMaxAgeMs
+        : DEFAULTS.cwdFallbackMaxAgeMs;
+      const m = resolved.probe.mtimeMs;
+      if (!(m >= resolvedNow - maxAgeMs && m <= resolvedNow + CWD_FALLBACK_FUTURE_SLACK_MS)) {
+        return { ran: false, reason: 'cwd-fallback-stale' };
+      }
+    }
     const impl = captureTaskImpl ?? (await import('./capture.js')).captureTask;
     // sid 必须透传给 captureTask：否则它按 cwd slug 找转录——MCP server 进程 cwd 是宿主
     // profiles 目录，slug 永远匹配不上（bind 的意义就是让捕获用对转录，issue #225/#230）。
@@ -439,7 +459,7 @@ const POST_TOOL_TIMEOUT_MS = 15_000;
  * 宿主歧义（AMBIGUOUS_HARNESS）或 cwd 兜底找不到可用转录 → null（不登记、不捕获）；
  * 其余 → maybeAutoCapture（自带 try/catch + 超时，绝不抛出）。
  * overrides 仅测试注入（memoHome/taskId/cwd/policy/clock/captureTaskImpl/probe/env/
- * sessionId/codexRoot/claudeRoot/agyRoot/agySummariesDb/now）。
+ * sessionId/codexRoot/claudeRoot/agyRoot/agySummariesDb/now/ancestry）。
  */
 export async function postToolAutoCapture({ state, toolName, args, overrides = {} } = {}) {
   try {
@@ -456,9 +476,10 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
     if (!isAutoCaptureCandidateTool(toolName)) return null;
     const taskId = scope.slice('session:'.length);
     // MCP 层负责把宿主环境绑定进来：会话 id（精确）+ server 进程 cwd（兜底 slug）。
-    // env 可经 overrides 注入（测试）；宿主判定一律走 detectHarnessEnv（harnesses.js 注册表）。
+    // env 可经 overrides 注入（测试）；宿主判定一律走 detectHarnessEnv（harnesses.js 注册表），
+    // env 二义时由 detectHarnessEnv 内部沿祖先链消歧（overrides.ancestry 仅测试注入）。
     const env = overrides.env && typeof overrides.env === 'object' ? overrides.env : process.env;
-    const harness = detectHarnessEnv(env);
+    const harness = detectHarnessEnv(env, Array.isArray(overrides.ancestry) ? { ancestry: overrides.ancestry } : undefined);
     // 歧义（多个宿主同时命中、无法判定最内层）：fail-closed，不登记、不按 env/cwd 捕获。
     if (harness?.kind === AMBIGUOUS_HARNESS) return null;
     // 会话 id 取值顺序：显式注入 → 宿主 env（最内层宿主的 sessionEnv）→ 之前登记的 state。
@@ -494,7 +515,10 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
           : kind === 'claude'
             ? probeClaudeTranscript({ file })
             : probeAgyConversation({ file });
-        return probe && probe.mtimeMs >= minMtimeMs ? probe : null;
+        // B10：加未来上界——mtime 在 now + 1h 之外（时钟回拨 / 异常文件）不算新鲜
+        return probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= fallbackNow + CWD_FALLBACK_FUTURE_SLACK_MS
+          ? probe
+          : null;
       };
       const scanHost = (kind) => {
         if (kind === 'codex') {
@@ -522,8 +546,11 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
         }
         // dsh：进程 cwd 折算 slug 目录下 mtime 最新的转录（绑定顺序 ③）。只在未知宿主的兜底链
         // 末位走到（注册表里 dsh 没有 envMark，有 DSH_SESSION_ID 时上面已经拿到 sid）。
+        // B10：未知 kind 显式返回 null，不再落到 DSH slug 分支（ambiguous-harness 的 kind
+        // 不会到这里——上面已 fail-closed——但显式分支保证将来加宿主时不会误捕 DSH）。
+        if (kind !== 'dsh') return null;
         const probe = probeTranscript({ cwd: fallbackCwd, sessionsRoot: overrides.sessionsRoot });
-        return probe && probe.mtimeMs >= minMtimeMs
+        return probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= fallbackNow + CWD_FALLBACK_FUTURE_SLACK_MS
           ? { sid: probe.sessionId, source: { sourceKind: 'dsh' } }
           : null;
       };

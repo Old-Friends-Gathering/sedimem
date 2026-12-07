@@ -96,10 +96,12 @@ function stepPayload({ type, text, fallbackText, sec = TS_SEC, nano = 0, status,
 /** 在临时目录建一个 steps 表库并插入合成步（idx 按 1 起升序；status 缺省 3=DONE，与已完成会话一致）。 */
 function createStepsDb(file, rows) {
   const db = new DatabaseSync(file);
+  // status 可空（B10 m4：真实库里 status 列可能是 SQL NULL，读取端回退载荷 f4）
   db.exec(`CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0,
-    status integer NOT NULL DEFAULT 0, step_payload blob)`);
+    status integer, step_payload blob)`);
   const ins = db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)');
-  rows.forEach((r, i) => ins.run(i + 1, r.stepType, r.status ?? 3, r.payload));
+  // B10：显式 status:null 写 NULL（测 m4 的「列 NULL → 回退载荷 f4」）；缺省 3=DONE
+  rows.forEach((r, i) => ins.run(i + 1, r.stepType, 'status' in r ? r.status : 3, r.payload));
   db.close();
 }
 
@@ -381,7 +383,11 @@ test('B9 findLatestAgyConversation：9999 年不选（窗口上界）；../escap
     { id: 'aaaa1111-1111-4111-8111-111111111111', time: '2026-12-07T11:30:00Z', uris: JSON.stringify(['file:///tmp/b9-hash%23x']) },
     { id: 'bbbb2222-2222-4222-8222-222222222222', time: '2026-12-07T11:45:00Z', uris: JSON.stringify(['file:///tmp/b9-empty-db']) },
   ]);
-  // 命中行给真库；0 字节行写空文件
+  // 命中行给真库；0 字节行写空文件。B10（M6）：9999 行也配非空 .db——否则「窗口上界」那行
+  // 会被「0 字节不选」挡掉，删掉上界照样 null（空落地）
+  createStepsDb(path.join(convRoot, '99999999-9999-4999-8999-999999999999.db'), [
+    { stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) },
+  ]);
   createStepsDb(path.join(convRoot, 'aaaa1111-1111-4111-8111-111111111111.db'), [
     { stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) },
   ]);
@@ -790,6 +796,98 @@ test('postToolAutoCapture：无 env 会话 id 且 Codex/Claude 均空 → Antigr
   assert.equal(calls[0].agyFile, agyFile);
   assert.equal(calls[0].sessionId, SID);
   rmSync(home, { recursive: true, force: true });
+});
+
+// ── B10：m4（status 列 NULL 回退载荷 f4）与 m5（枚举越界 fail-loud / 全部步非 DONE 不抛）──
+test('B10·m4 status 列 NULL：回退读载荷 f4；列与载荷都缺 → 按已写完处理（此前 Number(null)===0 被静默当未完成跳过）', () => {
+  const dir = tmpDir('b10-nullstatus');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    // 列 NULL + 载荷 f4=3（DONE）→ 正常解出 turn
+    { stepType: 14, status: null, payload: stepPayload({ type: 14, text: '列 NULL 但载荷已完成' }) },
+    // 列 NULL + 载荷没有 f4 → 两者都缺，按已写完处理
+    { stepType: 15, status: null, payload: stepPayload({ type: 15, text: '两边都没状态' }) },
+    // 列 NULL + 载荷 f4=8（生成中）→ 仍按未完成跳过
+    { stepType: 14, status: null, payload: stepPayload({ type: 14, text: '', status: 8 }) },
+    { stepType: 15, payload: stepPayload({ type: 15, text: '已完成回答' }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.deepEqual(tx.turns.map((t) => [t.seq, t.role, t.text]), [
+    [2, 'user', '列 NULL 但载荷已完成'],
+    [3, 'assistant', '两边都没状态'],
+    [5, 'assistant', '已完成回答'],
+  ], '列 NULL 回退载荷 f4；两边都缺按已写完；载荷 8 仍跳过');
+  assert.equal(tx.incompleteSteps, 1);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B10·m5a 枚举越界 → 整份抛 E_AGY_FORMAT_UNSUPPORTED（status 列 / 载荷 f4 / 来源 f5.f3；非数字列同样抛），不计 badPayloads', () => {
+  const dir = tmpDir('b10-enum');
+  // 每份库都带一步正常的 14 步 + 一步 132（已识别）：保证「枚举漂移被吞进 badPayloads」的变异
+  // 下整份照常返回 1 条 turn、不抛——断言的 throws 只能来自枚举越界的 fail-loud 透传
+  const healthy = [
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '正常完成的提问' }) },
+  ];
+  // status 列 = 99（状态枚举只有 0–11）
+  const f1 = path.join(dir, 'status-col-99.db');
+  createStepsDb(f1, [...healthy, { stepType: 14, status: 99, payload: stepPayload({ type: 14, text: 'x' }) }]);
+  assert.throws(() => readAgyConversation({ file: f1 }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  // 载荷 f4 = 42
+  const f2 = path.join(dir, 'status-payload-42.db');
+  createStepsDb(f2, [...healthy, { stepType: 14, status: null, payload: stepPayload({ type: 14, text: 'x', status: 42 }) }]);
+  assert.throws(() => readAgyConversation({ file: f2 }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  // 来源 f5.f3 = 9（来源枚举只有 0–5）
+  const f3 = path.join(dir, 'source-9.db');
+  createStepsDb(f3, [...healthy, { stepType: 14, payload: stepPayload({ type: 14, text: 'x', source: 9 }) }]);
+  assert.throws(() => readAgyConversation({ file: f3 }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  // status 列是字符串（非数字）→ 不再静默当未完成，fail-loud
+  const f4 = path.join(dir, 'status-str.db');
+  createStepsDb(f4, [...healthy, { stepType: 14, status: 'DONE', payload: stepPayload({ type: 14, text: 'x' }) }]);
+  assert.throws(() => readAgyConversation({ file: f4 }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B10·m5b 枚举内但全部正文步非 DONE → 仍返回 0 条 turn 不抛；captureTask 在 created:0 时带 sourceStats', async () => {
+  const dir = tmpDir('b10-alldone');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 14, status: 5, payload: stepPayload({ type: 14, text: '还在生成的提问', status: 5 }) },
+    { stepType: 15, status: 5, payload: stepPayload({ type: 15, text: '还在生成的回答', status: 5 }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.deepEqual(tx.turns, [], '枚举内非 DONE → 跳过，0 条 turn');
+  assert.equal(tx.incompleteSteps, 2, 'incompleteSteps 计数（可能真在生成中）');
+  assert.equal(tx.events, 2);
+  // captureTask：created:0 + sourceStats 让调用方看见「为什么零段」
+  const r = await captureTask({
+    memoHome: dir, taskId: 'task-b10-zeroseg', cwd: CWD,
+    sourceKind: 'agy', agyFile: file, sessionId: SID, mode: 'rules',
+  });
+  assert.equal(r.created, 0);
+  assert.deepEqual(r.sourceStats, { incompleteSteps: 2, systemSteps: 0, unknownTypes: [], badPayloads: 0 });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── B10·M4 conversation_id 校验空落地：../escape 在根上一级真有非空 .db → 仍不返回（删校验此用例必红）──
+test('B10·M4 ../escape 在 conversationsRoot 上一级有非空 escaped.db → findLatestAgyConversation 不返回它', () => {
+  const base = tmpDir('b10-escape');
+  const convRoot = path.join(base, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(base, 'conversation_summaries.db');
+  createSummariesDb(summariesDb, [
+    { id: '../escape', time: new Date(Date.parse('2026-12-07T12:00:00.000Z')).toISOString(), uris: JSON.stringify([`file://${CWD}`]) },
+  ]);
+  // 根的上一级真放一个非空 .db：id '../escape' 经 path.join 归一后是 <base>/escape.db——
+  // 删掉 id 校验后这个库会被选中（用例必红）
+  createStepsDb(path.join(base, 'escape.db'), [
+    { stepType: 14, payload: stepPayload({ type: 14, text: '根目录之外的库' }) },
+  ]);
+  const r = findLatestAgyConversation({
+    conversationsRoot: convRoot, summariesDb, cwd: CWD, now: Date.parse('2026-12-07T12:00:00.000Z'),
+  });
+  assert.equal(r, null, '非法 id（../escape）必须整行跳过，绝不越出根');
+  rmSync(base, { recursive: true, force: true });
 });
 
 // ── 10. 默认路径 ───────────────────────────────────────────────────

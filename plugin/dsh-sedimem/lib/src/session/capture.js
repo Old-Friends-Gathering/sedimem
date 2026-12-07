@@ -16,7 +16,7 @@ import { systemClock } from '../core/clock.js';
 import { newId } from '../core/ids.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
-import { appendSegment, coveredSeqs, staleSegmentIds, SEGMENT_LIMITS } from './ledger.js';
+import { appendSegment, coveredSeqs, deleteSegment, staleSegmentIds, SEGMENT_LIMITS } from './ledger.js';
 import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
 import { claudeConfigRoot, readClaudeSession } from './transcript-claude.js';
 import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
@@ -453,6 +453,27 @@ export function extractSegment({
 }
 
 /**
+ * 对失效旧段打墓碑（B10，仅 Claude 分支）：转录被宿主 rewind / compact 改写后，旧段没有任何
+ * 可读标记，brief / 段列表 / index 会把被撤回的旧决定与新决定并列成现行事实。复用 deleteSegment
+ * 的墓碑机制（append 一行 segment-tombstone，原行不删不改；readSegments 过滤带墓碑的段）。
+ * 必须在全部新段追加成功之后调用：追加失败时旧段还在（宁可重复，不可丢失）。
+ * 单个墓碑失败不抛出——记进返回的 staleTombstoneErrors，新段照常返回。
+ * @param {{memoHome: string, taskId: string, staleIds: string[], clock?: object}} args
+ * @returns {Array<{id: string, message: string}>} 失败清单（全部成功为空数组）
+ */
+async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
+  const errors = [];
+  for (const id of Array.isArray(staleIds) ? staleIds : []) {
+    try {
+      await deleteSegment({ memoHome, taskId, id, reason: 'transcript-rewritten', clock });
+    } catch (e) {
+      errors.push({ id, message: e?.message ?? String(e) });
+    }
+  }
+  return errors;
+}
+
+/**
  * 捕获任务：读宿主转录（DSH / Codex / Claude Code / Antigravity CLI）→ plan → 逐段 extract → append。
  * sourceKind='dsh'（默认）读 ~/.dsh/sessions；sourceKind='codex' 读 ~/.codex/sessions 的 rollout；
  * sourceKind='claude' 读 ~/.claude/projects 的 JSONL 转录；sourceKind='agy' 读
@@ -466,7 +487,10 @@ export function extractSegment({
  *          codexSessionsRoot?: string, codexFile?: string,
  *          claudeProjectsRoot?: string, claudeFile?: string,
  *          agyConversationsRoot?: string, agyFile?: string}} args
- * @returns {Promise<{created: number, skipped: number, segments: object[]}>}
+ * @returns {Promise<{created: number, skipped: number, segments: object[],
+ *          staleTombstoneErrors: Array<{id, message}>, sourceStats?: object}>}
+ *   staleTombstoneErrors：失效段打墓碑失败清单（B10，Claude 分支；空数组 = 全部成功）。
+ *   sourceStats：agy 在 created:0 时带回的来源统计（incompleteSteps/systemSteps/unknownTypes/badPayloads）。
  */
 export async function captureTask({
   memoHome, taskId, cwd, mode = 'rules', llmPort, dryRun = false,
@@ -542,7 +566,27 @@ export async function captureTask({
     covered,
     ...(maxTurnsPerSegment ? { maxTurnsPerSegment } : {}),
   });
-  if (plans.length === 0) return { created: 0, skipped: 1, segments: [] };
+  if (plans.length === 0) {
+    // 没有新段：失效旧段同样要打墓碑（转录被改写后即使区间恰好为空，也不能把旧段留在现行视图）
+    const staleTombstoneErrors = dryRun || sourceKind !== 'claude'
+      ? []
+      : await tombstoneStaleSegments({ memoHome, taskId, staleIds, clock });
+    return {
+      created: 0,
+      skipped: 1,
+      segments: [],
+      staleTombstoneErrors,
+      // B10 m5(b)：agy 返回 0 条 turn 时（可能真在生成中）带来源统计，让调用方看得见「为什么零段」
+      ...(sourceKind === 'agy' ? {
+        sourceStats: {
+          incompleteSteps: tx.incompleteSteps ?? 0,
+          systemSteps: tx.systemSteps ?? 0,
+          unknownTypes: Array.isArray(tx.unknownTypes) ? tx.unknownTypes : [],
+          badPayloads: tx.badPayloads ?? 0,
+        },
+      } : {}),
+    };
+  }
 
   // 3) 逐段抽取 + 追加（dryRun 不碰盘）
   const segments = [];
@@ -600,5 +644,10 @@ export async function captureTask({
     }
     segments.push(segment);
   }
-  return { created, skipped: 0, segments };
+  // B10：全部新段追加成功之后，对失效旧段打墓碑（reason transcript-rewritten，见函数注释）。
+  // 先追加后打墓碑：追加抛错时旧段还在（宁可重复，不可丢失）。打墓碑的失败不抛出。
+  const staleTombstoneErrors = dryRun || sourceKind !== 'claude' || staleIds.length === 0
+    ? []
+    : await tombstoneStaleSegments({ memoHome, taskId, staleIds, clock });
+  return { created, skipped: 0, segments, staleTombstoneErrors };
 }

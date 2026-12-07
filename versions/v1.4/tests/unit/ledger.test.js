@@ -405,6 +405,47 @@ describe('ledger: B9 转录改写后的锚有效性（generation / fromUuid / to
     assert.equal(all.length, 2, '旧段保留在账本里');
   });
 
+  test('B10·M3 同代际、toUuid 对得上、fromUuid 对不上 → 无效；不纳入覆盖；staleSegmentIds 含它（删 fromUuid 比对此用例必红）', async () => {
+    await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-OLD', toUuid: 'u-2' },
+    });
+    const segId = readSegments({ memoHome: home, taskId: 'task-1' }).segments[0].id;
+    // 当前转录 seq1 的 uuid 已变（u-NEW），seq2 的 uuid 未变（u-2），代际未变（rewind 只动了中间段首）
+    assert.equal(anchorStillValid(
+      { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-OLD', toUuid: 'u-2' },
+      { generation: 'g1', turns: seqd },
+    ), false, '段首 uuid 对不上 → 无效');
+    assert.deepEqual(
+      coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [], '无效段不纳入覆盖区间',
+    );
+    assert.deepEqual(
+      staleSegmentIds({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [segId], 'staleSegmentIds 必须含它',
+    );
+  });
+
+  test('B10·M7 staleSegmentIds 只回「锚在该 path 上」的段：两条转录各一条失效段，查 A 只回 A 的（过滤改成只判 !s 此用例必红）', async () => {
+    const otherPath = join(home, 'other-b10.jsonl');
+    writeFileSync(otherPath, '{"seq":1}\n');
+    await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g-OLD', fromUuid: 'o1', toUuid: 'o2' },
+    });
+    await append(1, 4, {
+      anchor: { path: otherPath, fromSeq: 1, toSeq: 4, generation: 'g-OLD', fromUuid: 'o1', toUuid: 'o2' },
+    });
+    const out = staleSegmentIds({
+      memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g-NEW', anchorTurns: [],
+    });
+    assert.equal(out.length, 1, `只回 A 转录的失效段：${JSON.stringify(out)}`);
+    assert.equal(out[0], readSegments({ memoHome: home, taskId: 'task-1' }).segments.find((x) => x.anchor.path === anchorPath).id);
+    const outB = staleSegmentIds({
+      memoHome: home, taskId: 'task-1', anchorPath: otherPath, anchorGeneration: 'g-NEW', anchorTurns: [],
+    });
+    assert.equal(outB.length, 1);
+    assert.equal(outB[0], readSegments({ memoHome: home, taskId: 'task-1' }).segments.find((x) => x.anchor.path === otherPath).id);
+  });
+
   test('段锚带 generation / fromUuid / toUuid 通过结构校验；不带也通过（老段形态不变）', async () => {
     await append(1, 2, {
       anchor: { path: anchorPath, fromSeq: 1, toSeq: 2, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-1' },

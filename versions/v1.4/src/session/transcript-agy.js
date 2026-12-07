@@ -9,7 +9,9 @@
 // 对话正文在 steps.step_payload（protobuf）；元数据在 conversation_summaries.db。
 // steps 表列：idx（主键，稳定）、step_type、status、step_payload。宿主会原地 UPDATE 单条步
 // （UPDATE steps SET step_type=?, status=?, …, step_payload=? WHERE idx=?），一条步会从
-// 「生成中」逐步变成「完成」，内容随之补全——status 列与 payload 顶层 f4 携带同一枚举。
+// 「生成中」逐步变成「完成」，内容随之补全——status 列与 payload 顶层 f4 携带同一枚举
+// （B10：status 列为 NULL 时回退读 f4，两者都缺按已写完；取值不在枚举内 → 整份抛
+// E_AGY_FORMAT_UNSUPPORTED，绝不静默跳过）。
 // step_payload 字段路径（agy 1.5.23 真实样本）：
 //   顶层 f1 = step_type；f4 = 状态（varint，DONE=3；状态枚举 12 值 UNSPECIFIED/PENDING/QUEUED/
 //     GENERATING/RUNNING/DONE/ERROR/CANCELED/CLEARED/HALTED/INTERRUPTED/INVALID）；
@@ -44,14 +46,27 @@ function loadSqliteMod() {
 
 /** 状态枚举里「已完成」的值（DONE）。宿主对生成中的步会原地 UPDATE 到 DONE。 */
 const AGY_STEP_STATUS_DONE = 3;
+/** 状态枚举的合法范围：12 个值 UNSPECIFIED/PENDING/QUEUED/GENERATING/RUNNING/DONE/ERROR/
+ * CANCELED/CLEARED/HALTED/INTERRUPTED/INVALID → 0–11。越界即格式漂移，fail-loud（B10 m5）。 */
+const AGY_STATUS_ENUM_MAX = 11;
 /** 来源枚举里「系统」的值。主控对「用户步 = 4」有真实样本佐证；系统 = 5 取自宿主枚举
  * （用户隐式 / 用户显式 / 系统三类），无真实样本直证——按已知事实实现，若日后观察到
  * 系统步未被过滤，优先复核此值。 */
 const AGY_STEP_SOURCE_SYSTEM = 5;
+/** 来源枚举的合法范围：0–5（B10 m5）。越界即格式漂移，fail-loud。 */
+const AGY_SOURCE_ENUM_MAX = 5;
 
 function agyErr(msg) {
   const e = new Error(`E_AGY_FORMAT_UNSUPPORTED: ${msg}`);
   e.code = 'E_AGY_FORMAT_UNSUPPORTED';
+  return e;
+}
+
+/** 枚举越界（m5a）：格式漂移的一种，与「单条载荷解不开」（计 badPayloads）不同——
+ * 必须整份 fail-loud 抛出，所以带上 enumDrift 标记，readAgyConversation 见到即透传。 */
+function agyEnumErr(msg) {
+  const e = agyErr(msg);
+  e.enumDrift = true;
   return e;
 }
 
@@ -173,29 +188,43 @@ function agyStepTs(fields) {
 }
 
 /**
- * agy 单步解析（B9）。返回 { kind, turn }，kind ∈：
+ * agy 单步解析（B9；B10 m4/m5 收紧状态与来源的取值）。返回 { kind, turn }，kind ∈：
  *   'turn'       — 解出 { role, text, ts }（text 去首尾空白后非空）
  *   'incomplete' — 状态存在且非 DONE（宿主还在生成/排队等），跳过
  *   'system'     — 14 步且来源 = 系统（宿主注入的伪用户步），跳过
  *   'unknown'    — 14/15 之外的 step_type（工具调用、错误消息、通知……），跳过
  *   'empty'      — DONE 的已知正文步但正文为空（真空或格式漂移，由调用方参与 fail-loud 判定）
- * payload 解不开直接抛 E_AGY_FORMAT_UNSUPPORTED（readAgyConversation 捕获计 badPayloads）。
+ * payload 解不开直接抛 E_AGY_FORMAT_UNSUPPORTED（readAgyConversation 捕获计 badPayloads）；
+ * 枚举越界（status / 来源不在已知集合）抛带 enumDrift 标记的同一错误码——readAgyConversation
+ * 见标记即整份透传，不计 badPayloads（B10 m5a，格式漂移必须 fail-loud）。
  * 传 idx（数据库主键）时解出的 turn 带 seq = idx + 1（与 DSH / Codex / Claude 一样从 1 起）。
- * 状态取值：显式 status 参数（DB 的 status 列）优先，缺省回退 payload 顶层 f4；两者都缺按已写完
- * 处理（兼容旧数据）。来源读 f5.f3，仅对 14 步生效。
+ * 状态取值（B10 m4）：status 列为 null / undefined 时回退读载荷顶层 f4；两者都缺按已写完处理
+ * （与「状态字段缺失 → 按已写完」一致）。此前 Number(null)===0 会被当成 UNSPECIFIED 静默按
+ * 「未完成」跳过。状态取值不在 0–11 → 抛（m5a）。来源读 f5.f3，仅对 14 步生效，不在 0–5 → 抛。
  */
 function agyParseStep({ stepType, payload, status, idx } = {}) {
   const fields = decodeProtobuf(payload);
   const type = Number(stepType);
   if (type !== 14 && type !== 15) return { kind: 'unknown' };
-  const columnStatus = Number(status);
+  const hasColumnStatus = status !== null && status !== undefined;
   const payloadStatus = pbVarintField(fields, 4);
-  const effective = Number.isFinite(columnStatus) ? columnStatus : (payloadStatus !== undefined ? Number(payloadStatus) : undefined);
-  if (effective !== undefined && effective !== AGY_STEP_STATUS_DONE) return { kind: 'incomplete' };
+  const effective = hasColumnStatus ? Number(status) : (payloadStatus !== undefined ? Number(payloadStatus) : undefined);
+  if (effective !== undefined) {
+    if (!Number.isInteger(effective) || effective < 0 || effective > AGY_STATUS_ENUM_MAX) {
+      throw agyEnumErr(`status 枚举越界: ${String(status)}（已知枚举 0–${AGY_STATUS_ENUM_MAX}）`);
+    }
+    if (effective !== AGY_STEP_STATUS_DONE) return { kind: 'incomplete' };
+  }
   if (type === 14) {
     const f5 = pbField(fields, 5);
     const source = f5 ? pbVarintField(decodeProtobuf(f5), 3) : undefined;
-    if (source !== undefined && Number(source) === AGY_STEP_SOURCE_SYSTEM) return { kind: 'system' };
+    if (source !== undefined) {
+      const s = Number(source);
+      if (!Number.isInteger(s) || s < 0 || s > AGY_SOURCE_ENUM_MAX) {
+        throw agyEnumErr(`来源枚举越界: ${s}（已知枚举 0–${AGY_SOURCE_ENUM_MAX}）`);
+      }
+      if (s === AGY_STEP_SOURCE_SYSTEM) return { kind: 'system' };
+    }
   }
   const text = agyTextOf(fields, type);
   if (typeof text !== 'string' || text.trim() === '') return { kind: 'empty' };
@@ -265,7 +294,7 @@ function openAgyDbOrThrow(file) {
  * sessionId = 文件名去 .db。
  * @throws E_INVALID_ARG（file 缺失）/ E_TRANSCRIPT_UNAVAILABLE（文件不存在 / 不是可用 SQLite 库 /
  *   node:sqlite 不可用）/ E_AGY_FORMAT_UNSUPPORTED（缺 steps 表或 step_payload 列、查询失败、
- *   全步未被识别或已知正文步零正文）
+ *   全步未被识别、已知正文步零正文、status 或来源枚举取值越界）
  */
 export function readAgyConversation({ file } = {}) {
   if (typeof file !== 'string' || file === '') throw err('E_INVALID_ARG', 'readAgyConversation: file 必填');
@@ -292,7 +321,10 @@ export function readAgyConversation({ file } = {}) {
       let parsed;
       try {
         parsed = agyParseStep({ stepType: stepTypeNum, payload: row.step_payload, status: row.status, idx: row.idx });
-      } catch {
+      } catch (e) {
+        // B10 m5a：枚举越界是整份格式漂移，fail-loud 透传（不计 badPayloads、不静默吞掉）；
+        // 单条载荷解不开才计 badPayloads 并跳过。
+        if (e && e.enumDrift === true) throw e;
         badPayloads++;
         continue;
       }

@@ -131,6 +131,9 @@ function stripPairedReminders(s) {
  * user 行的一条「正文候选」（字符串正文或单个 text 块）按宿主判据过滤（B8）。
  * 返回过滤后的文本（去首尾空白）；整条丢弃返回 null。
  * 规则见文件头注释。已知局限：用户自己写出成对的标签同样会被处理，与宿主一致。
+ * B10（m1）：删完成对的 <system-reminder> 后，对剩余文本再跑一次宿主注入判据——
+ * 「<system-reminder>a</system-reminder>\n<task-notification>…</task-notification」这类
+ * reminder 前缀 + 另一种宿主标签的正文，应与去掉 reminder 前缀的同一正文一样不成 turn。
  * @param {string} piece
  * @returns {string|null}
  */
@@ -142,7 +145,8 @@ function claudeUserPieceText(piece) {
     const closes = countSub(t, CLAUDE_REMINDER_CLOSE);
     if (opens >= 1 && opens === closes) {
       const rest = stripPairedReminders(piece).trim();
-      return rest === '' ? null : rest;
+      if (rest === '' || CLAUDE_HOST_INJECTED_RE.test(rest)) return null; // m1：剩余文本仍是宿主注入
+      return rest;
     }
     return null; // 未闭合（开多于闭）→ 宿主按伪用户行整条丢弃
   }
@@ -243,8 +247,9 @@ export function findClaudeTranscriptById(projectsRoot, sessionId) {
 }
 
 /**
- * 读文件开头 ≤64KB（B8 长路径兜底），取第一行 JSON 记录的 cwd 字段；
- * 读不出 / 解析失败 / 没有 cwd 返回 null（调用方跳过该文件）。
+ * 读文件开头 ≤64KB（B8 长路径兜底），取**第一条带 cwd 的记录**的 cwd 字段（B10 m3：
+ * 首行常是宿主的 summary 标题行、没有 cwd——只读首行会永远匹配不上）；
+ * 坏 JSON 行 / 没有 cwd 的记录跳过继续找，全部没有返回 null（调用方跳过该文件）。
  * @param {string} file
  * @returns {string|null}
  */
@@ -256,10 +261,18 @@ function claudeFirstRecordCwd(file) {
     const n = readSync(fd, buf, 0, CLAUDE_SCAN_HEAD_BYTES, 0);
     if (n <= 0) return null;
     const head = buf.toString('utf8', 0, n);
-    const nl = head.indexOf('\n');
-    const firstLine = nl === -1 ? head : head.slice(0, nl);
-    const rec = JSON.parse(firstLine);
-    return rec && typeof rec.cwd === 'string' && rec.cwd !== '' ? rec.cwd : null;
+    for (const line of head.split('\n')) {
+      const t = line.trim();
+      if (t === '') continue;
+      let rec;
+      try {
+        rec = JSON.parse(t);
+      } catch {
+        continue; // 坏行（含被 64KB 截断的行）跳过，继续找带 cwd 的记录
+      }
+      if (rec && typeof rec === 'object' && typeof rec.cwd === 'string' && rec.cwd !== '') return rec.cwd;
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -330,16 +343,22 @@ export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2
 }
 
 /**
- * 转录 generation（B8）：第一条带非空 uuid 的记录的 uuid；整份转录都没有 uuid 时
- * 取第一行文本（不含换行）的 sha256（hex）。同一份转录多次读取得到同一个值；
- * 宿主文件级压缩（compact）/ 按 uuid 删消息（rewind）改写首条后值改变——后续任务
- * 把它写进段锚，用来在转录被改写后重新计数。
+ * 转录 generation（B8；B10 改取法）：第一条 `type` 为 user / assistant 且带非空 uuid 的记录的
+ * uuid；没有则退回「第一条带非空 uuid 的记录」的 uuid（如宿主写在文件头的 summary 标题行）；
+ * 整份转录都没有 uuid 时取第一行文本（不含换行）的 sha256（hex）。
+ * 同一份转录多次读取得到同一个值；宿主文件级压缩（compact）/ 按 uuid 删消息（rewind）改写后
+ * 值改变——段锚靠它发现「代际变了」。B10 取法的理由：宿主日后若在文件头前插入非消息记录
+ * （如 summary 标题行），不应让整份账本被判改写而全量重捕——以第一条消息记录的 uuid 为准。
  * @param {string} raw 转录原文
  * @param {object[]} records 解析后的记录
  * @returns {string}
  */
 function claudeTranscriptGeneration(raw, records) {
-  for (const rec of records) {
+  for (const rec of Array.isArray(records) ? records : []) {
+    if (rec && (rec.type === 'user' || rec.type === 'assistant')
+      && typeof rec.uuid === 'string' && rec.uuid !== '') return rec.uuid;
+  }
+  for (const rec of Array.isArray(records) ? records : []) {
     if (rec && typeof rec.uuid === 'string' && rec.uuid !== '') return rec.uuid;
   }
   return createHash('sha256').update(String(raw).split('\n')[0]).digest('hex');

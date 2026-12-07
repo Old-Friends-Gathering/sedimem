@@ -279,7 +279,7 @@ describe('capture: captureTask', () => {
       memoHome: home, taskId: 'task-dry', cwd: CWD, sessionsRoot, clock: fixedClock(), dryRun: true,
     });
     assert.equal(dry.created, 0);
-    assert.deepEqual(Object.keys(dry).sort(), ['created', 'segments', 'skipped'], '返回形状只含 SPEC 三键');
+    assert.deepEqual(Object.keys(dry).sort(), ['created', 'segments', 'skipped', 'staleTombstoneErrors'], '返回形状（B10 起恒带 staleTombstoneErrors，恒为空数组）');
     assert.equal(dry.segments.length, 1);
     assert.equal(existsSync(segmentsFile(home, 'task-dry')), false, 'dryRun 不得创建段文件');
     assert.deepEqual(readSegments({ memoHome: home, taskId: 'task-dry' }), { segments: [], badLines: 0 });

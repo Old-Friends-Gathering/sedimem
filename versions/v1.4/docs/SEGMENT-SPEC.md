@@ -55,6 +55,13 @@ Claude 来源的段锚多记三个可选字段：
 （`captureTask` 经 `staleSegmentIds` 放行），新内容从 turn 1 重新计数——**账本里可能出现内容重复的段**，
 失效的旧段保留为历史；对失效旧段 `expand` 报 `E_TRANSCRIPT_REWRITTEN`（§7）。
 
+**失效段的墓碑（v1.4.4 B10）**：转录被宿主改写后，`captureTask`（Claude 分支）在全部新段追加成功之后
+对每个失效段调 `deleteSegment`（reason `transcript-rewritten`）：`segments.jsonl` 只追加一行
+`segment-tombstone`，原行字节级保留为历史；`readSegments` 过滤带墓碑的段，brief / 段列表 / `index.json`
+自动不再把它们当现行事实。打墓碑前（改写后、下次捕获前）按 id 直接展开失效段报 `E_TRANSCRIPT_REWRITTEN`；
+打墓碑后该 id 从读视图消失，再按 id 展开得到 `E_NOT_FOUND`。已知局限：`anchorStillValid` 只核对段首、
+段末 turn 的 uuid——**中间**被改写而首、末 turn 的 uuid 都不变时判有效（漏检，如实声明）。
+
 **`source.kind` 枚举（v1.4.4）**：`dsh | codex | claude | agy`。`kind` 决定 `source` 的附加字段：
 `dsh` 带 `frames`（zstd 帧数）；`codex` / `claude` 带 `events`（原始记录数）；`agy` 带 `events` +
 `skippedSteps`（未识别为 turn 的 step 数）。对应读取器（`src/session/`）：`readDshTranscript`（`~/.dsh/sessions`）、
@@ -81,7 +88,8 @@ export function archiveTask({memoHome, taskId}): {movedTo}                      
 ```js
 export function planSegments({turns, covered, maxTurnsPerSegment=120}): Array<{fromSeq,toSeq,turns}>
 export function extractSegment({turns, fromSeq, toSeq, mode='rules', llmPort, policy}): segment  // 不含 id/taskId
-export function captureTask({memoHome, taskId, cwd, mode='rules', llmPort, dryRun=false}): {created, skipped, segments}
+export function captureTask({memoHome, taskId, cwd, mode='rules', llmPort, dryRun=false}): {created, skipped, segments, staleTombstoneErrors, sourceStats?}
+// staleTombstoneErrors（v1.4.4 B10）：失效段打墓碑失败清单（Claude 分支）；sourceStats：agy 在 created:0 时带回的来源统计
 ```
 
 - 规则抽取零 token：`files` 从文本里 `src/…`/`tests/…`/`docs/…` 路径匹配；`decisions` 抓「决定/改为/采用/不再」；`gotchas` 抓「坑/注意/踩了/原来/必须」；`pendingJobs` 抓「TODO/待/还没」；`nextSteps` 抓「下一步/接着/然后」。
@@ -118,8 +126,10 @@ export function expandSegment({memoHome, taskId, segmentId, toFile, sessionsRoot
 - 只允许本地 CLI 调用；MCP 不暴露。
 - B9 起按段的 `source.kind` 选择读取器还原：dsh（或历史段缺 kind）走 zstd/JSONL 原路径；
   codex / claude / agy 各用自己的会话读取器；未知来源报 `E_TRANSCRIPT_UNAVAILABLE`。
-- 序号一律经 `capture.js` 的 `turnsWithSeq`（唯一口径）。按 `anchor.fromSeq/toSeq` 从转录里取 turn，
-  拼成 `[seq] role: text` 行文本。
+- 序号一律经 `capture.js` 的 `turnsWithSeq`（唯一口径）。dsh 路径的序号按「产生 turn 的记录序」
+  从 1 起（B10：与捕获同口径，`turn/start` 等非消息事件不占号，不再挂记录自带的 `rec.seq`）；
+  agy 用 `seq = idx + 1`（可能有洞），claude / codex 用下标 + 1。按 `anchor.fromSeq/toSeq` 从转录里
+  取 turn，拼成 `[seq] role: text` 行文本。
 - Claude 段（锚带 generation/fromUuid/toUuid）还原前先 `anchorStillValid` 判定；转录被宿主 compact /
   rewind 改写后锚失效 → 抛 `E_TRANSCRIPT_REWRITTEN`，绝不静默返回错位内容。
 
@@ -129,4 +139,7 @@ export function expandSegment({memoHome, taskId, segmentId, toFile, sessionsRoot
 （v1.4.4 B9：Claude 段锚失效——转录已被宿主压缩或改写，无法按原区间还原）、`E_SEGMENT_OVERLAP`
 （区间相交，捕获用 `E_ALREADY_CAPTURED`）、`E_NOT_FOUND`（任务/段不存在）、`E_INVALID_ARG`、
 `E_LEDGER_CORRUPT`（segments.jsonl 坏行）、`E_AGY_FORMAT_UNSUPPORTED`（v1.4.4：agy 会话库格式与已知布局
-不符——缺 steps 表/step_payload 列、payload 解不开、有步但零正文，fail-loud 不静默）。
+不符——缺 steps 表/step_payload 列、payload 解不开、有步但零正文、v1.4.4 B10 起枚举取值越界
+（status 列或载荷 f4 不在 0–11、来源 f5.f3 不在 0–5）、已知正文步（DONE 的 14/15 非系统步）零正文，
+fail-loud 不静默；取值都在枚举内但全部正文步非 DONE 时不抛，返回 0 条 turn，`captureTask` 在
+`created: 0` 时经 `sourceStats` 带回 `incompleteSteps / systemSteps / unknownTypes / badPayloads`）。
