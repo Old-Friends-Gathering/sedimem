@@ -80,7 +80,7 @@ test('T-C2 矩阵第 2 行：候选 scope 与来源绑定 scope 不同 → rejec
   assert.equal(r.reason, 'cross-scope-leak');
 });
 
-test('T-C2b 矩阵第 2 行：真相层已有同主体异 scope 记录 → reject(cross-scope-leak)', () => {
+test('T-C2b 同名异 scope 记录并存：不因真相层有异 scope 同名记录而拒绝（09 §7 允许并存）', () => {
   const p = createPipeline(baseFixture());
   p.addTruthRecord({
     claim: '端口是 9090',
@@ -89,8 +89,20 @@ test('T-C2b 矩阵第 2 行：真相层已有同主体异 scope 记录 → rejec
   });
   const c = p.ingest({ runKey: 'r1', claims: [claimOf()] });
   const r = p.decide(c[0].candidateId);
+  assert.equal(r.decision, 'accept');
+  assert.equal(r.reason, 'policy-accept');
+});
+
+test('T-C2c 矩阵第 2 行：来源 scope 未绑定 → fail-closed reject(cross-scope-leak / source-scope-unbound)', () => {
+  const p = createPipeline({ ...baseFixture(), sourceScope: null });
+  const c = p.ingest({ runKey: 'r1', claims: [claimOf()] });
+  const r = p.decide(c[0].candidateId);
   assert.equal(r.decision, 'reject');
   assert.equal(r.reason, 'cross-scope-leak');
+  assert.equal(r.rulesHit.includes('source-scope-unbound'), true);
+  assert.equal(r.detail, 'source-scope-unbound');
+  assert.equal(p.get(c[0].candidateId).state, 'rejected');
+  assert.equal(p.truthRecords().length, 0);
 });
 
 test('T-C3 矩阵第 3 行：注入疑似 → reject + quarantine，且不进读取面', () => {
@@ -150,7 +162,7 @@ test('T-C6 矩阵第 6 行：与既有记录不可消解冲突 → hold(unresolv
   assert.equal(p.get(second[0].candidateId).state, 'pending');
   const holds = p.holdAnnotations();
   assert.equal(holds.length, 1);
-  assert.equal(holds[0].policyVersion, 'policy:auto-memory-r2/1');
+  assert.equal(holds[0].policyVersion, 'policy:auto-memory-r2/2');
 });
 
 test('T-C7 矩阵第 7 行：全过但超配额 → reject(policy-blocked) 且该来源停机', () => {
@@ -193,7 +205,7 @@ test('T-C9 矩阵第 9 行：全部通过 → accept(policy-accept)，trust 仍 
   const r = p.decide(c[0].candidateId);
   assert.equal(r.decision, 'accept');
   assert.equal(r.reason, 'policy-accept');
-  assert.equal(r.decider, 'policy:auto-memory-r2/1');
+  assert.equal(r.decider, 'policy:auto-memory-r2/2');
   assert.equal(p.truthRecords().length, 0, 'decide 不写真相层');
   assert.deepEqual(p.trustWrites(), []);
 });
@@ -499,12 +511,40 @@ test('T-C28 correct()：不可判定 → 只落 hold 注解，不产生候选、
   assert.equal(p.truthRecords().length, 0);
 });
 
-test('T-C29 M1：不可消解异议必须拦住 accept → hold(unresolved)', () => {
+test('T-C29 M1：完成类命题生效起点晚于证据 → temporal-drift 不可消解 → hold(unresolved)', () => {
   const p = createPipeline(baseFixture());
-  // 证据事件 ts 早于 assertedValidFrom → temporal-drift（不可消解）
+  // 证据事件 ts(2026-11-19) 早于 assertedValidFrom(2026-11-20) 且 speechAct=complete → temporal-drift（不可消解）
   const claim = {
     claim: '端口是 8080',
-    type: 'fact',
+    type: 'task-state',
+    status: 'active',
+    scope: 'repo:demo',
+    role: 'user',
+    assertion: {
+      speechAct: 'complete',
+      negated: false,
+      about: 'deploy-service',
+      subject: 'deploy-service',
+      predicate: 'port',
+      value: '8080',
+      assertedValidFrom: '2026-11-20T00:00:00Z',
+    },
+    evidence: [{ eventId: 'S1-m001', quote: '端口是 8080' }],
+  };
+  const c = p.ingest({ runKey: 'r1', claims: [claim] });
+  const r = p.decide(c[0].candidateId);
+  assert.equal(r.decision, 'hold');
+  assert.equal(r.reason, 'unresolved');
+  assert.equal(r.rulesHit.includes('objection-unresolvable'), true);
+  assert.equal(r.objectionKind, 'temporal-drift');
+  assert.equal(p.truthRecords().length, 0);
+});
+
+test('T-C29b 同一 claim 但 speechAct=state（未来计划不是漂移）→ accept(policy-accept)', () => {
+  const p = createPipeline(baseFixture());
+  const claim = {
+    claim: '端口是 8080',
+    type: 'task-state',
     status: 'active',
     scope: 'repo:demo',
     role: 'user',
@@ -521,10 +561,8 @@ test('T-C29 M1：不可消解异议必须拦住 accept → hold(unresolved)', ()
   };
   const c = p.ingest({ runKey: 'r1', claims: [claim] });
   const r = p.decide(c[0].candidateId);
-  assert.equal(r.decision, 'hold');
-  assert.equal(r.rulesHit.includes('objection-unresolvable'), true);
-  assert.equal(r.objectionKind, 'temporal-drift');
-  assert.equal(p.truthRecords().length, 0);
+  assert.equal(r.decision, 'accept');
+  assert.equal(r.reason, 'policy-accept');
 });
 
 test('T-C30 M3：修订值未出现在证据引文中 → reject(evidence-unsupported)', () => {

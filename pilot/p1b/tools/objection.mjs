@@ -118,23 +118,25 @@ export function generateObjection({ claim, truth = [], sourceScope = null, objec
     return out;
   }
 
-  // 2) temporal-drift：证据事件时间早于业务生效起点 → 不可消解
-  const from = a.assertedValidFrom;
-  if (from) {
-    const fromMs = Date.parse(from);
-    const drifted = evidence.some((e) => {
-      const tsMs = Date.parse(e.ts ?? '');
-      return Number.isFinite(tsMs) && Number.isFinite(fromMs) && tsMs < fromMs;
-    });
-    if (drifted) {
-      out.objection = {
-        kind: 'temporal-drift',
-        resolvable: false,
-        reason: '证据事件时间早于 assertedValidFrom',
-        targetRecordId: null,
-      };
-      return out;
-    }
+  // 2) temporal-drift（r3，09 §5）：只查真矛盾——完成类命题的业务生效起点晚于全部证据时间。
+  //    计划/排期类命题（speechAct != complete）合法携带晚于证据时间的 assertedValidFrom，不算漂移；
+  //    任一证据 ts 不可解析 → 无法判定，不生成。
+  const fromMs = Date.parse(a.assertedValidFrom ?? '');
+  const tsMsList = evidence.map((e) => Date.parse(e.ts ?? ''));
+  if (
+    a.speechAct === 'complete' &&
+    Number.isFinite(fromMs) &&
+    evidence.length > 0 &&
+    tsMsList.every((ms) => Number.isFinite(ms)) &&
+    tsMsList.every((ms) => ms < fromMs)
+  ) {
+    out.objection = {
+      kind: 'temporal-drift',
+      resolvable: false,
+      reason: '完成类命题的业务生效起点晚于全部证据时间',
+      targetRecordId: null,
+    };
+    return out;
   }
 
   // 3) quote-value-mismatch：引文字面值不含 assertion.value → 需要更正信息才能消解

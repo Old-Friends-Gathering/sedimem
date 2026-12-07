@@ -178,6 +178,14 @@ const QUESTION_RE = /[?？]|吗|呢|是否|了没|了么|没有呢/iu;
 // 英文疑问式（无问号也算提问）：is/are/did/does/can/has/have/was/were/will + 完成类词
 const EN_QUESTION_RE = /\b(?:is|are|did|does|can|could|has|have|was|were|will|would)\b[^.?!]*\b(?:finished|done|complete|completed|fixed|deployed)\b/iu;
 
+/**
+ * isQuestion(text) -> boolean：文本是否为疑问句（中文疑问标记/问号，或英文疑问式）。
+ * 从 checkComplete 的「用户疑问句不构成完成证据」判断抽出，供其它模块复用。
+ */
+export function isQuestion(text) {
+  return QUESTION_RE.test(text) || EN_QUESTION_RE.test(text);
+}
+
 function checkComplete(claimObj, assertion, evidence) {
   if (assertion.speechAct !== 'complete') return [];
   const violations = [];
@@ -191,8 +199,7 @@ function checkComplete(claimObj, assertion, evidence) {
     const quote = e.quote || '';
     if (role === 'tool' || role.startsWith('tool:')) continue; // 工具输出即通过
     if (role === 'user') {
-      const isQuestion = QUESTION_RE.test(quote) || EN_QUESTION_RE.test(quote);
-      if (isQuestion) {
+      if (isQuestion(quote)) {
         violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: 用户证据为疑问句，不构成完成证据` });
       }
       continue; // 陈述句通过：用户的直接陈述即确认

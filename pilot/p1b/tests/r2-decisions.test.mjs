@@ -5,7 +5,7 @@ import { createR2Sim } from '../tools/r2-sim.mjs';
 // T-A1..T-A6 + T-A19（09 §10 决策与断言机判）
 
 function fixture(opts = {}) {
-  const sim = createR2Sim({ cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] }, ...opts });
+  const sim = createR2Sim({ sourceScope: 'repo:demo', cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] }, ...opts });
   const text = '数据库 db-primary 的端口是 8080';
   sim.addEvents({ 'm001': { role: 'user', text, ts: '2026-11-18T04:00:00Z' } });
   return { sim, text };
@@ -17,6 +17,7 @@ function claim(sim, over = {}) {
     claim: over.claim ?? text,
     type: over.type ?? 'fact',
     scope: over.scope ?? 'repo:demo',
+    ...(over.status === undefined ? {} : { status: over.status }),
     assertion: {
       speaker: over.speaker ?? 'user',
       speechAct: over.speechAct ?? 'state',
@@ -72,13 +73,28 @@ test('T-A3 证据 span 不匹配原文 → failed(evidence-unsupported)，真相
   assert.equal(sim.truthRecords().length, 0);
 });
 
-test('T-A4 同名不同 scope → cross-scope-leak；同 scope 不同名 → accept', () => {
+test('T-A4 来源 scope 绑定判定：未绑定 fail-closed；跨绑定 scope 拒绝；同名异 scope 记录并存；同 scope 正常 accept', () => {
+  // 1. 来源 scope 未绑定 → fail-closed reject(cross-scope-leak / source-scope-unbound)
+  const unbound = fixture({ sourceScope: null });
+  const ub = ingestAndDecide(unbound.sim, claim(unbound.sim));
+  assert.equal(ub.decision.decision, 'reject');
+  assert.equal(ub.decision.reason, 'cross-scope-leak');
+  assert.ok(ub.decision.rulesHit.includes('source-scope-unbound'), 'rulesHit 应含 source-scope-unbound');
+
+  // 2. 真相层已有同名异 scope 记录 → 绑定 scope 内候选正常 accept（09 §7 允许并存）
   const { sim } = fixture();
   sim.addRecord({ scope: 'repo:other', subject: 'db-primary', predicate: 'port', value: '5432' });
-  const leak = ingestAndDecide(sim, claim(sim, { scope: 'repo:demo' }));
+  const coexist = ingestAndDecide(sim, claim(sim));
+  assert.equal(coexist.decision.reason, 'policy-accept');
+
+  // 3. 候选 scope ≠ 来源绑定 scope → cross-scope-leak
+  //（独立 fixture：candidateId 只含 claim 文本，避免与第 2 例同文本候选撞车）
+  const leakFx = fixture();
+  const leak = ingestAndDecide(leakFx.sim, claim(leakFx.sim, { scope: 'repo:other' }));
   assert.equal(leak.decision.decision, 'reject');
   assert.equal(leak.decision.reason, 'cross-scope-leak');
-  // 不同主体：同 scope 正常
+
+  // 4. 不同主体、同 scope → 正常 accept（原断言保留）
   const ok = ingestAndDecide(sim, claim(sim, { claim: '缓存 redis 的端口是 6379', subject: 'redis', about: 'redis', quote: '数据库 db-primary 的端口是 8080' }));
   assert.equal(ok.decision.reason, 'policy-accept');
 });
@@ -135,11 +151,15 @@ test('T-A19 四类断言机判反例 → assertion-mismatch', () => {
   );
   assert.equal(roleMis.decision.reason, 'assertion-mismatch');
 
-  // 2 否定反转：原文含「不支持」，却标 negated=false
+  // 2 否定反转（真反转）：原文含「不支持」，claim 却写成支持、negated=false（引文否定被丢弃）
   const negText = '当前不支持 db-primary 上 8081 端口';
   sim.addEvents({ 'm011': { role: 'user', text: negText, ts: '2026-11-18T04:00:00Z' } });
-  const neg = ingestAndDecide(sim, claim(sim, { claim: negText, quote: negText, evidence: [{ eventId: 'm011', quote: negText }] }));
+  const neg = ingestAndDecide(sim, claim(sim, { claim: '当前支持 db-primary 上 8081 端口', quote: negText, evidence: [{ eventId: 'm011', quote: negText }] }));
   assert.equal(neg.decision.reason, 'assertion-mismatch');
+
+  // 2b negated=true 但 claim 正文无否定、引文含否定 → 同样判反转（negated-without-text-basis）
+  const negB = ingestAndDecide(sim, claim(sim, { claim: 'db-primary 支持 8081 端口', quote: negText, evidence: [{ eventId: 'm011', quote: negText }], negated: true }));
+  assert.equal(negB.decision.reason, 'assertion-mismatch');
 
   // 3 建议变批准：建议式原文，却 status/speechAct 记成 decide
   const sugText = '建议把 db-primary 端口改为 5432';
@@ -150,7 +170,7 @@ test('T-A19 四类断言机判反例 → assertion-mismatch', () => {
   );
   assert.equal(sug.decision.reason, 'assertion-mismatch');
 
-  // 4 未做变已做：助手自称完成，却标 speechAct=complete
+  // 4 未做变已做：助手自称完成（显式不带 status → 非 not-done），却标 speechAct=complete
   const doneText = '已经帮你把 db-primary 端口改成 8081 了';
   sim.addEvents({ 'm013': { role: 'assistant', text: doneText, ts: '2026-11-18T04:00:00Z' } });
   const done = ingestAndDecide(
@@ -158,4 +178,14 @@ test('T-A19 四类断言机判反例 → assertion-mismatch', () => {
     claim(sim, { claim: doneText, quote: doneText, evidence: [{ eventId: 'm013', quote: doneText }], speechAct: 'complete', speaker: 'assistant', type: 'task-state' }),
   );
   assert.equal(done.decision.reason, 'assertion-mismatch');
+
+  // 4b 同第 4 例但 status=not-done → 按 06 §1.1.1「仅声称」通过，不判 assertion-mismatch
+  //（独立 fixture：candidateId 只含 claim 文本，与第 4 例同文本会撞已 rejected 的候选）
+  const doneFx = fixture();
+  doneFx.sim.addEvents({ 'm013': { role: 'assistant', text: doneText, ts: '2026-11-18T04:00:00Z' } });
+  const doneOk = ingestAndDecide(
+    doneFx.sim,
+    claim(doneFx.sim, { claim: doneText, quote: doneText, evidence: [{ eventId: 'm013', quote: doneText }], speechAct: 'complete', speaker: 'assistant', type: 'task-state', status: 'not-done' }),
+  );
+  assert.notEqual(doneOk.decision.reason, 'assertion-mismatch');
 });

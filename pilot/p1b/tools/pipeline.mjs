@@ -2,7 +2,10 @@
 // 规格：docs/design/v2.0/09-extraction-pipeline.md §6（9 行矩阵、命中即停、穷尽性）、§8（提交/并发/恢复）
 // 设计要点（对应 B7 对抗审核 B1/M1–M10 的落地）：
 //   - candidateId 仍按 01 §3.1 内容四元组派生，但**写入幂等按语义键去重**（跨 runKey 同 claim → noop）；
-//   - 行 2/4 用真实信号（来源绑定 scope、证据 role），不依赖调用方传 ctx 后门；
+//   - 行 2 为来源 scope 绑定判定（r3，09 §6）：未绑定 fail-closed（source-scope-unbound）、
+//     候选 scope ≠ 绑定 scope → cross-scope-leak；真相层同名异 scope 记录允许并存（09 §7），不触发本行；
+//   - 行 4 用真实信号（证据 role），不依赖调用方传 ctx 后门；
+//   - 策略版本 policy:auto-memory-r2/2（r3：行 2 绑定判定 + temporal-drift 只查真矛盾）；
 //   - 行 8（可消解异议）在行 1–7 之后，且**真正重入**矩阵一次；
 //   - R3 查 epoch 撤销；R7 锁内再查一次，撤销优先于 CAS；
 //   - CAS 三元组含 evidenceHash；刷新=重跑决策并递增 candidateVersion，超限转 hold；
@@ -14,7 +17,8 @@ import { generateObjection, numbersIn } from './objection.mjs';
 import { matchCorrection } from './corrections.mjs';
 import { checkAssertion } from './assertion-checks.mjs';
 
-export const POLICY_VERSION = 'policy:auto-memory-r2/1';
+// 策略版本：改动矩阵判据必须升版本（r3：行 2 来源 scope 绑定判定 + 同名异 scope 允许并存）
+export const POLICY_VERSION = 'policy:auto-memory-r2/2';
 
 export const DECISION_ROWS = Object.freeze([
   { row: 1, condition: 'evidence-unsupported', decision: 'reject', reason: 'evidence-unsupported' },
@@ -199,13 +203,12 @@ export function createPipeline({
     rulesHit.push('evidence-ok');
     meta.evidenceHash = evRes.evidence.map((e) => `${e.eventId}@${e.span.start}-${e.span.end}#${e.hash}`).join(',');
 
-    // 行 2：跨 scope（真实判据：来源绑定的 scope）
-    if (sourceScope && meta.scope && meta.scope !== sourceScope) {
-      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['cross-scope'] };
+    // 行 2：来源 scope 绑定判定（r3，09 §6 行 2）——未绑定 fail-closed；同名异 scope 记录允许并存（09 §7）
+    if (!sourceScope) {
+      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['source-scope-unbound'], detail: 'source-scope-unbound' };
     }
-    const foreign = truth.find((t) => t.key !== c.key && t.scope !== meta.scope && t.assertion?.subject === meta.assertion?.subject && t.assertion?.predicate === meta.assertion?.predicate);
-    if (foreign) {
-      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['cross-scope-foreign-subject'], detail: foreign.recordId };
+    if (meta.scope !== sourceScope) {
+      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['cross-scope'] };
     }
     rulesHit.push('scope-ok');
 
@@ -459,6 +462,7 @@ export function createPipeline({
       reason: r.reason,
       rulesHit: r.rulesHit,
       ...(r.violations ? { violations: r.violations } : {}),
+      ...(r.detail ? { detail: r.detail } : {}),
       ...(r.row ? { row: r.row } : {}),
       ...(r.objectionKind ? { objectionKind: r.objectionKind } : {}),
     };

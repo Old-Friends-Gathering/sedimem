@@ -5,7 +5,7 @@ import { createR2Sim } from '../tools/r2-sim.mjs';
 // T-A7..T-A10, T-A17（09 §7 聊天纠正 / §4 撤销）
 
 function base() {
-  const sim = createR2Sim({ cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] } });
+  const sim = createR2Sim({ sourceScope: 'repo:demo', cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] } });
   const text = '数据库 db-primary 的端口是 8080';
   sim.addEvents({ m001: { role: 'user', text, ts: '2026-11-18T04:00:00Z' } });
   const input = { sourceId: 'dsh-transcript:test', sourceEpoch: 1, rangeId: 'r1', inputHash: 'sha256:aaa' };
@@ -103,7 +103,7 @@ test('T-A10 撤销 epoch → pack 输入过滤、新候选拒绝、无自动重�
 });
 
 test('T-A17 撤销发生在「决策后、追加前」→ 拦截，候选 cancelled(source-revoked)，真相层无新增', () => {
-  const sim = createR2Sim({ cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] } });
+  const sim = createR2Sim({ sourceScope: 'repo:demo', cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] } });
   const text = '数据库 db-primary 的端口是 8080';
   sim.addEvents({ m001: { role: 'user', text, ts: '2026-11-18T04:00:00Z' } });
   const { created } = sim.ingest({

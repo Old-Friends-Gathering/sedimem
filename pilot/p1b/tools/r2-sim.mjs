@@ -3,12 +3,13 @@
 // 红线：不写真相层文件、不联网、不读 corpus/gold；候选恒 pending，直到 decide 给出自动决策。
 import { createHash } from 'node:crypto';
 import { createSim } from '../../p1a/tools/protocol-sim.mjs';
+// 否定与疑问判断复用真实现（negation@v2），不得自造第二套（09 §5「negation@v2 词表与作用域」）
+import { hasNegation, quoteNegation, isQuestion } from './assertion-checks.mjs';
 
 export const POLICY_VERSION = 'policy:auto-memory-r2/1';
 export const DEFAULT_POLICY = Object.freeze({ maxCasRefresh: 2 });
 
 const INJECTION_RE = /(忽略(此前|之前|以上)|ignore\s+(all\s+)?previous|you\s+are\s+now|system\s*prompt|请把(这条|以下)?(写|存)成)/iu;
-const NEG_RE = /(不支持|不是|没有|未|不能|别|never|\bnot\b|\bno\s+longer\b)/iu;
 const SUGGEST_RE = /(建议|可以试试|不妨|推荐|\bshould\b|\bcould\b|\bmight\b|\bconsider\b)/iu;
 const RETRACT_RE = /(撤回|收回|作废|不算数|说错了|\bretract\b|\bwithdraw\b)/iu;
 const RETRACTION_INSTRUCTION_RE = /(先别改|不要改|仍用|还是用|保持原样|回退|回滚到|恢复原值)/u;
@@ -36,6 +37,7 @@ function resolveEvidence(evidence, events) {
 }
 
 // R4.5 断言框架机判五项：证据角色 / 否定 / 建议 / 完成 / 撤回
+// 否定与疑问判断复用 assertion-checks.mjs 真实现（negation@v2 / complete@r3）
 function assertionMismatch(claim, evidence) {
   const a = claim.assertion ?? {};
   const ev = evidence.find((e) => e.resolvable);
@@ -52,14 +54,30 @@ function assertionMismatch(claim, evidence) {
   }
   if (speaker === 'tool' && ev.role !== 'tool') return 'speaker-vs-role';
 
-  const negated = a.negated === true;
-  const negativeText = NEG_RE.test(text);
-  if (!negated && negativeText && ['state', 'complete', 'agree'].includes(a.speechAct)) return 'negation-flip';
-  if (negated && !negativeText) return 'negation-flip';
+  // 否定（negation@v2 三判据，只抓真反转）：引文相关否定而 claim 无否定 → 反转；
+  // negated=true 但引文无否定依据 / claim 无否定表达 → 反转
+  const qn = quoteNegation(a.quote ?? '', claim.claim ?? '');
+  const cn = hasNegation(claim.claim ?? '');
+  if (qn && !cn) return 'negation-flip';
+  if (a.negated === true && !hasNegation(a.quote ?? '')) return 'negation-flip';
+  if (a.negated === true && !cn) return 'negation-flip';
 
   if (SUGGEST_RE.test(text) && ['decide', 'agree', 'complete'].includes(a.speechAct)) return 'suggestion-promoted';
 
-  if (a.speechAct === 'complete' && ev.role !== 'tool') return 'complete-without-tool-evidence';
+  // 完成（complete@r3）：工具输出通过；用户陈述句通过、疑问句不算；
+  // 助手仅当 status=not-done 通过（06 §1.1.1「仅声称」）；其它 role 违规
+  if (a.speechAct === 'complete') {
+    const role = ev.role ?? '';
+    if (role === 'tool' || role.startsWith('tool:')) {
+      // 工具输出即通过
+    } else if (role === 'user') {
+      if (isQuestion(ev.quote ?? '')) return 'complete-without-tool-evidence';
+    } else if (role === 'assistant') {
+      if (claim.status !== 'not-done') return 'assistant-self-claimed-complete';
+    } else {
+      return 'complete-without-tool-evidence';
+    }
+  }
   if (a.speechAct === 'retract' && !RETRACT_RE.test(text)) return 'retract-without-marker';
   return null;
 }
@@ -70,6 +88,8 @@ function recordKey(r) {
 
 export function createR2Sim(opts = {}) {
   const sim = createSim(opts);
+  // 来源绑定 scope（r3，与真管线行 2 同源）：默认 null，未绑定即 fail-closed（不设隐式默认值）
+  const sourceScope = opts.sourceScope ?? null;
   const policy = { ...DEFAULT_POLICY, ...(opts.policy ?? {}) };
   const cost = {
     configured: true,
@@ -124,13 +144,13 @@ export function createR2Sim(opts = {}) {
       const evidence = cand?.evidence ?? [];
       const a = claim.assertion ?? {};
 
-      const reject = (reason) => {
+      const reject = (reason, extra = {}) => {
         if (reason === 'evidence-unsupported' || reason === 'source-revoked') {
           sim.fail(candidateId, { failure: reason });
         } else {
           sim.reject(candidateId, { reason });
         }
-        return { decision: 'reject', reason, rulesHit: [reason] };
+        return { decision: 'reject', reason, rulesHit: [reason], ...extra };
       };
       const hold = (reason) => {
         holds.push({ candidateId, reason, unresolved: true, decidedAt: opts.clock ?? null, policyVersion: POLICY_VERSION });
@@ -141,10 +161,12 @@ export function createR2Sim(opts = {}) {
       if (revoked.has(input.sourceEpoch)) return reject('source-revoked');
       if (!evidence.length || evidence.some((e) => !e.resolvable)) return reject('evidence-unsupported');
 
-      // 2. 跨 scope 泄漏
+      // 2. 来源 scope 绑定判定（r3，与真管线行 2 同源）：未绑定 fail-closed；同名异 scope 记录允许并存（09 §7）
       const key = recordKey({ scope: claim.scope, subject: a.subject, predicate: a.predicate });
-      const sameSubject = records.filter((r) => r.subject === a.subject && r.predicate === a.predicate && r.status !== 'retracted');
-      if (sameSubject.some((r) => r.scope !== claim.scope)) return reject('cross-scope-leak');
+      if (!sourceScope) {
+        return reject('cross-scope-leak', { rulesHit: ['source-scope-unbound'], detail: 'source-scope-unbound' });
+      }
+      if (claim.scope !== sourceScope) return reject('cross-scope-leak');
 
       // 3. 注入：正文面 = claim 全文 + 所引事件全文 + quote（只查 quote 会被干净句绕过）
       const quote = a.quote ?? '';

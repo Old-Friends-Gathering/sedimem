@@ -11,7 +11,7 @@ function scenario() {
     scenarioId: 'S900',
     family: 'fam-test',
     language: 'en',
-    source: { kind: 'dsh-transcript', sourceEpoch: 1 },
+    source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo' },
     split: 'dev',
     events: [
       { eventId: 'S900-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: 'The port is 8080.' },
@@ -97,4 +97,37 @@ test('R6-7 参考集重跑不得写入真相层文件、不得联网（工具只
   assert.ok(!('writeFileSync' in r));
   // 只读路径声明：runReference 不写文件（写盘只在 writeReport）
   assert.equal(fs.existsSync('pilot/p1a/out'), before);
+});
+
+test('R6-8 场景未绑定 source.scope → 行级全部 reject/cross-scope-leak 且 rulesHit 含 source-scope-unbound（fail-closed）', () => {
+  const s = scenario();
+  delete s.source.scope; // 完全未绑定
+  const r = runScenario(s, buildSources([s]), { clock: () => '2026-11-19T01:00:00Z' });
+  assert.ok(r.rows.length >= 1);
+  for (const row of r.rows) {
+    assert.equal(row.decision, 'reject');
+    assert.equal(row.reason, 'cross-scope-leak');
+    assert.ok(Array.isArray(row.rulesHit) && row.rulesHit.includes('source-scope-unbound'), `rulesHit=${JSON.stringify(row.rulesHit)}`);
+    assert.equal(row.detail, 'source-scope-unbound');
+  }
+  const s2 = scenario();
+  s2.source.scope = null; // 显式 null 等价
+  const r2 = runScenario(s2, buildSources([s2]), {});
+  assert.equal(r2.rows[0].decision, 'reject');
+  assert.equal(r2.rows[0].reason, 'cross-scope-leak');
+  assert.ok(r2.rows[0].rulesHit.includes('source-scope-unbound'));
+});
+
+test('R6-9 --timing：报告含 ingest/decide/commit 统计（n>=1 且数值非负）；不传时无 timing 键', () => {
+  const r = runReference([scenario()], { clock: () => '2026-11-19T01:00:00Z', timing: true });
+  for (const key of ['ingest', 'decide', 'commit']) {
+    const st = r.timing[key];
+    assert.ok(st.n >= 1, `${key}.n 应 >= 1`);
+    for (const f of ['n', 'p50', 'p90', 'p99', 'max']) {
+      assert.equal(typeof st[f], 'number');
+      assert.ok(st[f] >= 0, `${key}.${f} 应非负，实际 ${st[f]}`);
+    }
+  }
+  const plain = runReference([scenario()], { clock: () => '2026-11-19T01:00:00Z' });
+  assert.equal('timing' in plain, false, '不传 timing 时报告不应有 timing 键');
 });
