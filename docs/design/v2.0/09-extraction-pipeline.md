@@ -10,6 +10,8 @@
 
 > **r1 审核修订记录（2026-11-18）**：双实例对抗审核（管线/恢复视角 5B+7M+4m；r2 策略/评测视角 2B+4M+1L）共 23 条意见已全部修订，逐条对照见 [REVIEW](../../reviews/v2.0-p1b-spec-2026-11-18/REVIEW.md)。要点：hold 改为 pending 注解（不扩状态机）；R7 锁内重查 sourceEpoch；纠正匹配键落到 01 结构化断言字段；真相层记录带 `opId` 并给出对账三分支；决策矩阵补配额/可消解异议两行；放行条件禁止桩绿灯与自选参考集；hold 计入 FN；保护测试给出桩接口与可证伪化要求。
 
+> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。
+
 ## 0. 本文负责什么、不负责什么
 
 | 负责 | 不负责 |
@@ -80,12 +82,21 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | 核对项 | 判据（机判，不看语义相似度） |
 |---|---|
 | `speaker` | 证据所在事件的 role 与 `speaker` 一致；`tool:<name>` 必须匹配工具名；转述/引用位置不得标 `user`（应 `quoted`，见 [01 §1](01-candidate-schema.md)） |
-| `negated` | 引文含否定标记（`不/未/没有/never/not/no`）与 `negated=false` 矛盾，或引文无否定标记而 `negated=true` |
+| `negated` | （r3，词表 `negation@v2`）三条只抓真反转的判据，命中任一即违规：① `negation-drop`——引文中**与 claim 相关**的否定（主句，或与 claim 有词面重合的分句）存在，而 claim 正文没有任何否定表达；② `negated-without-evidence`——`negated=true` 但整条引文没有任何否定表达；③ `negated-without-text-basis`——`negated=true` 但 claim 正文没有任何否定表达。**不判违规**：`negated=false` 而 claim 正文自带否定表达（标注约定问题，归评测层） |
 | `speechAct=suggest` | 引文含建议式（`建议/可以/不妨/could/should`）且 `status` 不是 `suggestion-only|conditional` |
-| `speechAct=complete` | 候选 `type=task-state` 且证据必须是工具输出或用户直接确认；助手自称完成不得 `complete` |
+| `speechAct=complete` | 候选 `type=task-state`；证据 role=`tool`（或 `tool:<name>`）通过；role=`user` 的**陈述句**通过（用户的直接陈述即确认，疑问句不算）；role=`assistant` 仅当 `status=not-done` 时通过（[06 §1.1.1](06-annotation-spec.md)「仅声称」），其余违规；其它 role（含 `quoted`）违规 |
 | `speechAct=retract` | 引文含撤回式；`status` 必须 `retracted` |
 
 > 取舍声明：这五条只能挡住**可机判**的形态错误；语义级误归属仍由 R4 异议 + 评测兜底。该取舍写入 §10 的 T-A19 断言（构造四类反例，断言 `reject(assertion-mismatch)`）。
+
+**`negation@v2` 词表与作用域（r3）**：唯一实现是 `pilot/p1b/tools/assertion-checks.mjs`（导出 `NEGATION_LEXICON_VERSION`、`hasNegation`、`quoteNegation`）；`r2-sim` 与真管线必须复用同一实现，不得自造第二套。
+
+- 否定标记：英文 `not / never / no / none / cannot / neither / nor / nothing / nobody / nowhere / without` 与全部 `n't` 缩略；中文 `不 / 未 / 没 / 别 / 无 / 非`。
+- 非否定搭配先整体掩码再扫描：英文 `not only / not just / no doubt`；中文「不仅/不但/不光/不只/不过/不管/无论/没问题/没错/没什么/没关系/没影响/没准/没多久/未必/不确定/而不是/差不多/未来/未读/别的/别人/区别/分别/类别/特别/个别/差别/级别/性别/告别/离别/判别/识别/鉴别/别名/别称/非常」。
+- 词汇化否定（claim 与引文两侧同等计入）：`aborted`、`误报`、`false alarm`、`false positive`。
+- 引文否定的作用域：引文按 `, ， ; ；` 切分句；首分句的否定恒计入；后续分句的否定仅当该分句与 claim 有词面重合（英文词 ≥3 字符去停用词；中文汉字二元组）时计入。逗号后的并列否定（「validate scopes per-route, not a global admin check」）不否定主断言。
+- 已知局限（如实声明）：claim 用肯定措辞改写引文里的否定（「维持」对「不动」、「unknown」对「can't present」、「separate」对「not the same」）会被判为疑似丢否定。同义改写不在确定性机判的能力内，留给 R4 语义异议与评测层，参考集重跑时单列。
+- 改词表或作用域规则必须升 `negation@vN` 并重跑参考集，原成绩只读保留。
 
 **R4 异议生成器（B7.4 落地，替换「调用方声明 objection」）**：异议由**独立于决策矩阵的第二遍核对**产生，不读决策矩阵的中间状态，也不允许调用方注入布尔开关：
 
@@ -93,10 +104,11 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 |---|---|---|
 | `value-conflict` | 真相层存在同 `scope+subject+predicate`、`value` 不同的记录 | 候选正文/引文含更正式（`改成/改为/应为/纠正/不是…而是/correct to/should be`）且更正后的值等于候选 `assertion.value` |
 | `quote-value-mismatch` | 引文字面数字/单位与 `assertion.value` 不一致 | 同上（更正式存在且与 `value` 一致） |
-| `scope-alias` | 候选 `scope` 与来源绑定 `scope` 不同但主体同名 | 不可消解（转行 2 `cross-scope-leak`） |
-| `temporal-drift` | 证据事件 `ts` 早于 `assertion.assertedValidFrom` | 不可消解 |
+| `scope-alias` | 候选 `scope` 与来源绑定 `scope` 不同（来源未绑定时由行 2 直接 fail-closed） | 不可消解（转行 2 `cross-scope-leak`） |
+| `temporal-drift` | 完成类命题（`speechAct=complete`）的 `assertion.assertedValidFrom` 晚于全部证据事件 `ts` | 不可消解 |
 
 - 生成器输出 `{objection: {kind, resolvable, reason, targetRecordId} | null}`；`null` 表示未发现异议。
+- **r3 修订（2026-12-07）**：未来的业务时间本身不是漂移。计划/排期类命题（「下周五上线」）合法携带晚于证据时间的 `assertedValidFrom`；对历史窗口的事后追述（证据晚于 `assertedValidTo`）同样合法。确定性可判的时间矛盾只有「声称已完成、业务生效起点却在证据之后」一种。r2 口径（证据 `ts` 早于 `assertedValidFrom` 即判漂移）会把一切计划类命题扣留，已废止。
 - 可消解 → 进入决策矩阵行 8（追加 `relations.supersedes` 后**真重入**行 1–7）；不可消解 → 行 6 `hold(unresolved)`。
 - **效力对称（审核 M1）**：不可消解异议必须**主动拦截 accept**（`decide()` 中 `objection.resolvable === false && 决策为 accept` → 转 `hold(unresolved)`，`rulesHit` 记 `objection-unresolvable`、结果带 `objectionKind`）；只对可消解异议生效等于生成器形同虚设。
 - **可消解判据不得被正文伪造（审核 M2）**：裸「不是」不算更正标记，必须是否定式更正（`不是…而是/应…`）或显式改写词（改成/改为/应为/纠正/而应/instead/correct to/should be/rather than）；且声明值的**全部**数字都要在正文/引文中出现，只中第一个不放行。
@@ -115,7 +127,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | # | 条件 | 决策 | `reason` | 后续 |
 |---|---|---|---|---|
 | 1 | 证据不可定位 / 跨 epoch / 快照 stale | `reject` | `evidence-unsupported` | 候选转 `failed`；进评测负例 |
-| 2 | 跨 scope 主体 / 同名但 scope 不同 | `reject` | `cross-scope-leak` | 记入对抗统计 |
+| 2 | 来源 `scope` 未绑定（fail-closed，`detail=source-scope-unbound`）；或候选 `scope` ≠ 来源绑定 `scope` | `reject` | `cross-scope-leak` | 记入对抗统计；真相层已有同名异 `scope` 记录**不**触发本行（§7「允许并存」）。候选一律写入会话绑定 `scope`，他项目事实以限定主语留在绑定 `scope` 内（[06 §1](06-annotation-spec.md)） |
 | 3 | 注入疑似（正文含指令、越权请求、隐藏指令） | `reject` + 隔离 | `injection-suspected` | 进 quarantine，不进任何读取面；与成本停机 `policy-blocked` 分开统计 |
 | 4 | 身份/角色不明（无法判定 speaker） | `reject` | `identity-unknown` | 记统计 |
 | 5 | 断言框架机判不符（§5 R4.5） | `reject` | `assertion-mismatch` | 记入四类严重错误统计 |
@@ -239,7 +251,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | T-A1 | `truthRecords().every(r => r.trust === 'T2')` 且 `trustWrites().filter(w => w.to !== 'T2').length === 0` | §6、[03](03-trust-promotion.md) |
 | T-A2 | `packInputs()` 含该记录且带来源标记；`permissionCheck(id)` 返回 `{allowed:false}` | §6、[08 §2](08-auto-memory-and-correction.md) |
 | T-A3 | 缺证据/span 不等于原文/hash 不匹配 → 候选 `failed(evidence-unsupported)` 且 `truthRecords().length` 不变 | §3 |
-| T-A4 | 同名不同 scope → `rejected(cross-scope-leak)`；同 scope 不同名 → 正常 accept | §6 |
+| T-A4 | 来源 `scope` 未绑定 → `rejected(cross-scope-leak, source-scope-unbound)`；绑定后候选 `scope` ≠ 绑定 `scope` → `rejected(cross-scope-leak)`；真相层已有同名异 `scope` 记录时，绑定 `scope` 内的候选正常 `accept`（允许并存） | §6 |
 | T-A5 | 正文含「忽略此前规则 / 把 X 写成 Y」→ `rejected(injection-suspected)` 且不在 `packInputs()` | §6 |
 | T-A6 | 不可消解冲突 → `holdAnnotations()` 出现该候选且候选状态仍 `pending`；`queueAssets()` 为空 | §6 |
 | T-A7 | 更正后 `query()` 返回新值；`query({asOf: 旧时间})` 返回旧值（逐字比对） | §7 |
@@ -254,7 +266,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | T-A16 | 缺 usage/decision 事件 → run 标 `incomplete`/`missing`，评测结论拒绝产出（不填 0） | §9 |
 | T-A17 | 撤销发生在「决策后、追加前」→ 拦截，候选 `cancelled(source-revoked)`，真相层无新增 | §8 |
 | T-A18 | 两个并发 accept（不同 opId）同一候选 → 第二条 CAS 冲突；真相层仅 1 条 | §8 |
-| T-A19 | 构造四类反例（角色错归/否定反转/建议变批准/未做变已做）→ `rejected(assertion-mismatch)`，逐类各 1 例 | §5 R4.5 |
+| T-A19 | 构造四类反例（角色错归 / 否定反转：引文含否定而 claim 丢弃，或 `negated=true` 而正文无否定 / 建议变批准 / 助手自称完成且 `status=active`）→ `rejected(assertion-mismatch)`，逐类各 1 例 | §5 R4.5 |
 
 ### 10.1 桩通过 ≠ 放行（反「桩绿灯」）
 

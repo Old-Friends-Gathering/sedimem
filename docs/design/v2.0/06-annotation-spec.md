@@ -4,7 +4,7 @@
 > doc-version: 2.0
 > status: planned
 
-状态：**planned，r2（自动评测策略修订，待实现冻结）**。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。
+状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`**。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
 
 ## 1. gold claim 字段
 
@@ -16,7 +16,7 @@
 | role | 该命题的正确 speaker 归属（user/assistant/tool/unknown） |
 | assertion | **断言框架（机判字段，与候选 01 §1 一一对应）**：`speechAct`（state/suggest/agree/decide/complete/retract 闭集）+ `negated`（布尔）+ `about`（主体）+ `condition`（条件从句或 null）。七类严重错误的 #3 否定反转（negated）、#4 建议变批准（speechAct）、#5 未做变已做（status=not-done）从本字段机判（[04-scoring-and-splits.md](04-scoring-and-splits.md) §4） |
 | type | 闭集 6 类之一（01 §4） |
-| scope | 适用分库 scope。**语义：标注者外部知识**（会话绑定先验）——scope 不从事件文本派生（quote 派生口径只约束 evidence），抽取器的 scope 归属来自宿主绑定上下文，不是文本内容；对抗 same-name-cross-project 的 scope 区分同样依赖绑定先验 + 文本线索。禁止用统一占位 scope 当垃圾桶（R2-F3） |
+| scope | 适用分库 scope = **会话绑定 scope**（宿主绑定先验；r3）。scope 不从事件文本派生，也不因命题描述的是另一个项目而改写：他项目的事实以限定主语留在会话绑定 `scope` 内（「demo-b 的同名 ImagePicker 压缩阈值为 5MB」记在当前会话的 `scope` 下），不跨库写入——与 v1.0.3 起「拒绝跨库写入」的硬门一致。同名跨项目的区分靠 claim 正文的限定主语与 `about`，不靠切换 `scope`。禁止用统一占位 scope 当垃圾桶（R2-F3） |
 | status | 命题状态：active/retracted/conditional/suggestion-only/**not-done**（未完成的期望：工具失败、计划中的动作——支撑严重错误 #5 机判） |
 | time | 双时间：observedAt + assertedValidFrom/To（原文可解析时） |
 | evidence | 期望证据 span（合成语料中精确已知；自动以eventId与原文精确span定位） |
@@ -26,6 +26,10 @@
 | family | 场景家族 ID |
 
 **「无可记」场景**：标注 `shouldReject` 理由（为什么整段无可记：闲聊/纯操作回显/无命题）；无可记场景与正场景互斥（同一输入不得既在 gold 又标无可记）。
+
+**场景字段 `source.scope`（r3 新增，必填）**：该场景会话的宿主绑定 `scope`，形如 `repo:<name>`，写在 `source` 对象里（与 `kind`、`sourceEpoch` 并列）。同一场景下全部 gold 的 `scope` 都必须等于它——包括同名跨项目场景里描述他项目事实的 gold。闸门行 2 以它为绑定先验（[09 §6](09-extraction-pipeline.md)）。无可记场景同样必填，取所在家族的主 `scope`。语料修订 `corpus-r3-2026-12-07` 为 218 个场景补齐该字段，并把 14 条同名跨项目 gold 的 `scope` 改到会话绑定 `scope`（清单见 [B7.7 基线报告](../../reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md)）。
+
+**`negated` 标志的已知局限（r3，如实声明）**：现有参考集（`model-dual-blinded`）对「claim 正文自带否定表达时是否置位」并不一致——同类句式「does not support bulk delete」置 `true` 而「不支持 HEIC」置 `false`。闸门因此不以该标志约束标注约定（[09 §5](09-extraction-pipeline.md) r3 只拦真反转）；评测层仍按 [04 §4](04-scoring-and-splits.md) 逐对比较候选与 gold 的标志，由该不一致带来的噪声在报告中单列。统一重标需要新的参考集版本，不在本轮做。
 
 ### 1.1 命题粒度（granularity@v2，可执行）
 
