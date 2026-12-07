@@ -12,6 +12,10 @@
 
 下面九项冻结表是**r1已交付资产记录**，不是r2实现放行。受影响的1a/1b/5/8及评测流程须按08补自动接纳/纠正保护测试并重冻结；其他资产复用。取消人工前置不抹去旧标注来源限制，也不放宽数值/安全阈值。
 
+## 闸门口径修订 r3（2026-12-07）
+
+参考集重跑逐条核对 `rulesHit` 后修订四项口径：`temporal-drift` 只查完成类命题的真实时间矛盾，不再把「晚于证据时间的未来计划」当异议（[09 §5](09-extraction-pipeline.md) r3）；`negated` 机判升 `negation@v2` 三条判据、只拦真反转，`negated=false` 而正文自带否定归标注约定问题（[06 §1](06-annotation-spec.md) 已声明该标志的内部不一致）；`complete` 认 role=user 的陈述式完成，助手自称完成仍拦；矩阵行 2 改为来源 `scope` 绑定判定（未绑定 fail-closed），移除与 09 §7「允许并存」冲突的同名跨项目规则。重跑结果与残余清单见 [B7.7 基线报告](../../reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md)。
+
 ## 索引
 
 | 文件 | 冻结决策（计划 §2） | 内容 |
@@ -21,14 +25,14 @@
 | [03-trust-promotion.md](03-trust-promotion.md) | 5 来源信任 r2 | 自动接纳不提权，T2结构化陈述可用；待r2冻结 |
 | [04-scoring-and-splits.md](04-scoring-and-splits.md) | 8 测试切分与打分规约 | 家族切分、TP/FP/FN、六硬规则、七类严重错误、防泄漏 |
 | [05-threshold-manifest.md](05-threshold-manifest.md) | 8（数字部分） | 阈值清单与变更协议；机读镜像见 pilot/p1a/config/eval-manifest.json |
-| [06-annotation-spec.md](06-annotation-spec.md) | D2 标注规范 | 参考字段、自动盲评/裁决、来源声明、防泄漏（r2） |
+| [06-annotation-spec.md](06-annotation-spec.md) | D2 标注规范 | 参考字段、自动盲评/裁决、来源声明、防泄漏（r2）；r3 新增场景字段 `source.scope`（会话绑定 scope，必填，全部 gold 的 scope 必须等于它）并声明 `negated` 标志的已知局限 |
 | [07-benefits-observability.md](07-benefits-observability.md) | P1b/P1c 新增范围（非原九项冻结） | 收益看板、任务对照、报告导出、token/净成本/质量口径；planned，未实现 |
 | [08-auto-memory-and-correction.md](08-auto-memory-and-correction.md) | 用户修订r2，替代人工前置 | 自动沉淀/聊天纠正/自动评测；planned，尚未实现生产管线 |
-| [09-extraction-pipeline.md](09-extraction-pipeline.md) | P1b 施工（r2） | 阶段 R0–R8、自动决策矩阵、聊天纠正规则、恢复与幂等、r2 保护测试 T-A1..T-A16、P1b 放行条件 |
+| [09-extraction-pipeline.md](09-extraction-pipeline.md) | P1b 施工（r2） | 阶段 R0–R8、自动决策矩阵、聊天纠正规则、恢复与幂等、r2 保护测试 T-A1..T-A16、P1b 放行条件；r3 修订四项口径：temporal-drift 只查真矛盾、negation@v2 只抓真反转、complete 认用户陈述式、行 2 来源 scope 绑定判定 |
 | [adr-101-tokenizer.md](adr-101-tokenizer.md) | 6 tokenizer | DeepSeek 计数 + 生成模型声明；zai 查证记录 |
 | [adr-102-cost-quota.md](adr-102-cost-quota.md) | 7 成本/容量上限 | 闸门、额度项、出站安全、配置就绪验收 |
 
-机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 1，2026-11-18 冻结）。
+机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 7，2026-12-07 冻结）。v7 变更：新增 `thresholds.assertionLexicon`（negation@v2，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
 
 ## r1九项冻结核验表（对齐计划 §2）
 

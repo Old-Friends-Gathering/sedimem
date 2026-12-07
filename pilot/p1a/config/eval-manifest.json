@@ -1,7 +1,7 @@
 {
-  "manifestVersion": 6,
-  "frozenAt": "2026-11-19T12:30:00Z",
-  "revisionNote": "v6（2026-11-20，B7.6）：新增 timingMetrics 时序指标冻结（纯闸门阶段，不含 LLM 抽取），数值来源 docs/reviews/v2.0-p1b-b76-2026-11-20/BASELINE.md §5；并记录 gateBaseline 参考集重跑基线（accept 率、假阴性归因、七类严重错误 0 的口径限制）。",
+  "manifestVersion": 7,
+  "frozenAt": "2026-12-07T08:30:00Z",
+  "revisionNote": "v7（2026-12-07，B7.7）：新增 thresholds.assertionLexicon（negation@v2）；thresholds.gateBaseline 更新为 r3 闸门重跑结果并标注 regression；语料修订 corpus-r3-2026-12-07（218 场景补 source.scope，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
   "spec": "docs/design/v2.0/05-threshold-manifest.md",
   "stage": "pilot",
   "thresholds": {
@@ -186,6 +186,11 @@
       "source": "06 §1.1（两遍盲评 claim 重合仅 5.6% 的主因是粒度未定义）；校准集 pilot/p1a/granularity/calibration.jsonl",
       "rollback": "改规则必须升版本（granularity@v2）+ 重跑全部参考集与校准集，原成绩只读保留"
     },
+    "assertionLexicon": {
+      "negation": "negation@v2",
+      "source": "09 §5「negation@v2 词表与作用域」；唯一实现 pilot/p1b/tools/assertion-checks.mjs",
+      "rollback": "改词表或作用域规则必须升 negation@vN 并重跑参考集，原成绩只读保留"
+    },
     "timingMetrics": {
       "source": "docs/reviews/v2.0-p1b-b76-2026-11-20/BASELINE.md §5（2026-11-20 实测）",
       "scope": "纯闸门开销：R2 ingest（按场景）、R6 decide（按候选）、R7 commit（按接受候选）；不含 LLM 抽取，禁止与抽取延迟混算",
@@ -219,27 +224,38 @@
       }
     },
     "gateBaseline": {
-      "source": "docs/reviews/v2.0-p1b-b76-2026-11-20/BASELINE.md",
-      "pipelineVersion": "pipeline@b7.6-oracle-gate",
+      "source": "docs/reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md",
+      "pipelineVersion": "pipeline@b7.7-gate-r3",
+      "policyVersion": "policy:auto-memory-r2/2",
+      "lexicon": "negation@v2",
+      "evaluationLabel": "regression",
+      "evaluationNote": "test 集已暴露（04 §6），本结果只能作为 regression，不得当作泛化结论",
       "corpus": {
         "scenarios": 218,
         "gold": 353,
-        "referenceSet": "goldset-v1",
+        "revision": "corpus-r3-2026-12-07",
         "annotationMode": "model-dual-blinded"
       },
       "measured": {
-        "accept": 277,
-        "hold": 17,
-        "reject": 59,
-        "acceptRate": 0.7847,
+        "accept": 341,
+        "hold": 0,
+        "reject": 12,
+        "acceptRate": 0.966,
         "rejectsByReason": {
-          "assertion-mismatch": 53,
-          "cross-scope-leak": 5,
+          "assertion-mismatch": 11,
           "injection-suspected": 1
+        },
+        "byRulesHit": {
+          "assertion-failed": 11,
+          "injection-detected": 1
+        },
+        "violationsByCode": {
+          "negation-drop": 10,
+          "speechAct-complete": 1
         }
       },
-      "limitation": "七类严重错误实测 0 属构造性结果（输入为 gold claim），不得当作抽取+闸门整体质量结论；正式零容忍验证在 B7.7 真抽取器接入后重跑并版本化",
-      "rollback": "参考集/管线版本变化必须重跑并更新本块；禁止只改数字不附报告"
+      "limitation": "输入为 gold claim，七类严重错误为构造性结果；speaker / value-conflict / quote-value-mismatch 三条机判因语料 gold 无 speaker/predicate/value 字段而未执行；同义改写的否定会被判疑似丢否定（见 BASELINE 残余清单）",
+      "rollback": "参考集 / 管线 / 词表版本变化必须重跑并更新本块；禁止只改数字不附报告"
     }
   }
 }

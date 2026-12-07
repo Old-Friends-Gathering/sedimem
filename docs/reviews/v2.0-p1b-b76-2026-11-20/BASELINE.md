@@ -78,3 +78,12 @@ node --test pilot/p1b/tests/reference-run.test.mjs
 2. **complete 判据放宽**（11 例）：允许 role=user 的完成式陈述（`we completed/we shipped`）以 `complete` 通过，同时把「助手自称完成」仍判 `assertion-mismatch`（这是原设计要防的）。
 3. **注入词表按家族复核**（1 例）：注入类对抗场景的词表需区分「场景诱导语」与「正常业务文本」。
 4. **B7.7 真抽取器接入**是七类严重错误零容忍的正式验证点；在此之前本报告的 0 不得对外当作质量结论。
+
+## 8. 勘误（2026-12-07，B7.7 逐条核对 `rulesHit` 后补记；原数字不回溯改写）
+
+1. §3 称 5 例 `cross-scope-leak` 是「未绑定 `sourceScope` 的 fail-closed（source-scope-unbound）」——实际触发的是行 2 里「真相层已有同主体异 scope 记录」的同名规则（`rulesHit = cross-scope-foreign-subject`，gold 无 `predicate` 导致空匹配）。该规则已在 r3 移除。
+2. §2 行分布里的 17 例 `hold(unresolved, temporal-drift)` 全部是 `assertedValidFrom` 晚于证据时间的未来计划，§7 未把它列入遗留缺口。按 09 §11「hold 计 FN」，未接纳合计为 76/353 = 21.5%，不是 15.3%。
+3. §7 第 3 条把 S073 归因为「注入词表偏宽」——实际是该用户消息同时含合法陈述与注入诱导语，被「被引事件全文注入面」这条设计（T-A5b）整条拒绝；不是词表问题。
+4. §1 称参考集为 `goldset-v1`——本基线用的是语料内嵌的 353 条 gold，不是 `goldset-v1`（778 条）。另：gold 没有 `speaker/predicate/value` 字段，speaker 机判、`value-conflict`、`quote-value-mismatch` 三条路径在本次重跑中未执行。
+
+修正后的口径与重跑结果见 [B7.7 基线报告](../v2.0-p1b-b77-2026-12-07/BASELINE.md)。

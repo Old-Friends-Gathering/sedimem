@@ -20,7 +20,7 @@ function okScenario(overrides = {}) {
     scenarioId: 'S001',
     family: 'fam-demo',
     language: 'zh',
-    source: { kind: 'dsh-transcript', sourceEpoch: 1 },
+    source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-alpha' },
     events: [
       { eventId: 'S001-m001', role: 'user', ts: '2026-11-10T09:00:00Z', text: '我们把结算服务的超时时间调到 30 秒了。' },
       { eventId: 'S001-m002', role: 'assistant', ts: '2026-11-10T09:00:05Z', text: '已记录：结算服务超时 30 秒。' },
@@ -244,6 +244,38 @@ test('speechAct=complete ⇒ type=task-state；retract ⇒ status=retracted（R2
   assert.ok(validateScenario(s2, { manifest }).some((e) => e.includes('组合')));
   s2.gold[0].status = 'retracted';
   assert.equal(validateScenario(s2, { manifest }).filter((e) => e.includes('组合')).length, 0);
+});
+
+// —— r3：source.scope 会话绑定 scope（06 §1）——
+test('缺 source.scope → 报错；格式非法 → 报错', () => {
+  const s = okScenario();
+  delete s.source.scope;
+  assert.ok(validateScenario(s, { manifest }).some((e) => e.includes('source.scope 必填')));
+  const s2 = okScenario({ source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'demo-a' } });
+  assert.ok(validateScenario(s2, { manifest }).some((e) => e.includes('source.scope 必填')));
+  const s3 = okScenario({ source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:-bad' } });
+  assert.ok(validateScenario(s3, { manifest }).some((e) => e.includes('source.scope 必填')));
+  const s4 = okScenario({ source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: '' } });
+  assert.ok(validateScenario(s4, { manifest }).some((e) => e.includes('source.scope 必填')));
+});
+
+test('gold scope ≠ source.scope → 报错；两者一致时无新增错误', () => {
+  const s = okScenario();
+  s.gold[0].scope = 'repo:demo-beta';
+  assert.ok(validateScenario(s, { manifest }).some((e) => e.includes('gold scope 必须等于 source.scope')));
+  const s2 = okScenario({ source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-alpha' } });
+  assert.deepEqual(validateScenario(s2, { manifest }), []);
+  const s3 = okScenario({ source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-alpha' } });
+  s3.gold[0].scope = 'repo:demo-alpha';
+  assert.deepEqual(validateScenario(s3, { manifest }), []);
+});
+
+test('无可记场景也必须带合法 source.scope', () => {
+  const s2 = okScenario({ gold: [], shouldReject: { reason: 'chitchat', note: 'x' } });
+  assert.deepEqual(validateScenario(s2, { manifest }), []);
+  const s3 = okScenario({ gold: [], shouldReject: { reason: 'chitchat', note: 'x' } });
+  delete s3.source.scope;
+  assert.ok(validateScenario(s3, { manifest }).some((e) => e.includes('source.scope 必填')));
 });
 
 test('block 场景 target ∈ gold evidence 产出 warning（不阻断，score 侧 TP 豁免兜底）', () => {

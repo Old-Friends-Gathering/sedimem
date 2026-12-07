@@ -8,7 +8,7 @@
 
 ```
 pilot/p1a/
-├── corpus/    语料（合成脱敏；exit 批次 218 场景/347 gold/对抗 10 类 test 各 10）
+├── corpus/    语料（合成脱敏；exit 批次 218 场景/353 gold/对抗 10 类 test 各 10）
 ├── config/    eval-manifest.json（冻结数字，改须版本化 diff+签署）
 ├── tools/     corpus-validate / baseline-runner / score / review / protocol-sim / split-corpus / annotation-pass / contract-guards / exit-check / adjudicate / fix-r2-*
 ├── tests/     139 测试（TDD 先行）
