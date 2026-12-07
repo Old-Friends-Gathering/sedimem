@@ -66,10 +66,6 @@ function sumOfMaximalCommonRuns(a, b) {
 
 const digitsOf = (x) => [...String(x ?? '').match(/\d+(?:\.\d+)?/gu) ?? []].map(Number);
 
-function subjectOf(record) {
-  return record.assertion?.subject ?? record.about ?? null;
-}
-
 export const TARGET_MIN_SCORE = 2;
 
 // 单条记录的定位分（09 §7 r3.2）：预处理后两侧「极大公共子串」长度之和（≥2 才计）
