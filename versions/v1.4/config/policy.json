@@ -172,11 +172,11 @@
     }
   },
   "llm": {
-    "provider": "openai-compatible",
+    "provider": "none",
     "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
     "apiKey": "",
     "model": "glm-5.3-flash",
-    "egress": "allowed",
+    "egress": "local-only",
     "timeoutMs": 20000,
     "maxRetries": 2,
     "dailyLimitCny": 5,

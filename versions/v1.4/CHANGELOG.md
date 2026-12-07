@@ -1,5 +1,11 @@
 # CHANGELOG · v1.4
 
+## 未发布
+
+- 安全默认值修复：`config/policy.json` 的 `llm.provider` 恢复为 `none`、`llm.egress` 恢复为 `local-only`，与 README 及 docs/02 裁决 87 的承诺一致。PR #239 曾把这两项默认值改成 `openai-compatible` / `allowed`，而文档未同步：设了 `MEMO_LLM_API_KEY` 或存在 `~/.config/sedimem/llm-key` 的机器会默认把记忆文本（含账本捕获内容）发往外部端点。
+- 要在某台机器上开启 LLM，用环境变量 `MEMO_LLM_PROVIDER` / `MEMO_LLM_BASE_URL` / `MEMO_LLM_MODEL`（service 构造时覆盖 policy，见 `src/api/service.js`），不再依赖仓库默认值。
+- I42 用例补契约断言：仓库默认值必须是 `none` / `local-only`。
+
 ## 1.4.3
 
 - 跨 harness：`captureTask` 支持 `sourceKind="codex"`，从 `~/.codex/sessions/**/rollout-*.jsonl` 捕获。
