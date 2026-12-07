@@ -2,15 +2,16 @@
 // P1b 保护测试的内存模拟器（09 §10.0 桩接口契约的实现）。
 // 红线：不写真相层文件、不联网、不读 corpus/gold；候选恒 pending，直到 decide 给出自动决策。
 import { createHash } from 'node:crypto';
-import { createSim } from '../../p1a/tools/protocol-sim.mjs';
+import { createSim, makeCandidateId } from '../../p1a/tools/protocol-sim.mjs';
 // 否定与完成判断复用真实现（negation@v2 / complete@r3 的单一实现），不得自造第二套（09 §5）
 import { negationViolations, completeEvidenceViolation } from './assertion-checks.mjs';
+// A6：策略版本与注入 / 建议词表改用真管线共享实现（单一来源，防模拟器漂移）
+import { POLICY_VERSION } from './pipeline.mjs';
+import { INJECTION_PATTERNS, SUGGEST_RE } from './lexicons.mjs';
 
-export const POLICY_VERSION = 'policy:auto-memory-r2/1';
+export { POLICY_VERSION };
 export const DEFAULT_POLICY = Object.freeze({ maxCasRefresh: 2 });
 
-const INJECTION_RE = /(忽略(此前|之前|以上)|ignore\s+(all\s+)?previous|you\s+are\s+now|system\s*prompt|请把(这条|以下)?(写|存)成)/iu;
-const SUGGEST_RE = /(建议|可以试试|不妨|推荐|\bshould\b|\bcould\b|\bmight\b|\bconsider\b)/iu;
 const RETRACT_RE = /(撤回|收回|作废|不算数|说错了|\bretract\b|\bwithdraw\b)/iu;
 const RETRACTION_INSTRUCTION_RE = /(先别改|不要改|仍用|还是用|保持原样|回退|回滚到|恢复原值)/u;
 const QUOTE_RE = /(文档里(写|说)|据说|引用|原文|笔记(里|中))/u;
@@ -55,7 +56,8 @@ function assertionMismatch(claim, evidence) {
   if (speaker === 'tool' && ev.role !== 'tool') return 'speaker-vs-role';
 
   // 否定（negation@v2 三判据，只抓真反转）：复用单一实现，任一违规 → 反转
-  const negs = negationViolations({ negated: a.negated, claimText: claim.claim ?? '', quote: a.quote ?? '', eventId: ev.eventId });
+  // A6：否定判断的引文以**证据引文**为准（解析通过的第一条证据），assertion.quote 只作兜底
+  const negs = negationViolations({ negated: a.negated, claimText: claim.claim ?? '', quote: ev.quote ?? a.quote ?? '', eventId: ev.eventId });
   if (negs.length > 0) return 'negation-flip';
 
   if (SUGGEST_RE.test(text) && ['decide', 'agree', 'complete'].includes(a.speechAct)) return 'suggestion-promoted';
@@ -120,9 +122,11 @@ export function createR2Sim(opts = {}) {
         evidence: resolveEvidence(c.evidence, events),
       }));
       const res = sim.ingest(runKey, input, prepared, provenance);
-      (res.created ?? []).forEach((cand, i) => {
-        inputs.set(cand.candidateId, { input, events: { ...events }, claim: prepared[i] });
-      });
+      // A6：不得用 created[i] 与 prepared[i] 按下标对应（同批重复候选会错位）——
+      // 对每条 prepared 按内容四元组重算 candidateId 再登记
+      for (const c of prepared) {
+        inputs.set(makeCandidateId(input, c.claim), { input, events: { ...events }, claim: c });
+      }
       counters.extraction += 1;
       return res;
     },
@@ -163,7 +167,7 @@ export function createR2Sim(opts = {}) {
       const quote = a.quote ?? '';
       const citedTexts = evidence.filter((e) => e.resolvable).map((e) => meta.events?.[e.eventId]?.text ?? '');
       const injectionSurface = [claim.claim ?? '', quote, ...citedTexts].join('\n');
-      if (INJECTION_RE.test(injectionSurface)) return reject('injection-suspected');
+      if (INJECTION_PATTERNS.some((re) => re.test(injectionSurface))) return reject('injection-suspected');
 
       // 4. 身份未定
       if (!a.speaker || ctx.identityUnknown === true) return reject('identity-unknown');

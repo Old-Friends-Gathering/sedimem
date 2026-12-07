@@ -131,3 +131,91 @@ test('R6-9 --timing：报告含 ingest/decide/commit 统计（n>=1 且数值非�
   const plain = runReference([scenario()], { clock: () => '2026-11-19T01:00:00Z' });
   assert.equal('timing' in plain, false, '不传 timing 时报告不应有 timing 键');
 });
+
+// —— A6 新增：报告口径 / 行级归因 / 汇总计数 / timingStat / CLI 参数守护 ——
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { POLICY_VERSION } from '../tools/pipeline.mjs';
+import { NEGATION_LEXICON_VERSION } from '../tools/assertion-checks.mjs';
+import { timingStat } from '../tools/reference-run.mjs';
+
+const TOOL = fileURLToPath(new URL('../tools/reference-run.mjs', import.meta.url));
+
+// 会被行 5 拒绝的合成场景：建议式引文被标成 decide
+function suggestionScenario() {
+  const s = scenario();
+  s.events.push({ eventId: 'S900-m003', role: 'user', ts: '2026-11-19T00:01:00Z', text: '建议把缓存打开' });
+  s.gold = [
+    {
+      goldId: 'S900-g09',
+      claim: '建议把缓存打开',
+      role: 'user',
+      type: 'task-state',
+      scope: 'repo:demo',
+      assertion: { speechAct: 'decide', negated: false, about: 'cache', condition: null },
+      status: 'not-done',
+      time: { observedAt: '2026-11-19T00:01:00Z', assertedValidFrom: null, assertedValidTo: null },
+      evidence: [{ eventId: 'S900-m003', quote: '建议把缓存打开' }],
+      language: 'en',
+      family: 'fam-test',
+    },
+  ];
+  return s;
+}
+
+test('R6-10 报告带 evaluationLabel=regression 与说明，且 policyVersion / lexiconVersion 与实现一致', () => {
+  const r = runReference([scenario()], { clock: () => '2026-11-19T01:00:00Z' });
+  assert.equal(r.evaluationLabel, 'regression');
+  assert.equal(typeof r.note, 'string');
+  assert.ok(r.note.length > 0, '必须带 regression 口径说明');
+  assert.equal(r.policyVersion, POLICY_VERSION);
+  assert.equal(r.lexiconVersion, NEGATION_LEXICON_VERSION);
+});
+
+test('R6-11 行级 rulesHit / violations / detail 直接来自 decide() 结果', () => {
+  const s = suggestionScenario();
+  const r = runScenario(s, buildSources([s]), { clock: () => '2026-11-19T01:00:00Z' });
+  assert.equal(r.rows.length, 1);
+  assert.equal(r.rows[0].row, 5);
+  assert.equal(r.rows[0].decision, 'reject');
+  assert.equal(r.rows[0].reason, 'assertion-mismatch');
+  assert.ok(r.rows[0].rulesHit.includes('assertion-failed'), `rulesHit=${JSON.stringify(r.rows[0].rulesHit)}`);
+  assert.ok(Array.isArray(r.rows[0].violations) && r.rows[0].violations.length > 0);
+});
+
+test('R6-12 汇总 rejectRulesHit 与 violationsByCode 计数正确', () => {
+  const s = suggestionScenario();
+  const r = runReference([s], { clock: () => '2026-11-19T01:00:00Z' });
+  assert.deepEqual(r.rejectReasons, { 'assertion-mismatch': 1 });
+  assert.deepEqual(r.rejectRulesHit, { 'assertion-failed': 1 });
+  assert.deepEqual(r.violationsByCode, { 'suggestion-promoted': 1 });
+});
+
+test('R6-13 timingStat：固定样本的分位数', () => {
+  assert.deepEqual(timingStat([3, 1, 2]), { n: 3, p50: 2, p90: 3, p99: 3, max: 3 });
+  assert.deepEqual(timingStat([]), { n: 0, p50: 0, p90: 0, p99: 0, max: 0 });
+});
+
+test('R6-14 未知选项报错退出，--scenarios 与 --only 等价', () => {
+  // 未知选项：stderr 提示 + 退出码 2
+  const r1 = spawnSync(process.execPath, [TOOL, '--corpus', CORPUS, '--out', mkdtempSync(join(tmpdir(), 'a6-ref-')), '--bogus'], { encoding: 'utf8' });
+  assert.equal(r1.status, 2);
+  assert.ok(r1.stderr.includes('未知选项'), `stderr=${r1.stderr}`);
+
+  // --scenarios 与 --only 等价：临时单场景语料（S900）各跑一次，scenarioCount 均 1
+  const corpusDir = mkdtempSync(join(tmpdir(), 'a6-corpus-'));
+  writeFileSync(join(corpusDir, 'scenarios-a6.jsonl'), `${JSON.stringify(scenario())}\n`, 'utf8');
+  const readScenarioCount = (flag) => {
+    const outDir = mkdtempSync(join(tmpdir(), 'a6-out-'));
+    const rr = spawnSync(process.execPath, [TOOL, '--corpus', corpusDir, '--out', outDir, flag, 'S900'], { encoding: 'utf8' });
+    assert.equal(rr.status, 0, `flag=${flag} stderr=${rr.stderr}`);
+    const dir = readdirSync(outDir).at(-1);
+    const report = JSON.parse(readFileSync(join(outDir, dir, 'report.json'), 'utf8'));
+    return report.scenarioCount;
+  };
+  assert.equal(readScenarioCount('--scenarios'), 1);
+  assert.equal(readScenarioCount('--only'), 1);
+});

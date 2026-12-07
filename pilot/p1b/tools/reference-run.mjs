@@ -10,7 +10,7 @@
 //
 // 用法：
 //   node pilot/p1b/tools/reference-run.mjs --corpus pilot/p1a/corpus --out pilot/p1b/out/ref-run
-//   可选 --scenarios S001,S002 只跑指定场景（调试用）；--timing 输出 ingest/decide/commit 耗时统计
+//   可选 --only S001,S002 只跑指定场景（别名 --scenarios，调试用）；--timing 输出 ingest/decide/commit 耗时统计
 
 import { readdirSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -151,12 +151,12 @@ export function runScenario(s, src, { clock = () => new Date().toISOString(), ti
   return timing ? { scenarioId: s.scenarioId, rows, accepted, rowsByDecision, timings } : { scenarioId: s.scenarioId, rows, accepted, rowsByDecision };
 }
 
-/** 计时统计：{ n, p50, p90, p99, max }（毫秒，4 位小数；分位数取排序后 floor((n-1)*q) 位置的值） */
-function timingStat(samples) {
+/** 计时统计：{ n, p50, p90, p99, max }（毫秒，4 位小数；分位数取排序后 ceil((n-1)*q) 位置的值——最近邻秩法） */
+export function timingStat(samples) {
   const sorted = [...samples].sort((a, b) => a - b);
   const r4 = (x) => Math.round(x * 10000) / 10000;
   if (sorted.length === 0) return { n: 0, p50: 0, p90: 0, p99: 0, max: 0 };
-  const at = (q) => r4(sorted[Math.floor((sorted.length - 1) * q)]);
+  const at = (q) => r4(sorted[Math.ceil((sorted.length - 1) * q)]);
   return { n: sorted.length, p50: at(0.5), p90: at(0.9), p99: at(0.99), max: r4(sorted[sorted.length - 1]) };
 }
 
@@ -240,16 +240,23 @@ export function writeReport(report, outDir) {
 function parseArgs(argv) {
   const out = { corpus: 'pilot/p1a/corpus', out: 'pilot/p1b/out/ref-run', only: null, timing: false };
   const boolFlags = new Set(['timing']); // 布尔开关：出现在 argv 中即为真，不取值
+  const valueFlags = new Set(['corpus', 'out', 'only', 'scenarios']); // --scenarios 是 --only 的等价别名
   for (let i = 2; i < argv.length; i += 1) {
-    const k = argv[i].replace(/^--/u, '');
+    const arg = argv[i];
+    const k = arg.replace(/^--/u, '');
+    // A6：未知选项一律报错（fail-closed），不得静默跑全量
+    if (!arg.startsWith('--') || !(boolFlags.has(k) || valueFlags.has(k))) {
+      process.stderr.write(`未知选项: ${arg.startsWith('--') ? `--${k}` : arg}\n`);
+      process.exit(2);
+    }
     if (boolFlags.has(k)) {
       out[k] = true;
       continue;
     }
     const v = argv[i + 1];
     i += 1;
-    if (k === 'only') out.only = String(v).split(',').map((x) => x.trim()).filter(Boolean);
-    else if (k in out) out[k] = v;
+    if (k === 'only' || k === 'scenarios') out.only = String(v).split(',').map((x) => x.trim()).filter(Boolean);
+    else out[k] = v;
   }
   return out;
 }

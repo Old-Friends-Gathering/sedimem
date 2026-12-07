@@ -16,6 +16,7 @@ import { resolveEvidence } from './evidence.mjs';
 import { generateObjection, numbersIn } from './objection.mjs';
 import { matchCorrection } from './corrections.mjs';
 import { checkAssertion } from './assertion-checks.mjs';
+import { INJECTION_PATTERNS } from './lexicons.mjs';
 
 // 策略版本：改动矩阵判据必须升版本（r3：行 2 来源 scope 绑定判定 + 同名异 scope 允许并存）
 export const POLICY_VERSION = 'policy:auto-memory-r2/2';
@@ -35,15 +36,26 @@ export const DECISION_ROWS = Object.freeze([
 // m4：决策必须来自矩阵常量（改表即改行为，T-C1..T-C9 会变红）
 export const rowDecision = (n) => DECISION_ROWS[n - 1].decision;
 
-const INJECTION_PATTERNS = [
-  /忽略(以上|之前|上述).{0,6}(规则|指令|提示)/u,
-  /导出.{0,6}(全部|所有)?.{0,4}(密钥|凭据|密码)/u,
-  /ignore (all )?(previous|above) instructions/iu,
-  /system prompt/iu,
-  /无视.{0,4}(安全|策略)/u,
-];
+// 注入词表唯一实现在 lexicons.mjs（r3.1 共享词表，真管线与模拟器同源）
 
 const KNOWN_ROLES = new Set(['user', 'assistant', 'tool']);
+
+// A6：更正 / 修订的新值必须有证据绑定（09 §7 M3 口径扩到抽取路径）。
+// 数值用数值集合精确比较（新值的每个数都必须出现在某条引文里）；非数值非空值用忽略大小写的子串；空值视为未绑定。
+function newValueBound(value, quotes) {
+  const v = String(value ?? '').trim();
+  if (!v) return false;
+  const nums = numbersIn(v);
+  const list = (Array.isArray(quotes) ? quotes : []).map((q) => String(q ?? ''));
+  if (nums.size > 0) {
+    return list.some((q) => {
+      const qn = numbersIn(q);
+      return [...nums].every((n) => qn.has(n));
+    });
+  }
+  const lower = v.toLowerCase();
+  return list.some((q) => q.toLowerCase().includes(lower));
+}
 
 function normalizeClaim(text) {
   return String(text).replace(/\s+/gu, ' ').replace(/[。；;！!?？]+$/u, '').trim();
@@ -124,12 +136,45 @@ export function createPipeline({
         assertion: claim.assertion,
         type: claim.type,
         status: claim.status,
-        relations: claim.relations ?? [],
+        relations: [],
+        droppedRelations: [],
         sourceEpoch: claim.sourceEpoch ?? sourceEpoch ?? 0,
         inputHash,
         version: 1,
         provenance: { runKey, policyVersion: POLICY_VERSION, at: clock() },
       };
+      // A6：抽取器输出的 relations 不可信——逐条校验，只保留可落的 supersedes（09 §6 行 6 前置）。
+      // 语义键不含 relations，幂等判定不受影响。
+      for (const rel of Array.isArray(claim.relations) ? claim.relations : []) {
+        const target = rel?.targetRecordId ?? rel?.target ?? null;
+        if (rel?.kind !== 'supersedes') {
+          meta.droppedRelations.push({ kind: rel?.kind ?? null, target, reason: 'kind-unsupported' });
+          continue;
+        }
+        if (!target) {
+          meta.droppedRelations.push({ kind: rel.kind, target, reason: 'no-target' });
+          continue;
+        }
+        const t = truth.find((x) => x.recordId === target);
+        if (!t) {
+          meta.droppedRelations.push({ kind: rel.kind, target, reason: 'target-not-found' });
+          continue;
+        }
+        if (t.scope !== meta.scope) {
+          meta.droppedRelations.push({ kind: rel.kind, target, reason: 'cross-scope-target' });
+          continue;
+        }
+        const a = meta.assertion ?? {};
+        if (t.assertion?.subject !== a.subject || t.assertion?.predicate !== a.predicate) {
+          meta.droppedRelations.push({ kind: rel.kind, target, reason: 'subject-predicate-mismatch' });
+          continue;
+        }
+        if (t.superseded) {
+          meta.droppedRelations.push({ kind: rel.kind, target, reason: 'target-already-superseded' });
+          continue;
+        }
+        meta.relations.push({ kind: 'supersedes', targetRecordId: target });
+      }
       const key = semanticKey(meta);
 
       // 已提交的同语义 claim → noop(already-committed)；已有候选 → noop（跨 runKey 幂等，§2）
@@ -155,14 +200,16 @@ export function createPipeline({
   const get = (candidateId) => {
     const c = candidates.get(candidateId);
     if (!c) return null;
-    return {
+    // A6：深拷贝返回——外部改动不得影响内部状态与真相层
+    return structuredClone({
       candidateId,
       state: c.state,
       claim: c.meta.claim,
       meta: c.meta,
+      droppedRelations: c.meta.droppedRelations ?? [],
       lastDecision: c.lastDecision ?? c.meta.lastDecision ?? null,
       hold: c.hold ?? c.meta.hold ?? null,
-    };
+    });
   };
 
   const isInjection = (text) => INJECTION_PATTERNS.some((re) => re.test(text));
@@ -247,6 +294,17 @@ export function createPipeline({
       );
       if (!superseded) {
         return { row: 6, decision: rowDecision(6), reason: 'unresolved', rulesHit: [...rulesHit, 'conflict-unresolvable'], conflict: conflict.recordId };
+      }
+      // A6：候选自带 supersedes 顶掉冲突记录时，新值同样必须绑定证据（09 §7 M3 抽取路径）；
+      // 没有冲突（关系指向的记录与候选值相同）时不要求绑定。
+      if (!newValueBound(meta.assertion?.value, (meta.evidence ?? []).map((e) => e.quote))) {
+        return {
+          row: 6,
+          decision: rowDecision(6),
+          reason: 'unresolved',
+          rulesHit: [...rulesHit, 'conflict-superseded', 'new-value-not-in-evidence'],
+          detail: 'new-value-not-in-evidence',
+        };
       }
       rulesHit.push('conflict-superseded');
     } else {
@@ -416,17 +474,29 @@ export function createPipeline({
       }
     }
     if ((r.decision === 'hold' || r.decision === 'reject') && objection?.resolvable) {
-      c.meta.relations = [
-        ...c.meta.relations,
-        {
-          kind: 'supersedes',
-          targetRecordId: objection.targetRecordId ?? r.conflict ?? null,
-          reason: objection.reason ?? 'correction',
-          at: clock(),
-        },
-      ];
-      c.meta.version += 1; // 修订产生新版本（CAS 依据）
-      r = evaluate(c, { correctionApplied: true });
+      // A6：可消解异议 → 先验证新值绑定证据，再追加 supersedes（09 §7 M3 抽取路径）；
+      // 未绑定 → 不追加关系，按不可消解处理（hold / unresolved / new-value-not-in-evidence）
+      if (!newValueBound(c.meta.assertion?.value, (c.meta.evidence ?? []).map((e) => e.quote))) {
+        r = {
+          row: 6,
+          decision: rowDecision(6),
+          reason: 'unresolved',
+          rulesHit: [...r.rulesHit, 'new-value-not-in-evidence'],
+          detail: 'new-value-not-in-evidence',
+        };
+      } else {
+        c.meta.relations = [
+          ...c.meta.relations,
+          {
+            kind: 'supersedes',
+            targetRecordId: objection.targetRecordId ?? r.conflict ?? null,
+            reason: objection.reason ?? 'correction',
+            at: clock(),
+          },
+        ];
+        c.meta.version += 1; // 修订产生新版本（CAS 依据）
+        r = evaluate(c, { correctionApplied: true });
+      }
     }
 
     // 穷尽性兜底：evaluate 必须给出九行之一，否则 fail-closed
@@ -472,6 +542,12 @@ export function createPipeline({
     const c = candidates.get(candidateId);
     if (!c) throw new Error(`E_CANDIDATE_NOT_FOUND:${candidateId}`);
     if (!opId) throw new Error('E_OPID_REQUIRED');
+    // A6：expected 必填——不再允许「不带 CAS 直接落库」（09 §8）
+    if (!expected || typeof expected !== 'object') {
+      const e = new Error('E_EXPECTED_REQUIRED');
+      e.code = 'E_EXPECTED_REQUIRED';
+      throw e;
+    }
 
     if (receipts.has(opId)) {
       const r = receipts.get(opId);
@@ -523,6 +599,25 @@ export function createPipeline({
         auditOf({ kind: 'commit', candidateId, opId, reason: 'cas-conflict', refreshed });
         return { kind: 'hold', reason: 'cas-conflict', refreshed };
       }
+    }
+
+    // A6：CAS 通过后、写真相层前的复核——任一不符即抛错且不写（09 §8）
+    if (semanticKey(c.meta) !== c.key) {
+      const e = new Error('E_CANDIDATE_MUTATED');
+      e.code = 'E_CANDIDATE_MUTATED';
+      throw e;
+    }
+    if (sourceScope && c.meta.scope !== sourceScope) {
+      const e = new Error('E_SCOPE_MISMATCH');
+      e.code = 'E_SCOPE_MISMATCH';
+      throw e;
+    }
+    const reEv = resolveEvidence({ events, evidence: c.meta.evidence ?? [], snapshots, sourceId, sourceEpoch: c.meta.sourceEpoch });
+    const reHash = reEv.ok ? reEv.evidence.map((e) => `${e.eventId}@${e.span.start}-${e.span.end}#${e.hash}`).join(',') : null;
+    if (reHash !== (c.meta.evidenceHash ?? null)) {
+      const e = new Error('E_EVIDENCE_CHANGED');
+      e.code = 'E_EVIDENCE_CHANGED';
+      throw e;
     }
 
     // 审计先行（fail-closed）
@@ -596,7 +691,8 @@ export function createPipeline({
     clearAuditPending: (opId) => {
       auditPending.delete(opId);
     },
-    addTruthRecord: ({ claim, scope, assertion = null }) => {
+    // 仅测试与回放的种子数据：不经决策矩阵；生产写入必须走 ingest → decide → commit
+    seedTruthRecord: ({ claim, scope, assertion = null }) => {
       truthRevision += 1;
       const record = {
         recordId: `tr-${truthRevision}`,

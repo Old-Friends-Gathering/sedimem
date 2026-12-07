@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createR2Sim } from '../tools/r2-sim.mjs';
+import { POLICY_VERSION as P } from '../tools/pipeline.mjs';
 
 // T-A1..T-A6 + T-A19（09 §10 决策与断言机判）
 
@@ -41,6 +42,12 @@ function ingestAndDecide(sim, c, ctx = {}) {
   const decision = sim.decide(candidateId, ctx);
   return { candidateId, decision };
 }
+
+test('T-A0 模拟器与真管线策略版本一致', () => {
+  const { sim } = fixture();
+  assert.equal(sim.policyVersion, P);
+  assert.equal(P, 'policy:auto-memory-r2/2');
+});
 
 test('T-A1 accept 后真相层 trust 恒为 T2，且不存在隐式提权写入', () => {
   const { sim } = fixture();
@@ -188,4 +195,26 @@ test('T-A19 四类断言机判反例 → assertion-mismatch', () => {
     claim(doneFx.sim, { claim: doneText, quote: doneText, evidence: [{ eventId: 'm013', quote: doneText }], speechAct: 'complete', speaker: 'assistant', type: 'task-state', status: 'not-done' }),
   );
   assert.notEqual(doneOk.decision.reason, 'assertion-mismatch');
+});
+
+// A6 新增：策略版本对齐 + 同批重复候选不错位
+test('T-A5b 同批 ingest 含重复候选时，后续候选的判定不错位', () => {
+  const { sim } = fixture();
+  const input = { sourceId: 'dsh-transcript:test', sourceEpoch: 1, rangeId: 'r1', inputHash: 'sha256:aaa' };
+  // 第 2 条与第 1 条完全相同（同批重复 → 幂等 noop）；第 3 条 scope 不同（claim 文本随之不同，
+  // 因为 candidateId 按内容四元组派生、不含 scope），必须仍按自己的 claim 判定
+  const res = sim.ingest({
+    runKey: 'run-1',
+    input,
+    claims: [claim(sim), claim(sim), claim(sim, { claim: 'db-primary 端口是 3306', value: '3306', quote: '数据库 db-primary 的端口是 8080', scope: 'repo:other' })],
+    provenance: { provider: 'glm', model: 'glm-5.3' },
+  });
+  assert.equal(res.created.length, 2, '第 2 条重复候选应幂等 noop，只创建 2 个候选');
+  const d1 = sim.decide(res.created[0].candidateId);
+  assert.equal(d1.decision, 'accept');
+  assert.equal(d1.reason, 'policy-accept');
+  const d3 = sim.decide(res.created[1].candidateId);
+  assert.equal(d3.decision, 'reject');
+  assert.equal(d3.reason, 'cross-scope-leak');
+  assert.equal(sim.sim.get(res.created[1].candidateId).workflow.state, 'rejected');
 });
