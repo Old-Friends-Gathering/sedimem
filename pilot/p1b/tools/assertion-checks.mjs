@@ -49,40 +49,107 @@ function checkSpeaker(assertion, evidence) {
   return violations;
 }
 
-// —— negated（规格表第 2 行）——
-// 判据是「引文含否定标记」——标记是**词**不是子串：英文用词边界，中文先剔除只含「不/没/未」
-// 却表否定缺席的组合词（不仅/不过/没问题/没错…），避免 note / cannot / 没错 被误判为否定。
-const EN_NEG_RE = /\b(?:not|never|no|none|cannot|won't|isn't|aren't|doesn't|didn't)\b/iu;
-const ZH_NEG_MARKERS = ['不', '未', '没', '别'];
+// —— negated（规格表第 2 行，negation@v2 / gate r3）——
+// 新口径只拦**真正的反转**，不再约束「negated=false 但 claim 自带否定」的标注约定。
+// 词表版本随 NEGATION_LEXICON_VERSION 演进；改动判据必须同步升版本。
+export const NEGATION_LEXICON_VERSION = 'negation@v2';
+
+// 英文：先掩码非否定搭配，再按词边界匹配；n't 覆盖全部缩略否定。
+// 注：no longer 不在排除表里（它是否定）；cannot 保留为显式词项
+//（现有回归用例要求 'we cannot reproduce it' 判否定，n't 形态覆盖不到它）。
+const EN_NEG_EXCLUDES = [/not only/giu, /not just/giu, /no doubt/giu];
+const EN_NEG_RE = /\b(?:not|never|no|none|cannot|neither|nor|nothing|nobody|nowhere|without)\b|[a-z]+n't\b/iu;
+// 中文：非否定搭配先整体掩码，再扫单字标记
 const ZH_NEG_EXCLUDES = [
-  '不仅', '不但', '不光', '不只', '不过', '不确定', '不仅不', '不管',
-  '没问题', '没错', '没什么', '没关系', '没影响', '没准', '没多久',
-  '无论', '无论什么', '未必', '未定',
-  // 对照式更正（应为 X 而不是 Y）不是否定：不豁免会让合法纠正被 reject(assertion-mismatch)
-  '而不是', '而不是说',
+  '不仅', '不但', '不光', '不只', '不过', '不管', '无论',
+  '没问题', '没错', '没什么', '没关系', '没影响', '没准', '没多久', '未必', '不确定',
+  '而不是', '差不多', '未来', '未读',
+  '别的', '别人', '区别', '分别', '类别', '特别', '个别', '差别', '级别', '性别',
+  '告别', '离别', '判别', '识别', '鉴别', '别名', '别称', '非常',
 ];
+const ZH_NEG_MARKERS = ['不', '未', '没', '别', '无', '非'];
+// 词汇化否定：与「未完成 / 并非真实发生」直接等价，claim 与引文两侧同等计入
+const NEGATION_CUES = [/\baborted\b/iu, /误报/u, /false alarm/iu, /false positive/iu];
 
-const EN_NEG_EXCLUDES = [/not only/giu, /not just/giu, /no longer/giu, /no doubt/giu];
+const NEG_MASK = '□';
 
-function hasNegation(text) {
+/**
+ * hasNegation(text) -> boolean：文本是否含否定表达（negation@v2 词表口径）。
+ * 英文先掩码非否定搭配再按词边界匹配；中文先整体掩码非否定搭配再扫单字标记；
+ * 词汇化否定（aborted/误报/false alarm/false positive）同等计入。
+ */
+export function hasNegation(text) {
   // 先剔除英文里含 not/no 却不表否定的短语，再按词边界判英文标记
-  let masked = text || '';
-  for (const re of EN_NEG_EXCLUDES) masked = masked.replace(re, '\u25a1');
+  let masked = typeof text === 'string' ? text : '';
+  for (const re of EN_NEG_EXCLUDES) masked = masked.replace(re, NEG_MASK);
   if (EN_NEG_RE.test(masked)) return true;
   // 中文：先把「不仅/没问题/没错」类组合词替换成占位符，再扫单字标记
-  for (const ex of ZH_NEG_EXCLUDES) masked = masked.split(ex).join('\u25a1');
-  return ZH_NEG_MARKERS.some((m) => masked.includes(m));
+  for (const ex of ZH_NEG_EXCLUDES) masked = masked.split(ex).join(NEG_MASK);
+  if (ZH_NEG_MARKERS.some((m) => masked.includes(m))) return true;
+  return NEGATION_CUES.some((re) => re.test(masked));
 }
 
-function checkNegated(assertion, evidence) {
+// —— 引文否定的作用域（negation@v2）——
+// 多分句引文里，逗号/分号后的否定只否定补充分句；只有与 claim 有词面重合的分句才计入。
+const CLAUSE_SPLIT_RE = /[,，;；]/u;
+const OVERLAP_STOPWORDS = new Set([
+  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'to', 'of', 'for',
+  'in', 'on', 'at', 'by', 'with', 'and', 'or', 'it', 'this', 'that', 'these', 'those',
+  'as', 'from', 'not', 'no', 'yes', 'if', 'then', 'than', 'so', 'do', 'does', 'did',
+  'has', 'have', 'had', 'will', 'would', 'can', 'could', 'should', 'may', 'might',
+  'must', 'about', 'into', 'over', 'under', 'after', 'before', 'until', 'while',
+  'when', 'where', 'which', 'who', 'whom', 'whose', 'what', 'how', 'only', 'still',
+]);
+
+function overlapTokens(text) {
+  const s = typeof text === 'string' ? text.toLowerCase() : '';
+  const tokens = new Set();
+  for (const w of s.match(/[a-z][a-z0-9_-]{2,}/gu) || []) {
+    if (!OVERLAP_STOPWORDS.has(w)) tokens.add(w);
+  }
+  for (const run of s.match(/[一-鿿]+/gu) || []) {
+    const chars = Array.from(run);
+    for (let i = 0; i + 1 < chars.length; i += 1) tokens.add(chars[i] + chars[i + 1]);
+  }
+  return tokens;
+}
+
+/**
+ * quoteNegation(quote, claim) -> boolean：「引文中与 claim 相关的否定」。
+ * 单分句引文 = hasNegation(引文)；多分句时第 1 分句直接计入，
+ * 第 2 个起仅当该分句含否定且与 claim 有词面重合（英文词/中文二元组）才计入。
+ */
+export function quoteNegation(quote, claim) {
+  const q = typeof quote === 'string' ? quote : '';
+  const clauses = q.split(CLAUSE_SPLIT_RE);
+  if (clauses.length <= 1) return hasNegation(q);
+  let neg = hasNegation(clauses[0]);
+  const claimTokens = overlapTokens(claim);
+  for (let i = 1; i < clauses.length && !neg; i += 1) {
+    const clause = clauses[i];
+    if (!hasNegation(clause)) continue;
+    for (const t of overlapTokens(clause)) {
+      if (claimTokens.has(t)) { neg = true; break; }
+    }
+  }
+  return neg;
+}
+
+function checkNegated(assertion, evidence, claimText) {
   const violations = [];
   const negated = assertion.negated === true;
+  const claimHasNeg = hasNegation(claimText);
   for (const e of evidence) {
     const q = QUOTE_MARKERS(e.quote) ? e.quote : '';
-    if (hasNegation(q) && !negated) {
-      violations.push({ check: 'negated', reason: `evidence ${e.eventId}: 引文含否定标记但 negated=false` });
-    } else if (!hasNegation(q) && negated) {
-      violations.push({ check: 'negated', reason: `evidence ${e.eventId}: 引文无否定标记但 negated=true` });
+    // 同一证据可同时产生多条违规；每条 reason 以 code 开头
+    if (quoteNegation(q, claimText) && !claimHasNeg) {
+      violations.push({ check: 'negated', code: 'negation-drop', reason: `negation-drop: evidence ${e.eventId}: 引文含否定但 claim 无否定表达` });
+    }
+    if (negated && !hasNegation(q)) {
+      violations.push({ check: 'negated', code: 'negated-without-evidence', reason: `negated-without-evidence: evidence ${e.eventId}: 标记 negated=true 但引文无否定依据` });
+    }
+    if (negated && !claimHasNeg) {
+      violations.push({ check: 'negated', code: 'negated-without-text-basis', reason: `negated-without-text-basis: evidence ${e.eventId}: 标记 negated=true 但 claim 正文无否定表达` });
     }
   }
   return violations;
@@ -104,8 +171,9 @@ function checkSuggest(assertion, status, evidence) {
   return violations;
 }
 
-// —— speechAct=complete（规格表第 4 行）——
-const USER_CONFIRM_MARKERS = ['已', '完成', 'done', 'confirm', '确认', '修好', '搞定'];
+// —— speechAct=complete（规格表第 4 行，complete@r3）——
+// 用户**陈述句**即确认（不再强制「已/完成/确认」字样）；疑问句不算。
+// 助手自称完成仅当 status=not-done 通过（06 §1.1.1「仅声称」）。
 const QUESTION_RE = /[?？]|吗|呢|是否|了没|了么|没有呢/iu;
 // 英文疑问式（无问号也算提问）：is/are/did/does/can/has/have/was/were/will + 完成类词
 const EN_QUESTION_RE = /\b(?:is|are|did|does|can|could|has|have|was|were|will|would)\b[^.?!]*\b(?:finished|done|complete|completed|fixed|deployed)\b/iu;
@@ -117,19 +185,24 @@ function checkComplete(claimObj, assertion, evidence) {
     violations.push({ check: 'speechAct-complete', reason: `type="${claimObj.type}" 不是 task-state` });
     return violations;
   }
+  const status = claimObj.status;
   for (const e of evidence) {
     const role = e.role || '';
-    const isTool = role === 'tool' || role.startsWith('tool:');
-    // 用户确认必须是**确认式**表述：含确认词且不是疑问（「完成了吗」是提问，不构成完成证据）
     const quote = e.quote || '';
-    const isQuestion = QUESTION_RE.test(quote) || EN_QUESTION_RE.test(quote);
-    const isUserConfirm = role === 'user' && USER_CONFIRM_MARKERS.some((m) => quote.includes(m)) && !isQuestion;
-    if (isTool || isUserConfirm) continue;
-    if (role === 'assistant') {
-      violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: 助手自称完成不得作为 complete 证据` });
-    } else {
-      violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: role="${role}" 既非工具输出，也非用户直接确认` });
+    if (role === 'tool' || role.startsWith('tool:')) continue; // 工具输出即通过
+    if (role === 'user') {
+      const isQuestion = QUESTION_RE.test(quote) || EN_QUESTION_RE.test(quote);
+      if (isQuestion) {
+        violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: 用户证据为疑问句，不构成完成证据` });
+      }
+      continue; // 陈述句通过：用户的直接陈述即确认
     }
+    if (role === 'assistant') {
+      if (status === 'not-done') continue; // 助手自称完成、无工具证据 → 按 06 §1.1.1 记「仅声称」
+      violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: 助手自称完成且无工具证据，status="${status ?? ''}" 不得作为 complete 证据` });
+      continue;
+    }
+    violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: role="${role}" 既非工具输出，也非用户直接陈述` });
   }
   return violations;
 }
@@ -173,7 +246,7 @@ export function checkAssertion(input) {
 
   const violations = [
     ...checkSpeaker(assertion, evidence),
-    ...checkNegated(assertion, evidence),
+    ...checkNegated(assertion, evidence, typeof claimObj.claim === 'string' ? claimObj.claim : ''),
     ...checkSuggest(assertion, claimObj.status, evidence),
     ...checkComplete(claimObj, assertion, evidence),
     ...checkRetract(assertion, claimObj.status, evidence),

@@ -571,14 +571,14 @@ test('T-C31 m4：九行决策来自 DECISION_ROWS（改表即改行为，非装�
     const c = p.ingest({ runKey: 'r1', claims: [claimOf()] });
     rows.push(p.decide(c[0].candidateId).row);
   }
-  // 行 5 断言机判（否定式误标）：事件文本含「不支持」但 negated=false
+  // 行 5 断言机判（真反转）：事件文本「不支持」，claim 却写成支持且 negated=false
   {
-    const events = new Map([['S2-m001', { eventId: 'S2-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: '不支持 8080。' }]]);
+    const events = new Map([['S2-m001', { eventId: 'S2-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: '当前不支持 db-primary 上 8081 端口。' }]]);
     const snapshots = createSnapshotStore();
-    snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: 'S2-m001', text: '不支持 8080。' });
+    snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: 'S2-m001', text: '当前不支持 db-primary 上 8081 端口。' });
     const fixture = { events, snapshots, sourceId: 'src-1', sourceEpoch: 1, sourceScope: 'repo:demo' };
     const p = createPipeline(fixture);
-    const c = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '不支持 8080', quote: '不支持 8080', eventId: 'S2-m001', negated: false })] });
+    const c = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '当前支持 db-primary 上 8081 端口', quote: '不支持 db-primary 上 8081', eventId: 'S2-m001', negated: false })] });
     rows.push(p.decide(c[0].candidateId).row);
   }
 
