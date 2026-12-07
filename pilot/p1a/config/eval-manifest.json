@@ -1,7 +1,7 @@
 {
-  "manifestVersion": 9,
-  "frozenAt": "2026-12-07T16:19:44Z",
-  "revisionNote": "v9（2026-12-07，B7.7 r3.3）：`thresholds.assertionLexicon` 升 negation@v5、`gateBaseline` 的策略版本升 policy:auto-memory-r2/3 之后的 /4、工具版本 b7.7-gate-r3.3；重跑结果与 v8 逐位相同（accept 344 / hold 0 / reject 9）；阈值数值均未变。v8（2026-12-07，B7.7 r3.2）：`thresholds.assertionLexicon` 升 negation@v4；`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（accept 344 / hold 0 / reject 9，policy auto-memory-r2/3，pipeline b7.7-gate-r3.2），仍标 `regression`；阈值数值均未变。v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
+  "manifestVersion": 10,
+  "frozenAt": "2026-12-07T17:56:46Z",
+  "revisionNote": "v10（2026-12-07，B7.7 r3.4）：工具版本 b7.7-gate-r3.4（r3.4 只修 r3.3 的回退，判据版本 negation@v5 与 policy auto-memory-r2/4 不变）；重跑结果与 v9 逐位相同；阈值数值均未变。v9（2026-12-07，B7.7 r3.3）：`thresholds.assertionLexicon` 升 negation@v5、`gateBaseline` 的策略版本升 policy:auto-memory-r2/3 之后的 /4、工具版本 b7.7-gate-r3.3；重跑结果与 v8 逐位相同（accept 344 / hold 0 / reject 9）；阈值数值均未变。v8（2026-12-07，B7.7 r3.2）：`thresholds.assertionLexicon` 升 negation@v4；`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（accept 344 / hold 0 / reject 9，policy auto-memory-r2/3，pipeline b7.7-gate-r3.2），仍标 `regression`；阈值数值均未变。v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
   "spec": "docs/design/v2.0/05-threshold-manifest.md",
   "stage": "pilot",
   "thresholds": {
@@ -227,7 +227,7 @@
     },
     "gateBaseline": {
       "source": "docs/reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md",
-      "pipelineVersion": "pipeline@b7.7-gate-r3.3",
+      "pipelineVersion": "pipeline@b7.7-gate-r3.4",
       "policyVersion": "policy:auto-memory-r2/4",
       "lexicon": "negation@v5",
       "evaluationLabel": "regression",

@@ -22,6 +22,8 @@
 
 **r3.3（独立对抗审核 R3 修订，2026-12-07）**：关掉 r3.2 的回退与可利用面、不加新词面规则——数值更正豁免改为「claim 不含被否定的数字」；计划护栏按小句与计划动词的完成态；六个整词排除加右边界；建议式与疑问判据收窄；管线层提交改为单次重评、对外 `ingest` 不透传内部开关、纠正目标并列判 hold。策略版本升 `policy:auto-memory-r2/4`。重跑数字不变。
 
+**r3.4（独立对抗审核 R4 终审修订，2026-12-07）**：关掉 r3.3 引入的四处回退——英文转述允许来源名词前带修饰语（代词开头的小句仍不算）、英文强计划词不被同小句的完成态抵消、被否定的数字集合在转折词处截断、提交把关系目标复查前置并禁止把纠正降级成新事实。不新增词面规则；判据与策略版本不变。
+
 ## 索引
 
 | 文件 | 冻结决策（计划 §2） | 内容 |
@@ -38,7 +40,7 @@
 | [adr-101-tokenizer.md](adr-101-tokenizer.md) | 6 tokenizer | DeepSeek 计数 + 生成模型声明；zai 查证记录 |
 | [adr-102-cost-quota.md](adr-102-cost-quota.md) | 7 成本/容量上限 | 闸门、额度项、出站安全、配置就绪验收 |
 
-机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 9，2026-12-07 冻结）。v9 变更：词表 negation@v5、策略版本 auto-memory-r2/4、工具版本 b7.7-gate-r3.3，重跑结果与 v8 相同；阈值数值未变。v8 变更：`thresholds.assertionLexicon` 升 negation@v4，`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（344 / 0 / 9，`policy:auto-memory-r2/3`）并仍标 `regression`；阈值数值未变。v7 变更：新增 `thresholds.assertionLexicon`（negation@v3，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
+机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 10，2026-12-07 冻结）。v10 变更：工具版本 b7.7-gate-r3.4，其余与 v9 相同。v9 变更：词表 negation@v5、策略版本 auto-memory-r2/4、工具版本 b7.7-gate-r3.3，重跑结果与 v8 相同；阈值数值未变。v8 变更：`thresholds.assertionLexicon` 升 negation@v4，`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（344 / 0 / 9，`policy:auto-memory-r2/3`）并仍标 `regression`；阈值数值未变。v7 变更：新增 `thresholds.assertionLexicon`（negation@v3，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
 
 ## r1九项冻结核验表（对齐计划 §2）
 
