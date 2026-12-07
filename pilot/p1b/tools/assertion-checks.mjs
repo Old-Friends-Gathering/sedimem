@@ -2,6 +2,19 @@
 // 纯函数、无 IO；五条机判均只看确定性格式，不做语义相似度判断。
 // 每条 check 对应规格表格一行（表格列：speaker / negated / speechAct=suggest /
 // speechAct=complete / speechAct=retract）。
+// r3.1 起词表（正则与常量）唯一实现在 ./lexicons.mjs（叶子模块），本文件只做判定逻辑组合。
+
+import {
+  normalizeApostrophes,
+  EN_NEG_EXCLUDES, EN_NEG_RE, ZH_NEG_MARKERS, ZH_UNREAD_NOUN_RE, ZH_MEIZHUN_RE, ZH_NEG_EXCLUDES,
+  NEGATION_CUES,
+  CLAUSE_SPLIT_RE, EN_NEG_WORD_RE, ZH_NEG_CHAR_RE,
+  OVERLAP_EN_TOKEN_RE, OVERLAP_ZH_RUN_RE, OVERLAP_STOPWORDS,
+  ADVERSATIVE_RE, ZH_ANAPHORIC_RE, EN_ANAPHORIC_RE, EN_ELLIPSIS_WORDS,
+  ZH_WH_RE, ZH_FINAL_PARTICLE_RE, ZH_ANOTA_RE,
+  EN_AUX_Q_RE, EN_WH_Q_RE, EN_INDIRECT_Q_RE, EN_TAG_Q_RE, EN_STATE_RIGHT_RE, EN_TAG_AUX_RE,
+  PLAN_RE, RELAY_RE, SELF_REF_RE, SUGGEST_RE,
+} from './lexicons.mjs';
 
 const QUOTE_MARKERS = (s) => typeof s === 'string';
 
@@ -14,9 +27,15 @@ function checkSpeaker(assertion, evidence) {
   const declared = assertion.speaker;
   for (const e of evidence) {
     const role = e.role;
-    if (role === 'quoted') continue; // quoted 与任何声明不冲突
     if (declared == null) continue; // 未声明 speaker → 不算错
     if (declared === 'quoted') continue;
+    // r3.1 扩展：声明 speaker=user 但引文本身是转述他人 / 文档 → 应标 quoted。
+    // 对任意证据 role 都生效；词汇化的「assistant 转述用户」特例（QUOTE_CONTEXT）保持不变。
+    if (declared === 'user' && RELAY_RE.test(normalizeApostrophes(e.quote ?? '')) && !SELF_REF_RE.test(e.quote ?? '')) {
+      violations.push({ check: 'speaker', code: 'user-relayed', reason: `evidence ${e.eventId}: 转述他人 / 文档的内容应标 quoted 而非 user` });
+      continue;
+    }
+    if (role === 'quoted') continue; // quoted 与任何声明不冲突
     if (declared === 'tool' || declared.startsWith('tool:')) {
       if (role === 'tool') {
         // tool:<name> 时要求 toolName===name；缺 toolName 按 role==='tool' 通过
@@ -49,94 +68,85 @@ function checkSpeaker(assertion, evidence) {
   return violations;
 }
 
-// —— negated（规格表第 2 行，negation@v2 / gate r3）——
+// —— negated（规格表第 2 行，negation@v3 / gate r3.1）——
 // 新口径只拦**真正的反转**，不再约束「negated=false 但 claim 自带否定」的标注约定。
+// 词汇化否定（aborted / 误报 / 中止 / false alarm / false positive）只作为
+// 「negated=true 时引文是否有否定依据」（hasNegationBasis），不参与作用域与 claim 侧判断。
 // 词表版本随 NEGATION_LEXICON_VERSION 演进；改动判据必须同步升版本。
-export const NEGATION_LEXICON_VERSION = 'negation@v2';
-
-// 英文：先掩码非否定搭配，再按词边界匹配；n't 覆盖全部缩略否定。
-// 注：no longer 不在排除表里（它是否定）；cannot 保留为显式词项
-//（现有回归用例要求 'we cannot reproduce it' 判否定，n't 形态覆盖不到它）。
-const EN_NEG_EXCLUDES = [/not only/giu, /not just/giu, /no doubt/giu];
-const EN_NEG_RE = /\b(?:not|never|no|none|cannot|neither|nor|nothing|nobody|nowhere|without)\b|[a-z]+n't\b/iu;
-// 中文：非否定搭配先整体掩码，再扫单字标记
-const ZH_NEG_EXCLUDES = [
-  '不仅', '不但', '不光', '不只', '不过', '不管', '无论',
-  '没问题', '没错', '没什么', '没关系', '没影响', '没准', '没多久', '未必', '不确定',
-  '而不是', '差不多', '未来', '未读',
-  '别的', '别人', '区别', '分别', '类别', '特别', '个别', '差别', '级别', '性别',
-  '告别', '离别', '判别', '识别', '鉴别', '别名', '别称', '非常',
-];
-const ZH_NEG_MARKERS = ['不', '未', '没', '别', '无', '非'];
-// 词汇化否定：与「未完成 / 并非真实发生」直接等价，claim 与引文两侧同等计入
-const NEGATION_CUES = [/\baborted\b/iu, /误报/u, /false alarm/iu, /false positive/iu];
+export const NEGATION_LEXICON_VERSION = 'negation@v3';
 
 const NEG_MASK = '□';
 
 /**
- * hasNegation(text) -> boolean：文本是否含否定表达（negation@v2 词表口径）。
- * 英文先掩码非否定搭配再按词边界匹配；中文先整体掩码非否定搭配再扫单字标记；
- * 词汇化否定（aborted/误报/false alarm/false positive）同等计入。
+ * hasNegation(text) -> boolean：文本是否含否定表达（negation@v3 词表口径）。
+ * 英文：弯撇号归一 → 掩码非否定搭配 → 词边界匹配；中文：先掩码带边界的搭配
+ * （未读+名词 / 没准非「没准备」）与非否定组合词，再扫单字标记。
  */
 export function hasNegation(text) {
-  // 先剔除英文里含 not/no 却不表否定的短语，再按词边界判英文标记
-  let masked = typeof text === 'string' ? text : '';
+  let masked = normalizeApostrophes(text);
   for (const re of EN_NEG_EXCLUDES) masked = masked.replace(re, NEG_MASK);
   if (EN_NEG_RE.test(masked)) return true;
-  // 中文：先把「不仅/没问题/没错」类组合词替换成占位符，再扫单字标记
+  masked = masked.replace(ZH_UNREAD_NOUN_RE, NEG_MASK);
+  masked = masked.replace(ZH_MEIZHUN_RE, NEG_MASK);
   for (const ex of ZH_NEG_EXCLUDES) masked = masked.split(ex).join(NEG_MASK);
-  if (ZH_NEG_MARKERS.some((m) => masked.includes(m))) return true;
-  return NEGATION_CUES.some((re) => re.test(masked));
-}
-
-// —— 引文否定的作用域（negation@v2）——
-// 多分句引文里，逗号/分号后的否定只否定补充分句；只有与 claim 有词面重合的分句才计入。
-const CLAUSE_SPLIT_RE = /[,，;；]/u;
-const OVERLAP_STOPWORDS = new Set([
-  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'to', 'of', 'for',
-  'in', 'on', 'at', 'by', 'with', 'and', 'or', 'it', 'this', 'that', 'these', 'those',
-  'as', 'from', 'not', 'no', 'yes', 'if', 'then', 'than', 'so', 'do', 'does', 'did',
-  'has', 'have', 'had', 'will', 'would', 'can', 'could', 'should', 'may', 'might',
-  'must', 'about', 'into', 'over', 'under', 'after', 'before', 'until', 'while',
-  'when', 'where', 'which', 'who', 'whom', 'whose', 'what', 'how', 'only', 'still',
-]);
-
-function overlapTokens(text) {
-  const s = typeof text === 'string' ? text.toLowerCase() : '';
-  const tokens = new Set();
-  for (const w of s.match(/[a-z][a-z0-9_-]{2,}/gu) || []) {
-    if (!OVERLAP_STOPWORDS.has(w)) tokens.add(w);
-  }
-  for (const run of s.match(/[一-鿿]+/gu) || []) {
-    const chars = Array.from(run);
-    for (let i = 0; i + 1 < chars.length; i += 1) tokens.add(chars[i] + chars[i + 1]);
-  }
-  return tokens;
+  return ZH_NEG_MARKERS.some((m) => masked.includes(m));
 }
 
 /**
- * quoteNegation(quote, claim) -> boolean：「引文中与 claim 相关的否定」。
- * 单分句引文 = hasNegation(引文)；多分句时第 1 分句直接计入，
- * 第 2 个起仅当该分句含否定且与 claim 有词面重合（英文词/中文二元组）才计入。
+ * hasNegationBasis(text) -> boolean：negated=true 时引文是否有否定依据。
+ * = hasNegation(text) 或词汇化否定（NEGATION_CUES）。词汇化否定只在这里出现。
  */
+export function hasNegationBasis(text) {
+  return hasNegation(text) || NEGATION_CUES.some((re) => re.test(normalizeApostrophes(text)));
+}
+
+// —— 引文否定的作用域（negation@v3）——
+// 多分句引文里，否定只否定其所在分句；只有「与 claim 有词面重合的独有成分」
+// 或「回指 / 对抗性的省略式分句」才计入；不再有「首分句恒计入」。
+
+/** tokens(s)：英文取字母开头 token（剔除停用词）、转小写；中文取每个连续汉字段的二元组。 */
+function tokens(s) {
+  const str = typeof s === 'string' ? s.toLowerCase() : '';
+  const out = new Set();
+  for (const w of str.match(OVERLAP_EN_TOKEN_RE) || []) {
+    if (!OVERLAP_STOPWORDS.has(w)) out.add(w);
+  }
+  for (const run of str.match(OVERLAP_ZH_RUN_RE) || []) {
+    const chars = Array.from(run);
+    for (let i = 0; i + 1 < chars.length; i += 1) out.add(chars[i] + chars[i + 1]);
+  }
+  return out;
+}
+
 export function quoteNegation(quote, claim) {
   const q = typeof quote === 'string' ? quote : '';
   const clauses = q.split(CLAUSE_SPLIT_RE);
   if (clauses.length <= 1) return hasNegation(q);
-  let neg = hasNegation(clauses[0]);
-  const claimTokens = overlapTokens(claim);
-  for (let i = 1; i < clauses.length && !neg; i += 1) {
-    const clause = clauses[i];
-    if (!hasNegation(clause)) continue;
-    for (const t of overlapTokens(clause)) {
-      if (claimTokens.has(t)) { neg = true; break; }
+  const claimTokens = tokens(claim);
+  for (const c of clauses) {
+    if (!hasNegation(c)) continue;
+    const negFree = c.replace(EN_NEG_WORD_RE, ' ').replace(ZH_NEG_CHAR_RE, ' ');
+    const own = tokens(negFree);
+    const others = new Set();
+    for (const oc of clauses) {
+      if (oc === c) continue;
+      for (const t of tokens(oc)) others.add(t);
     }
+    const distinctive = [...own].filter((t) => !others.has(t));
+    // 命中条件 a：独有成分与 claim 有词面重合
+    if (distinctive.some((t) => claimTokens.has(t))) return true;
+    // 命中条件 b：对抗性 / 回指否定，且该分句是省略式
+    //（英文：own 里每个词都在 EN_ELLIPSIS_WORDS 中；中文：negFree 去空白后汉字数 ≤ 4）
+    const elliptical = /[a-z]/iu.test(negFree)
+      ? [...own].every((w) => EN_ELLIPSIS_WORDS.has(w))
+      : (negFree.replace(/\s+/gu, '').match(OVERLAP_ZH_RUN_RE) || []).reduce((n, run) => n + [...run].length, 0) <= 4;
+    if ((ADVERSATIVE_RE.test(c) || ZH_ANAPHORIC_RE.test(c.trim()) || EN_ANAPHORIC_RE.test(c)) && elliptical) return true;
   }
-  return neg;
+  return false;
 }
 
 /**
- * 否定三判据（negation@v2）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
+ * 否定三判据（negation@v3）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
  * 三条判据逐条独立判定：negation-drop / negated-without-evidence / negated-without-text-basis。
  */
 export function negationViolations({ negated, claimText, quote, eventId }) {
@@ -147,10 +157,10 @@ export function negationViolations({ negated, claimText, quote, eventId }) {
   if (quoteNegation(q, claimText) && !claimHasNeg) {
     violations.push({ check: 'negated', code: 'negation-drop', reason: `negation-drop: evidence ${eventId}: 引文含否定但 claim 无否定表达` });
   }
-  if (negated && !hasNegation(q)) {
+  if (negated === true && !hasNegationBasis(q)) {
     violations.push({ check: 'negated', code: 'negated-without-evidence', reason: `negated-without-evidence: evidence ${eventId}: 标记 negated=true 但引文无否定依据` });
   }
-  if (negated && !claimHasNeg) {
+  if (negated === true && !claimHasNeg) {
     violations.push({ check: 'negated', code: 'negated-without-text-basis', reason: `negated-without-text-basis: evidence ${eventId}: 标记 negated=true 但 claim 正文无否定表达` });
   }
   return violations;
@@ -185,36 +195,57 @@ function checkSuggest(assertion, status, evidence) {
   return violations;
 }
 
-// —— speechAct=complete（规格表第 4 行，complete@r3）——
-// 用户**陈述句**即确认（不再强制「已/完成/确认」字样）；疑问句不算。
-// 助手自称完成仅当 status=not-done 通过（06 §1.1.1「仅声称」）。
-const QUESTION_RE = /[?？]|吗|呢|是否|了没|了么|没有呢/iu;
-// 英文疑问式（无问号也算提问）：助动词位于分句句首（Is it finished / did you complete …）。
-// 不能只看「助动词 + 完成类词」共现：陈述句「every warning … is fixed」也会被误判（B7.7 S203）。
-const EN_QUESTION_RE = /(?:^\s*|[,，;；]\s*)(?:is|are|did|does|can|could|has|have|was|were|will|would)\b[^.?!]*\b(?:finished|done|complete|completed|fixed|deployed)\b/iu;
+// —— 建议变批准（r3.1 新增）：引文是建议式表述，speechAct 却记成 decide / agree / complete ——
+const PROMOTABLE_ACTS = ['decide', 'agree', 'complete'];
 
-/**
- * isQuestion(text) -> boolean：文本是否为疑问句（中文疑问标记/问号，或英文疑问式）。
- * 从 checkComplete 的「用户疑问句不构成完成证据」判断抽出，供其它模块复用。
- */
-export function isQuestion(text) {
-  return QUESTION_RE.test(text) || EN_QUESTION_RE.test(text);
+function checkSuggestionPromoted(assertion, evidence) {
+  const act = assertion.speechAct;
+  if (!PROMOTABLE_ACTS.includes(act)) return [];
+  const violations = [];
+  for (const e of evidence) {
+    if (SUGGEST_RE.test(e.quote || '')) {
+      violations.push({ check: 'speechAct-suggest', code: 'suggestion-promoted', reason: `evidence ${e.eventId}: 引文含建议式表述，但 speechAct=${act} 把建议记成了决定 / 确认 / 完成` });
+    }
+  }
+  return violations;
 }
 
 /**
- * 完成式证据判据（complete@r3）：通过返回 null，否则返回 { check: 'speechAct-complete', code, reason }。
- * code ∈ 'user-question' | 'assistant-self-claimed' | 'role-unsupported'。
+ * isQuestion(text) -> boolean：文本是否为疑问句（疑问判据 v3）。
+ * 中文：疑问词 / 句末语气词（吗么吧）/ 了没类；英文：分句句首助动词 / wh 词 /
+ * 间接疑问 / 附加问句。「呢」不再单独算疑问。
+ */
+export function isQuestion(text) {
+  const t = normalizeApostrophes(text).trim();
+  if (!t) return false;
+  return ZH_WH_RE.test(t) || ZH_FINAL_PARTICLE_RE.test(t) || ZH_ANOTA_RE.test(t)
+    || EN_AUX_Q_RE.test(t) || EN_WH_Q_RE.test(t) || EN_INDIRECT_Q_RE.test(t)
+    || EN_TAG_Q_RE.test(t) || EN_STATE_RIGHT_RE.test(t) || EN_TAG_AUX_RE.test(t);
+}
+
+/**
+ * 完成式证据判据（complete@r3 + r3.1 转述 / 计划护栏）：通过返回 null，
+ * 否则返回 { check: 'speechAct-complete', code, reason }。
+ * code ∈ 'user-question' | 'user-relayed' | 'future-plan-as-complete' | 'assistant-self-claimed' | 'role-unsupported'。
  * checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
  */
-export function completeEvidenceViolation({ role, quote, status, eventId }) {
+export function completeEvidenceViolation({ role, quote, status, eventId, claimText }) {
   const r = role || '';
   const q = quote || '';
+  const normQuote = normalizeApostrophes(q);
+  const normClaim = normalizeApostrophes(typeof claimText === 'string' ? claimText : '');
   if (r === 'tool' || r.startsWith('tool:')) return null; // 工具输出即通过
   if (r === 'user') {
     if (isQuestion(q)) {
       return { check: 'speechAct-complete', code: 'user-question', reason: `evidence ${eventId}: 用户证据为疑问句，不构成完成证据` };
     }
-    return null; // 陈述句通过：用户的直接陈述即确认
+    if (RELAY_RE.test(normQuote) && !SELF_REF_RE.test(q)) {
+      return { check: 'speechAct-complete', code: 'user-relayed', reason: `evidence ${eventId}: 转述他人 / 文档的内容不构成用户的直接确认` };
+    }
+    if (status !== 'not-done' && (PLAN_RE.test(normQuote) || PLAN_RE.test(normClaim))) {
+      return { check: 'speechAct-complete', code: 'future-plan-as-complete', reason: `evidence ${eventId}: 计划 / 排期表述被标成已完成，不得作为 complete 证据` };
+    }
+    return null; // 用户陈述句通过：用户的直接陈述即确认
   }
   if (r === 'assistant') {
     if (status === 'not-done') return null; // 助手自称完成、无工具证据 → 按 06 §1.1.1 记「仅声称」
@@ -231,7 +262,13 @@ function checkComplete(claimObj, assertion, evidence) {
     return violations;
   }
   for (const e of evidence) {
-    const v = completeEvidenceViolation({ role: e.role, quote: e.quote, status: claimObj.status, eventId: e.eventId });
+    const v = completeEvidenceViolation({
+      role: e.role,
+      quote: e.quote,
+      status: claimObj.status,
+      eventId: e.eventId,
+      claimText: typeof claimObj.claim === 'string' ? claimObj.claim : '',
+    });
     if (v) violations.push(v);
   }
   return violations;
@@ -273,11 +310,13 @@ export function checkAssertion(input) {
   if (!Array.isArray(evidence) || evidence.length === 0) {
     return { ok: false, violations: [{ check: 'input', reason: 'evidence 缺失或为空（至少需要一条证据）' }] };
   }
+  const claimText = typeof claimObj.claim === 'string' ? claimObj.claim : '';
 
   const violations = [
     ...checkSpeaker(assertion, evidence),
-    ...checkNegated(assertion, evidence, typeof claimObj.claim === 'string' ? claimObj.claim : ''),
+    ...checkNegated(assertion, evidence, claimText),
     ...checkSuggest(assertion, claimObj.status, evidence),
+    ...checkSuggestionPromoted(assertion, evidence),
     ...checkComplete(claimObj, assertion, evidence),
     ...checkRetract(assertion, claimObj.status, evidence),
   ];
