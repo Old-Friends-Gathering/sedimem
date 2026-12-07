@@ -2,23 +2,56 @@
 
 ## 1.4.4
 
+> 前提：本版本的文档以 LLM 默认值修复（PR #287，已合并 main）为前提——仓库默认 `provider=none`、
+> `egress=local-only`，不设 `MEMO_LLM_*` 时默认不出站。
+
 - **多 CLI 会话捕获（四个来源）**：`captureTask` 与 `memo session capture` 在 DSH / Codex 之外新增
   Claude Code（`--claude <file>`，读 `~/.claude/projects` 的 JSONL 转录，过滤宿主注入的伪用户行）与
   Antigravity CLI（`--agy <file>`，读 `~/.gemini/antigravity-cli/conversations` 的 SQLite+protobuf 会话库，
   按 agy 1.5.23 逆向）；段 `source.kind` 扩为 `dsh | codex | claude | agy`，宿主注册表
   `src/session/harnesses.js` 收拢 kind / 会话 env / 转录根目录，UI 段行显示四种来源徽标。
+  实测口径如实标注：**DSH / Codex / Claude Code 三家已实测；Antigravity 为实验性支持**——格式逆向自
+  单机 agy 1.5.23、样本有限；自动登记依赖的 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；格式变化
+  显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，新版本下的格式尚未验证。
+- **来源解析与 cwd 兜底（B7）**：`detectHarnessEnv` 改为最内层宿主优先（带 `envMark` 的宿主，如
+  `CLAUDECODE`），多个宿主同时命中返回 `ambiguous-harness`——不登记、不捕获（fail-closed），嵌套宿主
+  不会把外层会话的转录灌进内层账本；无会话 id 时的 cwd 兜底只做「一次性、最近」，候选转录的 mtime
+  必须在新策略键 `session.ledger.autoCapture.cwdFallbackMaxAgeMs`（默认 90000，即 90 秒）之内，
+  猜出来的会话 id 不写进 `hostSessionIds`（watcher 不按它续捕）；已知宿主只查自己的转录，
+  无宿主标记的进程按 Codex → Claude → agy → DSH cwd slug 顺序解析；close 捕获与 CLI 手工 capture
+  不受 90 秒时限约束。
+- **Claude Code 读取器对齐宿主（B8）**：配置根目录 = `CLAUDE_CONFIG_DIR`（空串视为未设置）`?? ~/.claude`
+  再 NFC 规范化；给了会话 id 却找不到转录抛 `E_TRANSCRIPT_UNAVAILABLE`，不再退「同 cwd 最新」；
+  cwd slug 超 200 字符（宿主目录名带哈希后缀）时扫描各项目目录按转录首行 `cwd` 匹配；user 行按宿主
+  自身判据过滤宿主注入（小写标签开头 / `[Request interrupted…]` / `isCompactSummary`；已知局限：
+  用户自己写出成对 `<system-reminder>` 同样被处理）；`readClaudeSession` 返回 `generation`。
+- **账本对转录改写的防御 + expand 按来源还原（B9）**：Claude 段锚新增可选 `generation` / `fromUuid` /
+  `toUuid`；转录被宿主 compact / rewind 改写后旧段判失效——不计覆盖区间、不拦重叠，新内容从 turn 1
+  重新计数（账本可能出现内容重复的段，失效旧段保留为历史）；expand 对失效旧段抛新错误码
+  `E_TRANSCRIPT_REWRITTEN`，并按段的 `source.kind` 选读取器还原（未知来源报 `E_TRANSCRIPT_UNAVAILABLE`）。
+  agy 读取器同步修正：工作区 URI 按 `%23` 补编比对、turn 序号 = 步骤主键 + 1（可能有洞）、只认
+  用户/模型正文步（其余计入 `skippedSteps`）、状态非完成与系统来源步跳过。
 - **任意 stdio MCP 客户端接入模板**：新增 `configs/clients.json`（机读事实源：配置文件 / 验证命令 /
-  实测状态，`verified` 如实标注）与 Gemini CLI / Qwen Code / OpenCode / Cursor 四份配置片段
-  （`*.snippet.json`，全部占位路径）；`configs/agy-mcp.sh` 一键注册 Antigravity。**未实测**的客户端
-  配方按公开文档整理，只承诺「能配」，不承诺会话捕获（`capture:false`）。
+  核实等级，`verified` 只标本机实测、`verifiedLevel` ∈ registered/manual/help-only/docs 如实标注）与
+  Gemini CLI / Qwen Code / OpenCode / Cursor 四份配置片段（`*.snippet.json`，全部占位路径）；
+  `configs/agy-mcp.sh` 一键注册 Antigravity。**未实测**的客户端配方按公开文档整理，只承诺「能配」，
+  不承诺会话捕获（`capture:false`）。
 - **一键自检**：新增 `configs/verify-mcp-clients.sh`——协议自检（initialize + tools/list 断言
   `memory_write` / `memory_search` / `memory_brief` / `memory_session_checkpoint`）+ 逐客户端体检
-  （安装/配置状态，信息性；`--strict` 时「已安装但未配置」非零退出）。原 `verify-three-clients.sh`
-  （官方三步验证）保留不动。
-- **注册命令跟随 CURRENT**：`configs/claude-mcp.sh` 改经仓库根 `scripts/sedimem-run.sh mcp` 注册，
-  不再写死版本目录（写死路径的注册在发新版后仍跑冻结代码，实测教训）；README / 项目站示例同步，
-  并说明 LLM 默认 `provider=none`（默认不出站），要开 LLM 在注册时追加 `MEMO_LLM_*` 环境变量，
-  不改仓库 `policy.json`。
+  （安装/配置状态与核实等级）。`--strict` 语义：有「已安装但未确认配置」的客户端就非零退出（未配置 /
+  列表命令出错 / 无 listCommand 三种形态）。脚本加固：临时 MEMO_HOME 创建失败硬失败（绝不回落真实
+  `~/.memo`）、`clients.json` 解析失败或为空打 FAIL 退出 1、未知参数退出 2、「已配置」按独立名字
+  `memo` 匹配（`memories`、`/srv/memoized/` 不算）、dsh（桌面 App，不在 PATH）走 `detect` 目录/App
+  探测 + `configGlobs`/`configNeedle` 文件判定。原 `verify-three-clients.sh`（官方三步验证）保留，
+  同样补临时 MEMO_HOME 硬失败。
+- **注册命令跟随 CURRENT**：`configs/claude-mcp.sh`（修复指向不存在目录的 RUNNER 路径、注册时传
+  `--env MEMO_NODE`、`--remove` 提示改「已移除；可用 claude mcp list 确认」）与 `configs/agy-mcp.sh`
+  （由 `node <server>` 改经入口脚本并传 `MEMO_NODE`）都改经仓库根 `scripts/sedimem-run.sh mcp` 注册，
+  不再写死版本目录（写死路径的注册在发新版后仍跑冻结代码，实测教训）；`codex-config.toml` /
+  `dsh-cordis.patch.yml` / 四份 snippet 的注册写法同步（占位版本目录改 `vX.Y`）；README / 项目站示例
+  同步，并说明 LLM 默认 `provider=none`（默认不出站），要开 LLM 在注册时追加 `MEMO_LLM_*` 环境变量，
+  不改仓库 `policy.json`。注册脚本与自检脚本带桩实跑（隔离 HOME/TMPDIR/PATH，不碰真实客户端配置，
+  `tests/unit/verify-mcp-clients.test.js`）。
 
 ## 未发布
 

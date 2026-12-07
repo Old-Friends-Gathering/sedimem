@@ -44,6 +44,8 @@ export const HARNESSES = Object.freeze([
     sessionEnv: ['ANTIGRAVITY_CONVERSATION_ID'],
     root: () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations'),
     format: 'agy-steps-sqlite+protobuf@1.5',
+    // 实测口径：格式逆向自单机 agy 1.5.23（样本有限）；宿主已升到 1.5.25、其格式未验证（见 transcript-agy.js 文件头）。
+    validatedWith: 'agy 1.5.23（单机、样本有限；1.5.25 未验证）',
   },
 ]);
 

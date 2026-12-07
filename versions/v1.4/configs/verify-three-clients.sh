@@ -9,14 +9,20 @@ set -uo pipefail
 
 NODE=${NODE:-$(command -v node || true)}
 [ -x "${NODE:-}" ] || { echo "找不到 node（需 ≥22）；可用 NODE=/abs/path/to/node 显式指定" >&2; exit 1; }
-HERE="$(cd "$(dirname "$0")/.." && pwd)"   # versions/v0.3
+HERE="$(cd "$(dirname "$0")/.." && pwd)"   # versions/vX.Y
 SERVER="$HERE/src/mcp/server.js"
 # 默认用临时 MEMO_HOME：验证脚本必须**幂等且可重复**，否则每次运行都会往真实记忆库里
 # 堆一条「验证用唯一盐值」，同 scope 下 BM25 top-k 被历史盐值挤占，脚本会自以为 FAIL。
+# mktemp 失败必须硬失败：MEMO_HOME 为空/不存在时 server 会回落到真实的 ~/.memo，
+# 验证脚本就会往真库写盐值事实——宁可拒绝运行。
 if [ -z "${MEMO_HOME:-}" ]; then
-  MEMO_HOME="$(mktemp -d "${TMPDIR:-/tmp}/memo-verify-XXXXXX")"
+  MEMO_HOME="$(mktemp -d "${TMPDIR:-/tmp}/memo-verify-XXXXXX")" || MEMO_HOME=""
   CLEANUP_HOME=1
 fi
+[ -n "${MEMO_HOME:-}" ] && [ -d "${MEMO_HOME}" ] || {
+  echo "无法创建临时 MEMO_HOME，拒绝继续（否则会回落到真实的 ~/.memo）" >&2
+  exit 1
+}
 export MEMO_HOME
 cleanup() { [ "${CLEANUP_HOME:-0}" = "1" ] && rm -rf "$MEMO_HOME"; }
 trap cleanup EXIT

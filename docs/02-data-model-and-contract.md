@@ -1123,7 +1123,9 @@ memo session capture --scope session:<id> [--session-id <id>] [--codex <file>] [
 ```
 
 四种来源的转录位置（捕获**只读**这些位置，段只存路径与锚点，不复制正文）：`~/.dsh/sessions`、
-`~/.codex/sessions`、`~/.claude/projects`、`~/.gemini/antigravity-cli/conversations`。
+`~/.codex/sessions`、`~/.claude/projects`（根目录可被 `CLAUDE_CONFIG_DIR` 改写）、
+`~/.gemini/antigravity-cli/conversations` 与其元数据库
+`~/.gemini/antigravity-cli/conversation_summaries.db`（只读打开）。
 `captureTask` 相应新增注入参数 `claudeProjectsRoot` / `claudeFile` / `agyConversationsRoot` / `agyFile`；
 宿主注册表 `src/session/harnesses.js` 是 kind / 会话 env / 转录根目录的唯一事实源，
 客户端接入面（各 CLI 的配置方式与实测状态）见 `versions/v1.4/configs/clients.json`。
@@ -1134,22 +1136,42 @@ v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部�
 // src/session/harnesses.js（宿主注册表，叶子模块——不得 import 同目录其它模块）
 export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root()——新宿主只在这里加一项
 export const SOURCE_KINDS;     // 全部合法来源 kind（由 HARNESSES 派生，冻结）
-export function detectHarnessEnv(env) // -> {kind, sessionId|null}|null：按 sessionEnv → envMark 顺序探测当前宿主
+export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：多个宿主同时命中、
+                               // 无法判定最内层时返回；调用方见到它必须 fail-closed（不登记、不按 env/cwd 捕获）
+export function detectHarnessEnv(env) // -> {kind, sessionId|null}|null：最内层宿主优先（带 envMark 的宿主，
+                                      // 如 CLAUDECODE）；多个宿主同时命中返回 {kind: AMBIGUOUS_HARNESS}
 export function harnessByKind(kind)   // -> 注册项|null（未知 kind 返回 null）
 
 // src/session/transcript-claude.js（Claude Code 转录）
-export function cwdToClaudeSlug(cwd)   // cwd → ~/.claude/projects 下的目录 slug
-export function claudeRecordToTurn(rec) // 单条 JSONL 记录 → {role,text,ts}|null；过滤宿主注入的伪用户行（system-reminder / 命令回显 / 任务通知）
+export function claudeConfigRoot()      // 配置根 = CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，
+                                        // 再 NFC 规范化（与宿主二进制同口径）；项目转录在其下 projects/ 
+export const CLAUDE_HOST_INJECTED_RE;   // 宿主注入伪用户行判据：以小写标签开头或
+                                        // 「[Request interrupted by user…]」开头的 user 正文不成 turn
+export function cwdToClaudeSlug(cwd)   // cwd → ~/.claude/projects 下的目录 slug（先 NFC 再替换非字母数字）
+export function claudeRecordToTurn(rec) // 单条 JSONL 记录 → {role,text,ts,uuid?}|null；过滤宿主注入的伪用户行
+                                        // （system-reminder / 命令回显 / 任务通知 / isCompactSummary）
 export function findClaudeTranscriptById(projectsRoot, sessionId) // 按会话 uuid 定位 <uuid>.jsonl
-export function findLatestClaudeTranscript({projectsRoot, cwd, lookbackDays, now}) // 该 cwd 最近活跃转录
-export function readClaudeSession({projectsRoot, file, sessionId, cwd}) // -> {turns, file, sessionId, events}
+export function findLatestClaudeTranscript({projectsRoot, cwd, lookbackDays, now}) // 该 cwd 最近活跃转录；
+                                        // slug>200（宿主目录名带哈希后缀）或目录不存在时扫描各项目目录按首行 cwd 匹配
+export function readClaudeSession({projectsRoot, file, sessionId, cwd}) // -> {turns, file, sessionId, events,
+                                        // badLines, generation}；显式 sessionId 找不到即抛 E_TRANSCRIPT_UNAVAILABLE
+                                        // （不退「同 cwd 最新」）；generation=首条带 uuid 记录的 uuid（转录代际锚）
 
-// src/session/transcript-agy.js（Antigravity CLI 转录）
+// src/session/transcript-agy.js（Antigravity CLI 转录，实验性——格式逆向自单机 agy 1.5.23，样本有限）
 export function decodeProtobuf(buf)   // 最小 protobuf 解码（BigInt varint；未知字段跳过；越界/超 10 字节 E_AGY_FORMAT_UNSUPPORTED）
-export function agyStepToTurn({stepType, payload}) // steps.step_payload → {role,text,ts}|null（14=用户 / 15=模型回复；其余不成 turn）
-export function readAgyConversation({file}) // SQLite 会话库 → {turns, file, sessionId, events, skippedSteps}
-export function findAgyConversationById(conversationsRoot, sessionId) // 按 <id>.db 直查
-export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, lookbackDays, now}) // 按 conversation_summaries 的 workspace_uris 匹配 cwd
+export function agyStepToTurn({stepType, payload, idx, status}) // steps.step_payload → {role,text,ts,seq?}|null
+                                        // （14=用户 / 15=模型回复；非完成状态、系统来源、其它类型不成 turn；
+                                        //   传 idx（主键）时 turn.seq = idx+1——序号可能有洞）
+export function readAgyConversation({file}) // SQLite 会话库 → {turns, events, skippedSteps, badPayloads,
+                                        // incompleteSteps, systemSteps, unknownTypes, file, sessionId}；
+                                        // 只读打开（会在 agy 目录留 -wal/-shm）；events>0 但零正文且无已知跳过类
+                                        // 时抛 E_AGY_FORMAT_UNSUPPORTED（fail-loud）
+export function findAgyConversationById(conversationsRoot, sessionId) // 按 <id>.db 直查；id 必须 uuid 形态，
+                                        // 否则返回 null（防越出根）
+export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, lookbackDays, now})
+                                        // 遍历 conversation_summaries：id 合法 + last_modified_time 在窗口内 +
+                                        // workspace_uris（JSON 数组）任一 URI 命中 file://<cwd>（# 按宿主的 %23
+                                        // 编码形态补编后再比）→ 按时间取最新且 .db 存在非空者
 export function agyConversationsRoot() // ~/.gemini/antigravity-cli/conversations（惰性求值）
 export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation_summaries.db（惰性求值）
 
@@ -1157,6 +1179,29 @@ export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation
 export function probeClaudeTranscript({file})  // stat 级探测 Claude 转录 -> {mtimeMs, size, sessionId, file, kind:'claude'}|null
 export function claudeSessionIdFromPath(file)  // 从转录路径取会话 uuid（取不到退 basename 去扩展名）
 export function probeAgyConversation({file})   // stat 级探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null
+```
+
+v1.4.4 B7–B9 对既有导出的行为变更（契约口径；实现见各模块顶部注释）：
+
+```js
+// src/session/capture.js
+export function turnsWithSeq(turns)    // turn 序号的唯一口径：turn 自带有限 seq 就用（agy = 主键+1，可能有洞），
+                                       // 否则「数组下标 + 1」；返回 [{turn, seq}]。planSegments / expand.js /
+                                       // captureTask 的锚与覆盖判定都走它。
+export function planSegments({turns, covered, maxTurnsPerSegment}) // covered 是 turnsWithSeq 口径的区间数组；
+                                       // 跳过已覆盖 seq，按连续 run 切段，返回区间恒不与 covered 相交。
+
+// src/session/ledger.js
+export function coveredSeqs({memoHome, taskId, anchorPath?, anchorGeneration?, anchorTurns?})
+                                       // 可选参数（B9）：传 anchorGeneration/anchorTurns 任一 → 只把「锚在该
+                                       // path 上且 anchorStillValid 为真」的段纳入覆盖区间；未传 → 行为不变。
+export function anchorStillValid(anchor, {generation, turns})
+                                       // 锚有效性判定（唯一实现）：锚不带 generation 恒为真（DSH/Codex/agy 与
+                                       // 历史段）；带 generation 则 generation 必须相等，且 fromSeq/toSeq-1 处
+                                       // turn 的 uuid（若锚记录了 fromUuid/toUuid）必须相等（越界即无效）。
+export function staleSegmentIds({memoHome, taskId, anchorPath, anchorGeneration?, anchorTurns?})
+                                       // 锚在该 path 上、已失效的段 id 列表（与 coveredSeqs 同一条有效性规则）。
+                                       // appendSegment 的同名可选参数放行与失效旧段的重叠（转录改写后新内容从头计数）。
 ```
 
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）

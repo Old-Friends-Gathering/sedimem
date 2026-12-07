@@ -23,7 +23,8 @@ $MEMO_HOME/sessions/<taskId>/meta.json        # 已有（session start 写入）
   "toSeq": 260,                   // 开区间上界（不含）
   "createdAt": "2026-11-15T01:20:00.000Z",
   "source": {"kind":"dsh","path":"/…/session.v4.jsonl.zstd","sessionId":"…","frames":17173},
-  "anchor": {"path":"…/session.v4.jsonl.zstd","fromSeq":120,"toSeq":260},  // 必填，用于 expand
+  "anchor": {"path":"…/session.v4.jsonl.zstd","fromSeq":120,"toSeq":260,           // 必填，用于 expand
+             "generation":"…","fromUuid":"…","toUuid":"…"},                        // 可选（v1.4.4 B9，仅 Claude 段）
   "summary": "≤400 字：这一段在做什么、结论是什么",
   "facts": ["…"],                 // ≤12 条，每条 ≤200 字
   "decisions": ["…"],             // ≤8 条
@@ -39,7 +40,20 @@ $MEMO_HOME/sessions/<taskId>/meta.json        # 已有（session start 写入）
 }
 ```
 
-**不变式**：`fromSeq < toSeq`；段区间两两不相交；`anchor` 必填且指向真实文件；`summary` 非空（规则模式也要有兜底摘要）；`quarantined:true` 的段 `briefJson` 必须排除。
+**不变式**：`fromSeq < toSeq`；段区间两两不相交（B9 起：`appendSegment` 接受可选 `staleSegmentIds`，id 在其中的**已失效**段跳过重叠守卫）；`anchor` 必填且指向真实文件；`summary` 非空（规则模式也要有兜底摘要）；`quarantined:true` 的段 `briefJson` 必须排除。
+
+**anchor 的可选字段与失效规则（v1.4.4 B9，仅 Claude 段）**：Claude Code 的宿主会压缩（compact）或按 uuid
+删消息（rewind）改写转录，按序号记的覆盖区间会错位——新发言拿到已被旧段覆盖的序号而被静默跳过。因此
+Claude 来源的段锚多记三个可选字段：
+
+- `generation`：转录代际 = 首条带 uuid 记录的 uuid（整份无 uuid 时取首行 sha256）；
+- `fromUuid` / `toUuid`：该段首、末 turn 的 uuid。
+
+判定规则（`ledger.js` 的 `anchorStillValid`，唯一实现）：锚不带 `generation`（DSH / Codex / agy 段、历史段）
+恒为有效；带 `generation` 则与当前转录的 generation 必须相等，且 `fromSeq` 与 `toSeq-1` 处 turn 的 uuid
+（若锚记录了对应字段）必须相等（越界即无效）。失效旧段：不计入覆盖区间（`coveredSeqs`）、不拦重叠
+（`captureTask` 经 `staleSegmentIds` 放行），新内容从 turn 1 重新计数——**账本里可能出现内容重复的段**，
+失效的旧段保留为历史；对失效旧段 `expand` 报 `E_TRANSCRIPT_REWRITTEN`（§7）。
 
 **`source.kind` 枚举（v1.4.4）**：`dsh | codex | claude | agy`。`kind` 决定 `source` 的附加字段：
 `dsh` 带 `frames`（zstd 帧数）；`codex` / `claude` 带 `events`（原始记录数）；`agy` 带 `events` +
@@ -102,8 +116,17 @@ export function briefJson({memoHome, taskId, asOf, maxChars=4000, clock}): {
 export function expandSegment({memoHome, taskId, segmentId, toFile, sessionsRoot}): {text, chars, file?}
 ```
 - 只允许本地 CLI 调用；MCP 不暴露。
-- 按 `anchor.fromSeq/toSeq` 从转录里取 turn，拼成 `[seq] role: text` 行文本。
+- B9 起按段的 `source.kind` 选择读取器还原：dsh（或历史段缺 kind）走 zstd/JSONL 原路径；
+  codex / claude / agy 各用自己的会话读取器；未知来源报 `E_TRANSCRIPT_UNAVAILABLE`。
+- 序号一律经 `capture.js` 的 `turnsWithSeq`（唯一口径）。按 `anchor.fromSeq/toSeq` 从转录里取 turn，
+  拼成 `[seq] role: text` 行文本。
+- Claude 段（锚带 generation/fromUuid/toUuid）还原前先 `anchorStillValid` 判定；转录被宿主 compact /
+  rewind 改写后锚失效 → 抛 `E_TRANSCRIPT_REWRITTEN`，绝不静默返回错位内容。
 
 ## 7. 错误码
 
-`E_TRANSCRIPT_UNAVAILABLE`（转录缺失/无 zstd）、`E_SEGMENT_OVERLAP`（区间相交，捕获用 `E_ALREADY_CAPTURED`）、`E_NOT_FOUND`（任务/段不存在）、`E_INVALID_ARG`、`E_LEDGER_CORRUPT`（segments.jsonl 坏行）。
+`E_TRANSCRIPT_UNAVAILABLE`（转录缺失/无 zstd/按 source.kind 找不到读取器）、`E_TRANSCRIPT_REWRITTEN`
+（v1.4.4 B9：Claude 段锚失效——转录已被宿主压缩或改写，无法按原区间还原）、`E_SEGMENT_OVERLAP`
+（区间相交，捕获用 `E_ALREADY_CAPTURED`）、`E_NOT_FOUND`（任务/段不存在）、`E_INVALID_ARG`、
+`E_LEDGER_CORRUPT`（segments.jsonl 坏行）、`E_AGY_FORMAT_UNSUPPORTED`（v1.4.4：agy 会话库格式与已知布局
+不符——缺 steps 表/step_payload 列、payload 解不开、有步但零正文，fail-loud 不静默）。

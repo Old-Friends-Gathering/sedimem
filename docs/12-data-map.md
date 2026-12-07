@@ -20,7 +20,7 @@
 | 配置/覆盖 | `~/.memo/.scope.<client>.json`、`profiles.json` | 分库指针、profile 映射 | 低 |
 | 临时导出 | `/tmp/...`、用户指定路径 | `memo export` / `memo import` 的中转文件 | 由用户负责 |
 
-任务账本段的捕获会**只读**以下位置的宿主转录：`~/.dsh/sessions`、`~/.codex/sessions`、`~/.claude/projects`、`~/.gemini/antigravity-cli/conversations`（v1.4.4 四来源）；段只存路径与锚点，**不复制正文**。
+任务账本段的捕获会**只读**以下位置的宿主转录：`~/.dsh/sessions`、`~/.codex/sessions`、`~/.claude/projects`（根目录可被 `CLAUDE_CONFIG_DIR` 改写）、`~/.gemini/antigravity-cli/conversations` 与其元数据库 `~/.gemini/antigravity-cli/conversation_summaries.db`（只读打开；v1.4.4 四来源）；段只存路径与锚点，**不复制正文**。
 
 ## 12.2 保留期（默认值，policy 可调）
 

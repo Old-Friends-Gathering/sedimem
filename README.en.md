@@ -19,7 +19,7 @@
 **AI forgets you. This doesn't.**
 
 - 🔒 **Immutable truth layer**: `~/.memo/items/<scope>.jsonl` is append-only, never edited in place. Fixing the past means appending a new version; query any point in time with `as-of`
-- 🔌 **One memory, many clients**: any agent CLI that speaks stdio MCP connects to the same server and the same store (the first four — DSH / Codex CLI / Claude Code / Antigravity — also get session capture into the task ledger)
+- 🔌 **One memory, many clients**: any agent CLI that speaks stdio MCP connects to the same server and the same store (session capture: DSH / Codex CLI / Claude Code are tested; Antigravity is **experimental** — format reverse-engineered from a single agy 1.5.23 install with a limited sample, the `ANTIGRAVITY_CONVERSATION_ID` env var has never been end-to-end tested, format changes fail loudly with `E_AGY_FORMAT_UNSUPPORTED` instead of silently, and the local agy has auto-updated to 1.5.25 whose format is unverified)
 - 🧱 **Zero deps, offline**: 14 modules, 0 runtime deps (Node ≥ 22.15, built-in `node:sqlite` FTS5); fully usable with no LLM at all
 
 </div>
@@ -173,7 +173,7 @@ injection are quarantined and never reach the brief. If the LLM fails, capture f
 <details>
 <summary><strong>Connect multiple clients</strong></summary>
 
-Each client gets one stdio MCP entry pointing at the same `server.js` and the same `MEMO_HOME`. For long-running processes (DSH), call `memory_scope` first to align the store scope.
+Each client gets one stdio MCP entry via the repo-root entry script `sedimem-run.sh mcp` (follows `versions/CURRENT` — a registration hard-coding the version directory keeps running frozen code after a release), pointing at the same `MEMO_HOME`. For long-running processes (DSH), call `memory_scope` first to align the store scope.
 
 ```yaml
 # DSH: ~/.dsh/profiles/<profile>/cordis.patch.yml
@@ -183,19 +183,20 @@ Each client gets one stdio MCP entry pointing at the same `server.js` and the sa
       config:
         serverName: memo
         transport: stdio
-        command: node
-        args: ['/ABS/PATH/versions/v1.4/src/mcp/server.js']
-        env: { MEMO_HOME: '$HOME/.memo' }
+        command: /bin/sh
+        args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
+        env: { MEMO_HOME: '$HOME/.memo', MEMO_NODE: '<absolute path to node>' }
 ```
 
 ```toml
 # Codex CLI: ~/.codex/config.toml
 [mcp_servers.memo]
-command = "node"
-args = ["/ABS/PATH/versions/v1.4/src/mcp/server.js"]
+command = "/bin/sh"
+args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
 MEMO_HOME = "$HOME/.memo"
+MEMO_NODE = "<absolute path to node>"
 ```
 
 ```bash
@@ -210,12 +211,12 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
 
 More clients (Antigravity / Gemini CLI / Qwen Code / OpenCode / Cursor / any stdio MCP): registration
 recipes and tested status live in [docs/06 §24](docs/06-usage.md); the machine-readable source of truth is
-`versions/v1.4/configs/clients.json` (`verified` is honest: untested = false).
+`versions/v1.4/configs/clients.json` (`verified` is honest — tested on this machine only; `verifiedLevel` grades it: registered / manual / help-only / docs).
 
 Self-check: `bash versions/v1.4/configs/verify-mcp-clients.sh` (per-client sweep) and
 `bash versions/v1.4/configs/verify-three-clients.sh` (official three-step verification, expect `PASS`).
 
-Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all clients.
+Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), identical across all clients.
 
 </details>
 
@@ -238,7 +239,7 @@ Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all clients
 | `memory_supersede` / `memory_forget` | Replace / delete |
 | `memory_dedupe_scan` / `memory_curate` | Dedupe scan / adjudicate |
 | `memory_scope` | View or switch store scope |
-| `memory_session_*` (5 tools) | Scratch store start / checkpoint / status / close / sweep |
+| `memory_session_*` (7 tools) | Scratch store start / checkpoint / status / close / sweep / brief / segments |
 
 </details>
 
@@ -301,7 +302,7 @@ Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all clients
 
 ![Five gate layers: quality → security → coverage → docs-drift → pages-verify](docs/shots/diagrams/gates-en.png)
 
-Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 906 tests and eval I1–I56.
+Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 970 tests and eval I1–I56.
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -326,8 +327,8 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.0** | P0b start: English README/site (English diagrams + `?lang=en` UI) and project-site links in both READMEs | ✅ Released |
 | **v1.4.1** | Periodic auto-capture: scan open tasks every 60s, capture at 30k context without memory tool calls | ✅ Released |
 | **v1.4.2** | Multi-session task stores: auto-register every developing session, watcher captures each session, no manual bind | ✅ Released |
-| **v1.4.3** | Codex capture: `--codex` import + auto-register by id/cwd, segments marked `source.kind=codex` | 🚧 In progress |
-| **v1.4.4** | Multi-CLI compatibility — Claude Code / Antigravity session capture + onboarding templates and self-check for any stdio MCP client | ✅ Released |
+| **v1.4.3** | Codex capture: `--codex` import + auto-register by id/cwd, segments marked `source.kind=codex` | ✅ Released |
+| **v1.4.4** | Multi-CLI compatibility — Claude Code / Antigravity session capture + onboarding templates and self-check for any stdio MCP client | 🚧 In progress (local branch, under review) |
 | v1.3.1 | Task-store terminology & entry fix: MCP now says "task store = temporary memory = session:<id>"; `memory_write` accepts a one-shot `scope` | ✅ Shipped |
 | v1.3.0 | P0a foundation: CI follows `versions/CURRENT`, coverage/Windows smoke de-hardcoded, engines 22.15 | ✅ Shipped |
 | v1.2.x | Task context ledger (segments/brief/expand) + task page | ✅ Shipped |

@@ -11,13 +11,18 @@
 #      然后**完全退出并重启 DSH**。
 #
 # 启用前只需改一处：
-#   - args 里那条路径 → 本仓库 versions/vX.Y/src/mcp/server.js 的绝对路径
+#   - args 里那条路径 → 本仓库根的绝对路径（<repo> 占位）
 #     （YAML 不做变量展开，必须写字面绝对路径）
 # 其余已用 !!js 求值，开箱可用：
-#   - command = 当前 DSH 进程的 node 可执行文件（DSH 内置 runtime，≥22）
+#   - 注册经仓库根入口脚本 /bin/sh <repo>/scripts/sedimem-run.sh mcp——入口脚本按
+#     versions/CURRENT 解析当前版本（写死版本目录只适用于冻结版本；写死路径的注册在
+#     发新版后仍跑冻结代码，实测教训）。
+#   - MEMO_NODE = 当前 DSH 进程的 node 可执行文件（DSH 内置 runtime，≥22）：
+#     入口脚本启动 server 时会重新找 node，DSH 子进程的 PATH 里未必有 node，
+#     所以显式把 DSH 的 node 传过去。
 #   - MEMO_HOME = $HOME/.memo（stdio 子进程不继承 shell 的 ~ 展开，所以显式给绝对路径）
 #   - dsh-mcp-client 会 scrub 名字含 KEY/PASSWORD/SECRET/TOKEN 及 DSH_* 的环境变量，
-#     MEMO_HOME / MEMO_SCOPE 不受影响。
+#     MEMO_HOME / MEMO_NODE / MEMO_SCOPE 不受影响。
 #
 # 启用后自检：新会话里应出现 memory_* 工具；先调 memory_scope({action:"get"}) 看分库。
 - insert:
@@ -26,11 +31,13 @@
       config:
         serverName: memo
         transport: stdio
-        command: !!js process.execPath
+        command: /bin/sh
         args:
-          - /abs/path/to/memo/versions/v0.3/src/mcp/server.js
+          - /abs/path/to/memo/scripts/sedimem-run.sh
+          - mcp
         env:
           MEMO_HOME: !!js process.env.HOME + '/.memo'
+          MEMO_NODE: !!js process.execPath
         cwd: !!js process.cwd()
         toolCallTimeoutMs: 15000
         reconnect:

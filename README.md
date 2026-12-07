@@ -19,7 +19,7 @@
 **AI 会忘记你，它不会。**
 
 - 🔒 **真相层不可变**：`~/.memo/items/<scope>.jsonl` 只追加、永不原地改，改过去 = 追加新版本，可 `as-of` 回查任意时点
-- 🔌 **多端共用一个记忆**：任何支持 stdio MCP 的 agent CLI 都能接上同一个 server、同一个分库（首批四家——DSH / Codex CLI / Claude Code / Antigravity——已支持会话自动入账）
+- 🔌 **多端共用一个记忆**：任何支持 stdio MCP 的 agent CLI 都能接上同一个 server、同一个分库（会话自动入账：DSH / Codex CLI / Claude Code 三家已实测；Antigravity 为实验性支持——格式逆向自单机 agy 1.5.23、样本有限，自动登记依赖的 `ANTIGRAVITY_CONVERSATION_ID` 未端到端实测，格式变化显式报错 `E_AGY_FORMAT_UNSUPPORTED` 不静默，本机 agy 已升到 1.5.25、新版格式未验证）
 - 🧱 **零依赖离线**：14 个模块，0 运行时依赖（Node ≥ 22.15，内置 `node:sqlite` FTS5），不开 LLM 也完整可用
 
 </div>
@@ -165,7 +165,8 @@ memo session sweep      # 扫 14 天僵尸库
 <details>
 <summary><strong>接入多个客户端</strong></summary>
 
-多端各配一条 stdio MCP，指向同一个 `server.js` 和同一个 `MEMO_HOME`。常驻进程（DSH）记得先 `memory_scope` 对齐分库。
+多端各配一条 stdio MCP，经仓库根入口脚本 `sedimem-run.sh mcp`（跟随 `versions/CURRENT`——写死版本目录的
+注册在发新版后仍跑冻结代码），指向同一个 `MEMO_HOME`。常驻进程（DSH）记得先 `memory_scope` 对齐分库。
 
 ```yaml
 # DSH：~/.dsh/profiles/<profile>/cordis.patch.yml
@@ -175,19 +176,20 @@ memo session sweep      # 扫 14 天僵尸库
       config:
         serverName: memo
         transport: stdio
-        command: node
-        args: ['/ABS/PATH/versions/v1.4/src/mcp/server.js']
-        env: { MEMO_HOME: '$HOME/.memo' }
+        command: /bin/sh
+        args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
+        env: { MEMO_HOME: '$HOME/.memo', MEMO_NODE: '<node 绝对路径>' }
 ```
 
 ```toml
 # Codex CLI：~/.codex/config.toml
 [mcp_servers.memo]
-command = "node"
-args = ["/ABS/PATH/versions/v1.4/src/mcp/server.js"]
+command = "/bin/sh"
+args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
 MEMO_HOME = "$HOME/.memo"
+MEMO_NODE = "<node 绝对路径>"
 ```
 
 ```bash
@@ -200,12 +202,13 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
 
 更多客户端（Antigravity / Gemini CLI / Qwen Code / OpenCode / Cursor / 任意 stdio MCP）的注册方式与实测状态，
 见 [docs/06 §24「多 CLI 接入」](docs/06-usage.md)；机读事实源是
-`versions/v1.4/configs/clients.json`（`verified` 如实标注，未实测=false）。
+`versions/v1.4/configs/clients.json`（`verified` 只标本机实测过；`verifiedLevel` 标注核实等级：
+registered / manual / help-only / docs）。
 
 自检：`bash versions/v1.4/configs/verify-mcp-clients.sh`（多端体检）与
 `bash versions/v1.4/configs/verify-three-clients.sh`（官方三步验证，期望 `PASS`）。
 
-工具面：10 个 `memory_*` + 5 个 `memory_session_*`，多端完全一致。
+工具面：10 个 `memory_*` + 7 个 `memory_session_*`（tools/list 实返 17），多端完全一致。
 
 </details>
 
@@ -228,7 +231,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
 | `memory_supersede` / `memory_forget` | 取代 / 删除 |
 | `memory_dedupe_scan` / `memory_curate` | 去重扫描 / 裁决 |
 | `memory_scope` | 查看或切换分库 |
-| `memory_session_*`（5 个） | 临时库 start / checkpoint / status / close / sweep |
+| `memory_session_*`（7 个） | 临时库 start / checkpoint / status / close / sweep / brief / segments |
 
 </details>
 
@@ -291,7 +294,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
 
 ![五层门禁：质量 → 安全 → 覆盖率 → docs-drift → pages-verify](docs/shots/diagrams/gates.png)
 
-本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 906 tests 与 eval I1–I56。
+本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 970 tests 与 eval I1–I56。
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -316,8 +319,8 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.0** | P0b 启动：英文 README/项目站（英文示意图 + `?lang=en` UI）、两版 README 加项目站链接 | ✅ 已发布 |
 | **v1.4.1** | 自动捕获周期扫描：open 任务每 60s 检查，30k 上下文自动落段（不依赖 memory 工具调用） | ✅ 已发布 |
 | **v1.4.2** | 任务库多会话关联：自动登记全部开发会话，watcher 逐会话捕获，不再手动 bind | ✅ 已发布 |
-| **v1.4.3** | Codex 会话捕获：`--codex` 手工导入 + 按 id/cwd 自动登记，段标 `source.kind=codex` | 🚧 进行中 |
-| **v1.4.4** | 多 CLI 兼容——Claude Code / Antigravity 会话捕获 + 任意 stdio MCP 客户端接入模板与自检 | ✅ 已发布 |
+| **v1.4.3** | Codex 会话捕获：`--codex` 手工导入 + 按 id/cwd 自动登记，段标 `source.kind=codex` | ✅ 已发布 |
+| **v1.4.4** | 多 CLI 兼容——Claude Code / Antigravity 会话捕获 + 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） |
 | v1.3.1 | 任务库术语与入口修复：MCP 统一「任务库=临时记忆库」、`memory_write` 支持 `scope`、`memory_scope` 补 session 示例 | ✅ 已发布 |
 | v1.3.0 | P0a 地基：CI 跑 CURRENT、覆盖率/Windows 冒烟去硬编码、engines 22.15、文档与门禁对齐 | ✅ 已发布 |
 | v1.2.2 | 文档同步门禁 Q16 + README/项目站补「任务账本」章节与 CLI 速查 | ✅ 已发布 |
