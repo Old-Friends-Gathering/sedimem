@@ -170,7 +170,7 @@ test('T-C6 矩阵第 6 行：与既有记录不可消解冲突 → hold(unresolv
   assert.equal(p.get(second[0].candidateId).state, 'pending');
   const holds = p.holdAnnotations();
   assert.equal(holds.length, 1);
-  assert.equal(holds[0].policyVersion, 'policy:auto-memory-r2/2');
+  assert.equal(holds[0].policyVersion, 'policy:auto-memory-r2/3');
 });
 
 test('T-C7 矩阵第 7 行：全过但超配额 → reject(policy-blocked) 且该来源停机', () => {
@@ -218,7 +218,7 @@ test('T-C9 矩阵第 9 行：全部通过 → accept(policy-accept)，trust 仍 
   const r = p.decide(c[0].candidateId);
   assert.equal(r.decision, 'accept');
   assert.equal(r.reason, 'policy-accept');
-  assert.equal(r.decider, 'policy:auto-memory-r2/2');
+  assert.equal(r.decider, 'policy:auto-memory-r2/3');
   assert.equal(p.truthRecords().length, 0, 'decide 不写真相层');
   assert.deepEqual(p.trustWrites(), []);
 });

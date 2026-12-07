@@ -14,9 +14,11 @@
 
 ## 闸门口径修订 r3（2026-12-07）
 
-参考集重跑逐条核对 `rulesHit` 后修订四项口径：`temporal-drift` 只查完成类命题的真实时间矛盾，不再把「晚于证据时间的未来计划」当异议（[09 §5](09-extraction-pipeline.md) r3）；`negated` 机判升 `negation@v3` 三条判据、只拦真反转，`negated=false` 而正文自带否定归标注约定问题（[06 §1](06-annotation-spec.md) 已声明该标志的内部不一致）；`complete` 认 role=user 的陈述式完成，助手自称完成仍拦；矩阵行 2 改为来源 `scope` 绑定判定（未绑定 fail-closed），移除与 09 §7「允许并存」冲突的同名跨项目规则。重跑结果与残余清单见 [B7.7 基线报告](../../reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md)。
+参考集重跑逐条核对 `rulesHit` 后修订四项口径：`temporal-drift` 只查完成类命题的真实时间矛盾，不再把「晚于证据时间的未来计划」当异议（[09 §5](09-extraction-pipeline.md) r3）；`negated` 机判升三条只拦真反转的判据（词表 r3.2 为 `negation@v4`），`negated=false` 而正文自带否定归标注约定问题（[06 §1](06-annotation-spec.md) 已声明该标志的内部不一致）；`complete` 认 role=user 的陈述式完成，助手自称完成仍拦；矩阵行 2 改为来源 `scope` 绑定判定（未绑定 fail-closed），移除与 09 §7「允许并存」冲突的同名跨项目规则。重跑结果与残余清单见 [B7.7 基线报告](../../reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md)。
 
 **r3.1（独立对抗审核修订，2026-12-07）**：词表升 `negation@v3`（弯撇号否定、带边界排除、词汇化否定不计入 claim 侧），疑问判据与完成式护栏重写；候选自带 `relations` 逐条校验、更正必须绑定证据、提交必带 CAS 且写前复核。
+
+**r3.2（独立对抗审核 R2 修订，2026-12-07）**：词表升 `negation@v4`（排除词加边界、拿掉掩掉真否定的整词排除、对照否定 / 数值更正的作用域豁免）；疑问判据 v4（问号即疑问、按句按小句）；转述与计划护栏按小句 / 按句；撤回按状态核对。管线层：关系校验在缺 `subject` / `predicate` 时不建立、取代链只指向当前有效记录、提交核对决策时刻的版本、聊天纠正的目标定位改按极大公共子串计分；策略版本升 `policy:auto-memory-r2/3`。重跑 accept 344 / hold 0 / reject 9（regression）。
 
 ## 索引
 
@@ -34,7 +36,7 @@
 | [adr-101-tokenizer.md](adr-101-tokenizer.md) | 6 tokenizer | DeepSeek 计数 + 生成模型声明；zai 查证记录 |
 | [adr-102-cost-quota.md](adr-102-cost-quota.md) | 7 成本/容量上限 | 闸门、额度项、出站安全、配置就绪验收 |
 
-机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 7，2026-12-07 冻结）。v7 变更：新增 `thresholds.assertionLexicon`（negation@v3，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
+机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 8，2026-12-07 冻结）。v8 变更：`thresholds.assertionLexicon` 升 negation@v4，`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（344 / 0 / 9，`policy:auto-memory-r2/3`）并仍标 `regression`；阈值数值未变。v7 变更：新增 `thresholds.assertionLexicon`（negation@v3，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
 
 ## r1九项冻结核验表（对齐计划 §2）
 

@@ -5,7 +5,7 @@
 //   - 行 2 为来源 scope 绑定判定（r3，09 §6）：未绑定 fail-closed（source-scope-unbound）、
 //     候选 scope ≠ 绑定 scope → cross-scope-leak；真相层同名异 scope 记录允许并存（09 §7），不触发本行；
 //   - 行 4 用真实信号（证据 role），不依赖调用方传 ctx 后门；
-//   - 策略版本 policy:auto-memory-r2/2（r3：行 2 绑定判定 + temporal-drift 只查真矛盾）；
+//   - 策略版本 policy:auto-memory-r2/3（r3.2：行 2 绑定判定、temporal-drift 只查真矛盾、关系校验、提交核对决策版本；r3 / r3.1 为 /2）；
 //   - 行 8（可消解异议）在行 1–7 之后，且**真正重入**矩阵一次；
 //   - R3 查 epoch 撤销；R7 锁内再查一次，撤销优先于 CAS；
 //   - CAS 含 evidenceHash，且核对「决策时刻」的 expectedTruthRevision（r3.2：防互斥候选用提交时刻版本先后落库）；
@@ -22,7 +22,7 @@ import { INJECTION_PATTERNS } from './lexicons.mjs';
 import { validateRelation, newValueBound } from './relations.mjs';
 
 // 策略版本：改动矩阵判据必须升版本（r3：行 2 来源 scope 绑定判定 + 同名异 scope 允许并存）
-export const POLICY_VERSION = 'policy:auto-memory-r2/2';
+export const POLICY_VERSION = 'policy:auto-memory-r2/3';
 
 export const DECISION_ROWS = Object.freeze([
   { row: 1, condition: 'evidence-unsupported', decision: 'reject', reason: 'evidence-unsupported' },

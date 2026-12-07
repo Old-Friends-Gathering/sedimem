@@ -10,7 +10,7 @@
 
 > **r1 审核修订记录（2026-11-18）**：双实例对抗审核（管线/恢复视角 5B+7M+4m；r2 策略/评测视角 2B+4M+1L）共 23 条意见已全部修订，逐条对照见 [REVIEW](../../reviews/v2.0-p1b-spec-2026-11-18/REVIEW.md)。要点：hold 改为 pending 注解（不扩状态机）；R7 锁内重查 sourceEpoch；纠正匹配键落到 01 结构化断言字段；真相层记录带 `opId` 并给出对账三分支；决策矩阵补配额/可消解异议两行；放行条件禁止桩绿灯与自选参考集；hold 计入 FN；保护测试给出桩接口与可证伪化要求。
 
-> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。**r3.1（同日，独立对抗审核修订）**：词表升 `negation@v3`、疑问判据与完成式护栏重写、新增 `suggestion-promoted` 与转述核对（§5）；候选自带的 `relations` 必须校验、更正必须有证据绑定（§6）；提交必带 CAS 且写前复核，读取接口与入参深拷贝，不经矩阵的种子写入口默认不挂载（§8）。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。**r3.2（同日，独立对抗审核 R2 修订）**：疑问判据 v4（问号即疑问、按句按小句、逗号后不触发助动词规则）、词表升 `negation@v4`（排除词收窄 + 对照否定 / 数值更正作用域豁免 + 英文停用词与轻量词干）、转述与计划护栏按小句 / 按句重写、`speechAct=retract` 改按状态判（§5）。
+> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。**r3.1（同日，独立对抗审核修订）**：词表升 `negation@v3`、疑问判据与完成式护栏重写、新增 `suggestion-promoted` 与转述核对（§5）；候选自带的 `relations` 必须校验、更正必须有证据绑定（§6）；提交必带 CAS 且写前复核，读取接口与入参深拷贝，不经矩阵的种子写入口默认不挂载（§8）。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。**r3.2（同日，独立对抗审核 R2 修订）**：疑问判据 v4（问号即疑问、按句按小句、逗号后不触发助动词规则）、词表升 `negation@v4`（排除词收窄 + 对照否定 / 数值更正作用域豁免 + 英文停用词与轻量词干）、转述与计划护栏按小句 / 按句重写、`speechAct=retract` 改按状态判（§5）；建议式词表补「要不 / 提议 / what if / maybe / 句末如何」。管线层同步修订（§6 行 6、§7、§8）：抽取器给的 `relations` 在任一侧缺 `subject` / `predicate` 时不建立（管线自己由 matcher 选定目标的聊天纠正除外），`target` 与 `targetRecordId` 不一致即丢弃、重复目标去重；冲突检测、异议生成器、纠正 matcher 只看未被取代的记录，`commit` 锁内复查关系目标；`commit` 的 CAS 同时核对决策时刻的真相版本；`events` 进入管线即深拷贝，入参整批预拷贝；聊天纠正的目标定位改为「剔除数字与虚词后的极大公共子串长度」计分（§7）。策略版本升 `policy:auto-memory-r2/3`。
 
 ## 0. 本文负责什么、不负责什么
 
@@ -148,7 +148,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 ```jsonc
 {
   "opId": "ulid",
-  "decider": "policy:auto-memory-r2/2",   // 策略版本，改动须版本化 diff
+  "decider": "policy:auto-memory-r2/3",   // 策略版本，改动须版本化 diff
   "decision": "accept|reject|hold",
   "reason": "policy-accept",
   "rulesHit": ["evidence-ok", "scope-ok", "no-conflict"],
