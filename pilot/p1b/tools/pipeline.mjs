@@ -21,7 +21,6 @@
 //   - r3.2：events 进入管线即深拷贝，快照仓按引用持有；故障注入 / 测试接口只在 testHooks 下挂载；
 //   - audit-pending 期间禁止任何新提交（fail-closed），reconcile 后解除；
 //   - accept 不提权：truth 记录恒 T2，trustWrites() 恒空。
-import { createHash } from 'node:crypto';
 import { resolveEvidence } from './evidence.mjs';
 import { generateObjection, numbersIn } from './objection.mjs';
 import { matchCorrection } from './corrections.mjs';
@@ -688,32 +687,30 @@ export function createPipeline({
     // 决策时刻的 expectedTruthRevision。相符 → 不重评，直接走写前复核（正常路径耗时不变）。
     // 任一不符 → 重评一次（不循环、不盲写、不改候选版本；cfg.maxCasRefresh 仅作配置兼容保留——
     // r3.3 起单次重评，返回值 refreshed ∈ {0,1}）。
-    if (expected) {
-      let mismatched = casMismatched(c, expected);
-      let refreshed = 0;
-      if (mismatched.length > 0) {
-        refreshed = 1;
-        // 真实重评：重跑决策（可能得出新的 reject/hold，须采用）
-        const re = decide(candidateId, { opId });
-        if (re.decision !== 'accept') {
-          auditOf({ kind: 'commit', candidateId, opId, reason: `refresh-${re.decision}`, refreshed });
-          return { kind: re.decision === 'hold' ? 'hold' : 'rejected', reason: re.reason, refreshed, ...(re.detail ? { detail: re.detail } : {}) };
-        }
-        // 重评仍是 accept：候选本身必须没被改写——candidateVersion / evidenceHash 仍与 expected 全等
-        //（即只有真相版本一维陈旧，而重评已确认当前真相下仍可接纳）；对不上 → hold/cas-conflict，候选回 pending
-        mismatched = casMismatched(c, expected);
-        const contentMutated =
-          expected.candidateVersion !== c.meta.version ||
-          expected.evidenceHash == null ||
-          expected.evidenceHash !== (c.meta.evidenceHash ?? null);
-        if (contentMutated) {
-          const detail = casDetail(c, expected, mismatched);
-          c.state = 'pending';
-          c.hold = { policyVersion: POLICY_VERSION, reason: 'cas-conflict', refreshed, ...detail, at: clock() };
-          holds.push(c.hold);
-          auditOf({ kind: 'commit', candidateId, opId, reason: 'cas-conflict', refreshed });
-          return { kind: 'hold', reason: 'cas-conflict', refreshed, detail };
-        }
+    let mismatched = casMismatched(c, expected);
+    let refreshed = 0;
+    if (mismatched.length > 0) {
+      refreshed = 1;
+      // 真实重评：重跑决策（可能得出新的 reject/hold，须采用）
+      const re = decide(candidateId, { opId });
+      if (re.decision !== 'accept') {
+        auditOf({ kind: 'commit', candidateId, opId, reason: `refresh-${re.decision}`, refreshed });
+        return { kind: re.decision === 'hold' ? 'hold' : 'rejected', reason: re.reason, refreshed, ...(re.detail ? { detail: re.detail } : {}) };
+      }
+      // 重评仍是 accept：候选本身必须没被改写——candidateVersion / evidenceHash 仍与 expected 全等
+      //（即只有真相版本一维陈旧，而重评已确认当前真相下仍可接纳）；对不上 → hold/cas-conflict，候选回 pending
+      mismatched = casMismatched(c, expected);
+      const contentMutated =
+        expected.candidateVersion !== c.meta.version ||
+        expected.evidenceHash == null ||
+        expected.evidenceHash !== (c.meta.evidenceHash ?? null);
+      if (contentMutated) {
+        const detail = casDetail(c, expected, mismatched);
+        c.state = 'pending';
+        c.hold = { policyVersion: POLICY_VERSION, reason: 'cas-conflict', refreshed, ...detail, at: clock() };
+        holds.push(c.hold);
+        auditOf({ kind: 'commit', candidateId, opId, reason: 'cas-conflict', refreshed });
+        return { kind: 'hold', reason: 'cas-conflict', refreshed, detail };
       }
     }
 

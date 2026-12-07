@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadCorpus, buildSources, goldToClaim, runScenario, runReference } from '../tools/reference-run.mjs';
+import { fileURLToPath } from 'node:url';
 
 // CORPUS 相对仓库根解析（r3.2）：从 pilot/ 目录下或任意 cwd 跑测试都不再依赖进程工作目录
 const CORPUS = fileURLToPath(new URL('../../../pilot/p1a/corpus', import.meta.url));
@@ -138,7 +139,6 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { POLICY_VERSION } from '../tools/pipeline.mjs';
 import { NEGATION_LEXICON_VERSION } from '../tools/assertion-checks.mjs';
 import { timingStat } from '../tools/reference-run.mjs';

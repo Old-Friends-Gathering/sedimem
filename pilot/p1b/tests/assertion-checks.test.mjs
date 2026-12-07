@@ -11,7 +11,6 @@ import {
   isRelayedQuote,
   hasActivePlan,
 } from '../tools/assertion-checks.mjs';
-import * as lexicons from '../tools/lexicons.mjs';
 
 // Helpers -----------------------------------------------------------------
 const claim = (over = {}) => ({
