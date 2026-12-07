@@ -25,6 +25,13 @@ export const HARNESSES = Object.freeze([
     root: () => path.join(os.homedir(), '.claude', 'projects'),
     envMark: 'CLAUDECODE',
   },
+  {
+    kind: 'agy',
+    label: 'Antigravity CLI',
+    sessionEnv: ['ANTIGRAVITY_CONVERSATION_ID'],
+    root: () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations'),
+    format: 'agy-steps-sqlite+protobuf@1.5',
+  },
 ]);
 
 /** 全部合法来源 kind（冻结数组）。 */

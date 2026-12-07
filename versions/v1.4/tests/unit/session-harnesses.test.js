@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { HARNESSES, SOURCE_KINDS, detectHarnessEnv, harnessByKind } from '../../src/session/harnesses.js';
 
-test('SOURCE_KINDS：含 dsh/codex/claude 且无重复；HARNESSES 冻结', () => {
-  assert.deepEqual([...SOURCE_KINDS], ['dsh', 'codex', 'claude']);
+test('SOURCE_KINDS：含 dsh/codex/claude/agy 共 4 项且无重复；HARNESSES 冻结', () => {
+  assert.deepEqual([...SOURCE_KINDS], ['dsh', 'codex', 'claude', 'agy']);
   assert.equal(new Set(SOURCE_KINDS).size, SOURCE_KINDS.length, 'kind 不得重复');
   assert.equal(Object.isFrozen(HARNESSES), true);
   assert.equal(Object.isFrozen(SOURCE_KINDS), true);
@@ -44,6 +44,22 @@ test('detectHarnessEnv：仅 CLAUDECODE 标记 → claude+sessionId=null；都�
   assert.equal(detectHarnessEnv({}), null);
 });
 
+test('detectHarnessEnv：ANTIGRAVITY_CONVERSATION_ID → agy+sessionId；DSH 仍优先于 agy', () => {
+  assert.deepEqual(
+    detectHarnessEnv({ ANTIGRAVITY_CONVERSATION_ID: '22222222-2222-4222-8222-222222222222' }),
+    { kind: 'agy', sessionId: '22222222-2222-4222-8222-222222222222' },
+  );
+  // 注册表顺序：DSH → Codex（无 sessionEnv）→ Claude → Antigravity
+  assert.deepEqual(
+    detectHarnessEnv({ DSH_SESSION_ID: 'sess-d', ANTIGRAVITY_CONVERSATION_ID: 'conv-a' }),
+    { kind: 'dsh', sessionId: 'sess-d' },
+  );
+  assert.deepEqual(
+    detectHarnessEnv({ CLAUDE_CODE_SESSION_ID: 'sess-c', ANTIGRAVITY_CONVERSATION_ID: 'conv-a' }),
+    { kind: 'claude', sessionId: 'sess-c' },
+  );
+});
+
 test('harnessByKind：claude 命中注册项（root 指向 ~/.claude/projects）；未知 kind → null', () => {
   const h = harnessByKind('claude');
   assert.equal(h.kind, 'claude');
@@ -53,4 +69,16 @@ test('harnessByKind：claude 命中注册项（root 指向 ~/.claude/projects）
   assert.ok(String(h.root()).endsWith(path.join('.claude', 'projects')), `root 应指向 ~/.claude/projects：${h.root()}`);
   assert.equal(harnessByKind('nope'), null);
   assert.equal(harnessByKind(undefined), null);
+});
+
+test('harnessByKind：agy 命中注册项（root 指向 antigravity-cli/conversations，format 固定）', () => {
+  const h = harnessByKind('agy');
+  assert.equal(h.kind, 'agy');
+  assert.equal(h.label, 'Antigravity CLI');
+  assert.deepEqual(h.sessionEnv, ['ANTIGRAVITY_CONVERSATION_ID']);
+  assert.equal(h.format, 'agy-steps-sqlite+protobuf@1.5');
+  assert.ok(
+    String(h.root()).endsWith(path.join('.gemini', 'antigravity-cli', 'conversations')),
+    `root 应指向 antigravity-cli/conversations：${h.root()}`,
+  );
 });

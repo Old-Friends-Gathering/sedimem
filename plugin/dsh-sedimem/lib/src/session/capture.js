@@ -17,7 +17,10 @@ import { newId } from '../core/ids.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
 import { appendSegment, coveredSeqs, SEGMENT_LIMITS } from './ledger.js';
-import { compactTranscript, readClaudeSession, readCodexSession, readDshTranscript } from './transcript.js';
+import {
+  compactTranscript, findAgyConversationById, readAgyConversation,
+  readClaudeSession, readCodexSession, readDshTranscript,
+} from './transcript.js';
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
 const SUMMARY_EDGE_CHARS = 120;
@@ -434,22 +437,26 @@ export function extractSegment({
 }
 
 /**
- * 捕获任务：读宿主转录（DSH / Codex / Claude Code）→ plan → 逐段 extract → append。
+ * 捕获任务：读宿主转录（DSH / Codex / Claude Code / Antigravity CLI）→ plan → 逐段 extract → append。
  * sourceKind='dsh'（默认）读 ~/.dsh/sessions；sourceKind='codex' 读 ~/.codex/sessions 的 rollout；
- * sourceKind='claude' 读 ~/.claude/projects 的 JSONL 转录。
- * sessionId 省略即取该 cwd 下最新会话；Codex 需要 codexFile 或 sessionId。
+ * sourceKind='claude' 读 ~/.claude/projects 的 JSONL 转录；sourceKind='agy' 读
+ * ~/.gemini/antigravity-cli/conversations 的 SQLite 会话库（step_payload protobuf 解码）。
+ * sessionId 省略即取该 cwd 下最新会话；Codex 需要 codexFile 或 sessionId；agy 需要 agyFile 或
+ * sessionId（后者经 agyConversationsRoot 按 <id>.db 解析）。
  * dryRun=true 时只返回将写入的段，不落盘。无新 turn → {created:0, skipped:1, segments:[]}。
  * @param {{memoHome: string, taskId: string, cwd: string, mode?: string, llmPort?: object,
  *          dryRun?: boolean, sessionId?: string, sessionsRoot?: string, policy?: object,
- *          clock?: object, maxTurnsPerSegment?: number, sourceKind?: 'dsh'|'codex'|'claude',
+ *          clock?: object, maxTurnsPerSegment?: number, sourceKind?: 'dsh'|'codex'|'claude'|'agy',
  *          codexSessionsRoot?: string, codexFile?: string,
- *          claudeProjectsRoot?: string, claudeFile?: string}} args
+ *          claudeProjectsRoot?: string, claudeFile?: string,
+ *          agyConversationsRoot?: string, agyFile?: string}} args
  * @returns {Promise<{created: number, skipped: number, segments: object[]}>}
  */
 export async function captureTask({
   memoHome, taskId, cwd, mode = 'rules', llmPort, dryRun = false,
   sessionId, sessionsRoot, policy, clock = systemClock, maxTurnsPerSegment,
   sourceKind = 'dsh', codexSessionsRoot, codexFile, claudeProjectsRoot, claudeFile,
+  agyConversationsRoot, agyFile,
 } = {}) {
   if (typeof memoHome !== 'string' || memoHome === '') {
     throw err('E_INVALID_ARG', 'captureTask: memoHome 必填');
@@ -473,6 +480,18 @@ export async function captureTask({
       ? claudeProjectsRoot
       : path.join(process.env.HOME ?? '', '.claude', 'projects');
     tx = readClaudeSession({ projectsRoot: root, file: claudeFile, sessionId, cwd });
+  } else if (sourceKind === 'agy') {
+    let agyPath = agyFile;
+    if (!agyPath && sessionId) {
+      const root = typeof agyConversationsRoot === 'string' && agyConversationsRoot !== ''
+        ? agyConversationsRoot
+        : path.join(process.env.HOME ?? '', '.gemini', 'antigravity-cli', 'conversations');
+      agyPath = findAgyConversationById(root, String(sessionId));
+    }
+    if (!agyPath) {
+      throw err('E_INVALID_ARG', 'captureTask: sourceKind=agy 需要 agyFile 或 sessionId（经 agyConversationsRoot 解析）');
+    }
+    tx = readAgyConversation({ file: agyPath });
   } else {
     const root = typeof sessionsRoot === 'string' && sessionsRoot !== ''
       ? sessionsRoot
@@ -499,7 +518,9 @@ export async function captureTask({
       ? { kind: 'codex', path: tx.file, sessionId: tx.sessionId, events: tx.events }
       : sourceKind === 'claude'
         ? { kind: 'claude', path: tx.file, sessionId: tx.sessionId, events: tx.events }
-        : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
+        : sourceKind === 'agy'
+          ? { kind: 'agy', path: tx.file, sessionId: tx.sessionId, events: tx.events, skippedSteps: tx.skippedSteps }
+          : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
     let extracted = extractSegment({
       turns: plan.turns,
       fromSeq: plan.fromSeq,

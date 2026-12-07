@@ -23,8 +23,10 @@ import { systemClock } from '../core/clock.js';
 import { cwdToSessionSlug } from './transcript.js';
 import { readBoundSessionIds, rememberSession } from './ledger.js';
 import {
-  findClaudeTranscriptById, findCodexRolloutById, findLatestClaudeTranscript,
-  findLatestCodexRollout,
+  findAgyConversationById, findClaudeTranscriptById, findCodexRolloutById,
+  findLatestAgyConversation, findLatestClaudeTranscript, findLatestCodexRollout,
+  agyConversationsRoot as defaultAgyConversationsRoot,
+  agySummariesDb as defaultAgySummariesDb,
 } from './transcript.js';
 import { detectHarnessEnv } from './harnesses.js';
 import { createLlmPort } from '../llm/port.js';
@@ -174,11 +176,30 @@ export function claudeSessionIdFromPath(file) {
   return m ? m[1] : path.basename(String(file)).replace(/\.jsonl$/, '');
 }
 
+/** 从 agy 会话库文件名取 conversation id（<uuid>.db → <uuid>）。 */
+function agySessionIdFromPath(file) {
+  return path.basename(String(file)).replace(/\.db$/, '');
+}
+
+/** 探测 Antigravity CLI 会话库的 stat（不存在返回 null）。与 probeClaudeTranscript 对称。 */
+export function probeAgyConversation({ file } = {}) {
+  if (!file) return null;
+  try {
+    const st = statSync(file);
+    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 解析一个绑定会话的来源：先 DSH，再 Codex，最后 Claude Code。
- * 返回 {kind:'dsh'|'codex'|'claude', file?} 或 null；不读全文，只做 stat/文件名。
+ * 解析一个绑定会话的来源：先 DSH，再 Codex、Claude Code，最后 Antigravity CLI。
+ * 返回 {kind:'dsh'|'codex'|'claude'|'agy', file?} 或 null；不读全文，只做 stat/文件名/元数据库。
  */
-export function resolveSessionSource({ sessionId, cwd, sessionsRoot, codexRoot, claudeRoot, lookbackDays = 2, now = Date.now() } = {}) {
+export function resolveSessionSource({
+  sessionId, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb,
+  lookbackDays = 2, now = Date.now(),
+} = {}) {
   if (sessionId) {
     const dsh = probeTranscript({ cwd, sessionsRoot, sessionId });
     if (dsh) return { kind: 'dsh', probe: dsh };
@@ -186,6 +207,8 @@ export function resolveSessionSource({ sessionId, cwd, sessionsRoot, codexRoot, 
     if (codexFile) return { kind: 'codex', file: codexFile, probe: probeCodexTranscript({ file: codexFile }) };
     const claudeFile = findClaudeTranscriptById(claudeRoot || claudeProjectsRoot(), sessionId);
     if (claudeFile) return { kind: 'claude', file: claudeFile, probe: probeClaudeTranscript({ file: claudeFile }) };
+    const agyFile = findAgyConversationById(agyRoot || defaultAgyConversationsRoot(), sessionId);
+    if (agyFile) return { kind: 'agy', file: agyFile, probe: probeAgyConversation({ file: agyFile }) };
     return null;
   }
   if (cwd) {
@@ -200,6 +223,21 @@ export function resolveSessionSource({ sessionId, cwd, sessionsRoot, codexRoot, 
         file: claudeFile,
         probe: probeClaudeTranscript({ file: claudeFile }),
         sessionId: claudeSessionIdFromPath(claudeFile),
+      };
+    }
+    const agyFile = findLatestAgyConversation({
+      conversationsRoot: agyRoot || defaultAgyConversationsRoot(),
+      summariesDb: agySummariesDb || defaultAgySummariesDb(),
+      cwd,
+      lookbackDays,
+      now,
+    });
+    if (agyFile) {
+      return {
+        kind: 'agy',
+        file: agyFile,
+        probe: probeAgyConversation({ file: agyFile }),
+        sessionId: agySessionIdFromPath(agyFile),
       };
     }
   }
@@ -283,7 +321,7 @@ export function decideAutoCapture({ memoHome, taskId, policy = defaultPolicy, cl
 export async function maybeAutoCapture({
   memoHome, taskId, cwd = CAPTURE_CWD, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
   captureTaskImpl, probe, force = false, requireLedger = true, captureOnClose = false, llmPort,
-  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot,
+  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb,
 } = {}) {
   try {
     if (captureOnClose && !captureOnCloseEnabled(policy)) return { ran: false, reason: 'capture-on-close-disabled' };
@@ -292,20 +330,22 @@ export async function maybeAutoCapture({
     // 里有 DSH_SESSION_ID 而宿主 spawn 的 server 进程没有——issue #225 后续）。都不在才退 cwd slug。
     const sid = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
     let resolved = sourceKind
-      ? { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : codexFile }
-      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, now: nowMs(clock) });
+      ? { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : sourceKind === 'agy' ? agyFile : codexFile }
+      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: nowMs(clock) });
     // 显式 sourceKind 但没带转录文件（挂车层只注入 env 会话 id 的形态）：仍按同源把文件解析出来
     if (sourceKind && !resolved.file) {
-      const found = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, now: nowMs(clock) });
+      const found = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: nowMs(clock) });
       if (found && found.kind === sourceKind) resolved = found;
     }
     const kind = resolved?.kind ?? 'dsh';
-    const resolvedFile = resolved?.file ?? (kind === 'claude' ? claudeFile : codexFile);
+    const resolvedFile = resolved?.file ?? (kind === 'claude' ? claudeFile : kind === 'agy' ? agyFile : codexFile);
     const tx = probe ?? (kind === 'codex'
       ? probeCodexTranscript({ file: resolvedFile })
       : kind === 'claude'
         ? probeClaudeTranscript({ file: resolvedFile })
-        : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
+        : kind === 'agy'
+          ? probeAgyConversation({ file: resolvedFile })
+          : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
     const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx, state, force, requireLedger });
     if (!d.ok) return { ran: false, reason: d.reason, ...(d.waitMs !== undefined ? { waitMs: d.waitMs } : {}) };
     const now = nowMs(clock);
@@ -328,6 +368,7 @@ export async function maybeAutoCapture({
       sourceKind: kind,
       ...(kind === 'codex' ? { codexFile: resolvedFile, codexSessionsRoot: codexRoot } : {}),
       ...(kind === 'claude' ? { claudeFile: resolvedFile, claudeProjectsRoot: claudeRoot } : {}),
+      ...(kind === 'agy' ? { agyFile: resolvedFile, agyConversationsRoot: agyRoot } : {}),
       ...(port ? { llmPort: port } : {}),
     });
     writeAutoCaptureState(memoHome, taskId, {
@@ -405,24 +446,26 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
     if (!scope.startsWith('session:')) return null;
     if (!isAutoCaptureCandidateTool(toolName)) return null;
     const taskId = scope.slice('session:'.length);
-    // MCP 层负责把宿主环境绑定进来：DSH 会话 id（精确）+ server 进程 cwd（兜底 slug）。
+    // MCP 层负责把宿主环境绑定进来：会话 id（精确）+ server 进程 cwd（兜底 slug）。
     // env 可经 overrides 注入（测试）；宿主判定一律走 detectHarnessEnv（harnesses.js 注册表）。
     const env = overrides.env && typeof overrides.env === 'object' ? overrides.env : process.env;
     const harness = detectHarnessEnv(env);
-    // 会话 id 取值顺序：显式注入 → DSH_SESSION_ID → CLAUDE_CODE_SESSION_ID → 之前登记的 state。
-    let sid = overrides.sessionId || env.DSH_SESSION_ID || env.CLAUDE_CODE_SESSION_ID || state?.sessionId || undefined;
+    // 会话 id 取值顺序：显式注入 → 宿主 env（DSH / Claude Code / Antigravity，按注册表序）
+    // → 之前登记的 state。
+    let sid = overrides.sessionId || harness?.sessionId || state?.sessionId || undefined;
     let source = {};
-    // 取到的会话 id 来自 CLAUDE_CODE_SESSION_ID（当前宿主是 Claude Code）→ 按 claude 转录捕获；
-    // 显式注入 / DSH id / state 回落时不在此定 kind，交给 resolveSessionSource 按 DSH→Codex→Claude 解析。
-    if (!overrides.sessionId && harness?.kind === 'claude'
+    // 取到的会话 id 来自当前宿主的 sessionEnv（detectHarnessEnv 命中）→ 按该宿主的转录捕获
+    //（dsh / claude / agy）；显式注入 / state 回落时不在此定 kind，交给 resolveSessionSource
+    // 按 DSH→Codex→Claude→Antigravity 解析。
+    if (!overrides.sessionId && harness
       && typeof harness.sessionId === 'string' && harness.sessionId !== ''
       && sid === harness.sessionId) {
-      source = { sourceKind: 'claude' };
+      source = { sourceKind: harness.kind };
     }
     if (!sid) {
-      // 没有 env 会话 id（Codex / 无宿主标记的进程）：先按「该 cwd 最近活跃的 Codex rollout」，
-      // 找不到再找「该 cwd 最近活跃的 Claude Code 转录」；找到则同样自动登记。
-      // 根目录可经 overrides 注入（测试）；缺省读真实宿主根。
+      // 没有 env 会话 id（无宿主标记的进程）：先按「该 cwd 最近活跃的 Codex rollout」，
+      // 再找「该 cwd 最近活跃的 Claude Code 转录」，最后找「该 cwd 最近活跃的 Antigravity 会话」；
+      // 找到则同样自动登记。根目录可经 overrides 注入（测试）；缺省读真实宿主根。
       const fallbackCwd = (typeof state?.cwd === 'string' && state.cwd) || CAPTURE_CWD;
       const file = findLatestCodexRollout({
         sessionsRoot: overrides.codexRoot || codexSessionsRoot(),
@@ -439,6 +482,16 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
         if (claudeFile) {
           sid = claudeSessionIdFromPath(claudeFile);
           source = { sourceKind: 'claude', claudeFile };
+        } else {
+          const agyFile = findLatestAgyConversation({
+            conversationsRoot: overrides.agyRoot || defaultAgyConversationsRoot(),
+            summariesDb: overrides.agySummariesDb || defaultAgySummariesDb(),
+            cwd: fallbackCwd,
+          });
+          if (agyFile) {
+            sid = path.basename(agyFile).replace(/\.db$/, '');
+            source = { sourceKind: 'agy', agyFile };
+          }
         }
       }
     }

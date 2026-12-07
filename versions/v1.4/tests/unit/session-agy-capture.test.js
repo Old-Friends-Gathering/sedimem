@@ -1,0 +1,520 @@
+// tests/unit/session-agy-capture.test.js — 跨 harness：Antigravity CLI（agy / Gemini）会话 → 任务账本段（v1.4.4）
+// agy 1.5.23 的会话事实（由主控逆向核实，本文件照此合成，不读真实会话）：
+//   ~/.gemini/antigravity-cli/conversations/<conversation-uuid>.db 的 steps 表，
+//   对话正文在 step_payload（protobuf）；元数据在 conversation_summaries.db。
+// 夹具全部在测试里用代码合成（小型 protobuf 编码器 + node:sqlite 临时库），
+// 不提交任何二进制文件；假 conversation id、编造对话文本，不含任何真实会话内容。
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { captureTask } from '../../src/session/capture.js';
+import {
+  decodeProtobuf, agyStepToTurn, readAgyConversation, findAgyConversationById,
+  findLatestAgyConversation, agyConversationsRoot, agySummariesDb, cwdToSessionSlug,
+} from '../../src/session/transcript.js';
+import { readSegments } from '../../src/session/ledger.js';
+
+// postToolAutoCapture / rememberSession 用模块常量 MEMO_HOME（import 时固化）：
+// 必须在动态 import auto-capture.js 之前把 MEMO_HOME 指到临时目录，避免测试写真实 ~/.memo。
+const MEMO_HOME_TMP = mkdtempSync(path.join(tmpdir(), 'sedimem-agy-memohome-'));
+process.env.MEMO_HOME = MEMO_HOME_TMP;
+const { postToolAutoCapture, resolveSessionSource, probeAgyConversation } =
+  await import('../../src/session/auto-capture.js');
+
+after(() => rmSync(MEMO_HOME_TMP, { recursive: true, force: true }));
+
+const SID = '22222222-2222-4222-8222-222222222222';
+const SID_OLD = '11111111-1111-4111-8111-111111111111';
+const CWD = '/tmp/demo-agy-project';
+const TS_SEC = 1790000000;
+const TS_ISO = new Date(TS_SEC * 1000).toISOString();
+
+const BASE_POLICY = {
+  session: {
+    ledger: {
+      enabled: true,
+      captureOnClose: true,
+      autoCapture: { enabled: true, captureTokens: 1000, bytesPerToken: 1, minIntervalMs: 60_000, cooldownMs: 5_000 },
+    },
+  },
+};
+
+// ── 夹具：小型 protobuf 编码器（只覆盖本格式用到的线类型）────────────
+function pbVarint(n) {
+  let v = BigInt(n);
+  const bytes = [];
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) b |= 0x80;
+    bytes.push(b);
+  } while (v > 0n);
+  return Buffer.from(bytes);
+}
+function pbTag(field, wireType) { return pbVarint((BigInt(field) << 3n) | BigInt(wireType)); }
+function pbLenDelim(field, bytes) {
+  return Buffer.concat([pbTag(field, 2), pbVarint(bytes.length), Buffer.from(bytes)]);
+}
+function pbStr(field, s) { return pbLenDelim(field, Buffer.from(String(s), 'utf8')); }
+function pbMsg(field, inner) { return pbLenDelim(field, inner); }
+function pbInt(field, n) { return Buffer.concat([pbTag(field, 0), pbVarint(n)]); }
+
+/**
+ * 合成一条 steps.step_payload（照任务书的字段号表）：
+ *   公共：f1=step_type；f5(message).f1(message).f1=创建秒、f2=纳秒。
+ *   14 用户消息：f19(message).f2=正文；为空退 f19.f3(message).f1。
+ *   15 模型回复：f20(message).f1=正文；为空退 f20.f8。
+ *   132 工具调用：f4(message).f1 id / f4.f2 名称 / f4.f3 参数 JSON（不成 turn）。
+ */
+function stepPayload({ type, text, fallbackText, sec = TS_SEC, nano = 0 } = {}) {
+  const timeMsg = pbMsg(1, Buffer.concat([pbInt(1, sec), pbInt(2, nano)]));
+  const parts = [pbInt(1, type), pbMsg(5, timeMsg)];
+  if (type === 14) {
+    const inner = [pbStr(2, text ?? '')];
+    if (fallbackText !== undefined) inner.push(pbMsg(3, pbStr(1, fallbackText)));
+    parts.push(pbMsg(19, Buffer.concat(inner)));
+  } else if (type === 15) {
+    const inner = [pbStr(1, text ?? '')];
+    if (fallbackText !== undefined) inner.push(pbStr(8, fallbackText));
+    parts.push(pbMsg(20, Buffer.concat(inner)));
+  } else if (type === 132) {
+    parts.push(pbMsg(4, Buffer.concat([pbStr(1, 'call-1'), pbStr(2, 'read_file'), pbStr(3, '{"path":"x.ts"}')])));
+  }
+  return Buffer.concat(parts);
+}
+
+/** 在临时目录建一个 steps 表库并插入合成步（idx 按 1 起升序）。 */
+function createStepsDb(file, rows) {
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0,
+    status integer NOT NULL DEFAULT 0, step_payload blob)`);
+  const ins = db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)');
+  rows.forEach((r, i) => ins.run(i + 1, r.stepType, 1, r.payload));
+  db.close();
+}
+
+function tmpDir(name) {
+  return mkdtempSync(path.join(tmpdir(), `sedimem-agy-${name}-`));
+}
+
+// ── 1. decodeProtobuf：最小 protobuf 解码器 ─────────────────────────
+test('decodeProtobuf：varint(BigInt)/嵌套/string/重复字段号收集成数组；定长 1/5；截断与未知 wireType 抛 E_AGY_FORMAT_UNSUPPORTED', () => {
+  // 超过 2^32 的时间戳必须走 BigInt 通路，值不能丢精度
+  const big = 2n ** 33n + 5n;
+  const buf = Buffer.concat([pbInt(1, big), pbStr(2, '你好'), pbMsg(3, pbInt(1, 7)), pbStr(2, '二')]);
+  const m = decodeProtobuf(buf);
+  assert.ok(m instanceof Map);
+  assert.equal(m.get(1)[0].wireType, 0);
+  assert.equal(m.get(1)[0].value, big);
+  assert.equal(m.get(2).length, 2, '同一字段号出现两次收集成数组');
+  assert.equal(m.get(2)[0].value.toString('utf8'), '你好');
+  assert.equal(m.get(2)[1].value.toString('utf8'), '二');
+  const nested = decodeProtobuf(m.get(3)[0].value);
+  assert.equal(nested.get(1)[0].value, 7n);
+  // wireType 1 / 5：value 为原始字节长度
+  const fixed = Buffer.concat([pbTag(4, 1), Buffer.alloc(8, 0), pbTag(5, 5), Buffer.alloc(4, 0)]);
+  const fm = decodeProtobuf(fixed);
+  assert.deepEqual([fm.get(4)[0].wireType, fm.get(4)[0].value], [1, 8]);
+  assert.deepEqual([fm.get(5)[0].wireType, fm.get(5)[0].value], [5, 4]);
+  // 截断：长度前缀声明越界
+  assert.throws(
+    () => decodeProtobuf(pbLenDelim(1, Buffer.from('abcd')).subarray(0, 4)),
+    (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED',
+  );
+  // varint 超过 10 字节（全 0x81 永不终止）
+  assert.throws(
+    () => decodeProtobuf(Buffer.concat([pbTag(1, 0), Buffer.alloc(11, 0x81)])),
+    (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED',
+  );
+  // 未知 wireType（3/4 = 弃用的 group）
+  assert.throws(
+    () => decodeProtobuf(pbVarint((1n << 3n) | 3n)),
+    (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED',
+  );
+});
+
+// ── 2. agyStepToTurn：单步 → turn ──────────────────────────────────
+test('agyStepToTurn：14→user、15→assistant、132 与未知类型→null；ts=秒+纳秒合成 ISO；空正文→null；退路 f19.f3.f1 与 f20.f8', () => {
+  const user = agyStepToTurn({ stepType: 14, payload: stepPayload({ type: 14, text: '把 agy 会话接进账本捕获。' }) });
+  assert.deepEqual(user, { role: 'user', text: '把 agy 会话接进账本捕获。', ts: TS_ISO });
+  const assistant = agyStepToTurn({
+    stepType: 15,
+    payload: stepPayload({ type: 15, text: '结论：用 node:sqlite 只读打开 steps，按 idx 升序解 protobuf。' }),
+  });
+  assert.equal(assistant.role, 'assistant');
+  assert.equal(assistant.ts, TS_ISO);
+  // 132 工具调用不成 turn；未知类型也不成
+  assert.equal(agyStepToTurn({ stepType: 132, payload: stepPayload({ type: 132 }) }), null);
+  assert.equal(agyStepToTurn({ stepType: 7, payload: stepPayload({ type: 7 }) }), null);
+  // 纳秒进 ts：1790000000s + 5_000_000ns = 同一秒的 5ms
+  const withNano = agyStepToTurn({ stepType: 14, payload: stepPayload({ type: 14, text: 'x', nano: 5_000_000 }) });
+  assert.equal(withNano.ts, new Date(TS_SEC * 1000 + 5).toISOString());
+  // 14 的 f2 为空 → 退 f19.f3.f1
+  const fb14 = agyStepToTurn({ stepType: 14, payload: stepPayload({ type: 14, text: '', fallbackText: '用户退路正文' }) });
+  assert.equal(fb14.text, '用户退路正文');
+  // 15 的 f1 为空 → 退 f20.f8
+  const fb15 = agyStepToTurn({ stepType: 15, payload: stepPayload({ type: 15, text: '', fallbackText: '回复退路正文' }) });
+  assert.equal(fb15.text, '回复退路正文');
+  // 去首尾空白后为空 → null（无退路可用）
+  assert.equal(agyStepToTurn({ stepType: 14, payload: stepPayload({ type: 14, text: '   ' }) }), null);
+  // 缺时间戳 → ts undefined
+  const bare = Buffer.concat([pbInt(1, 14), pbMsg(19, pbStr(2, '没有时间戳'))]);
+  assert.equal(agyStepToTurn({ stepType: 14, payload: bare }).ts, undefined);
+});
+
+// ── 3. readAgyConversation：正常路径 ────────────────────────────────
+test('readAgyConversation：turns 顺序与角色正确、skippedSteps 计数（132+未知）、坏 blob 计 badPayloads=1、sessionId 取文件名', () => {
+  const dir = tmpDir('read');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 1, payload: stepPayload({ type: 1 }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '第一问：agy 的 steps 表怎么读？' }) },
+    { stepType: 15, payload: stepPayload({ type: 15, text: '用 node:sqlite 只读打开，按 idx 升序解 protobuf。' }) },
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+    { stepType: 7, payload: stepPayload({ type: 7 }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '第二问：坏 blob 会怎样？' }) },
+    { stepType: 15, payload: Buffer.from([0xff, 0xff, 0xff]) },
+    { stepType: 15, payload: stepPayload({ type: 15, text: '计数 badPayloads，不影响其它步。' }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.equal(tx.file, file);
+  assert.equal(tx.sessionId, SID, 'sessionId = 文件名去 .db');
+  assert.equal(tx.events, 9, '全部步计入 events');
+  assert.equal(tx.badPayloads, 1, '恰好一条坏 blob');
+  assert.deepEqual(tx.skippedSteps, { 1: 1, 132: 2, 7: 1 }, '132 与未知类型按 step_type 计数');
+  assert.deepEqual(tx.turns.map((t) => [t.role, t.text]), [
+    ['user', '第一问：agy 的 steps 表怎么读？'],
+    ['assistant', '用 node:sqlite 只读打开，按 idx 升序解 protobuf。'],
+    ['user', '第二问：坏 blob 会怎样？'],
+    ['assistant', '计数 badPayloads，不影响其它步。'],
+  ]);
+  assert.equal(tx.turns[0].ts, TS_ISO);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('readAgyConversation：全是 132 也不 fail-loud（skippedSteps 有计数）', () => {
+  const dir = tmpDir('tools-only');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.deepEqual(tx.turns, []);
+  assert.deepEqual(tx.skippedSteps, { 132: 2 });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── 4. readAgyConversation：fail-loud 与错误码 ──────────────────────
+test('readAgyConversation：全是未知 step_type 且无正文→E_AGY_FORMAT_UNSUPPORTED；缺表/缺列→同；文件缺失→E_TRANSCRIPT_UNAVAILABLE；file 缺失→E_INVALID_ARG', () => {
+  const dir = tmpDir('errs');
+  // 未知 step_type 且 step_payload 为 NULL（无正文）：没有任何一步被识别 → fail-loud
+  const unknownOnly = path.join(dir, 'unknown-only.db');
+  createStepsDb(unknownOnly, [
+    { stepType: 3, payload: null },
+    { stepType: 9, payload: null },
+  ]);
+  assert.throws(() => readAgyConversation({ file: unknownOnly }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  // 没有 steps 表
+  const noSteps = path.join(dir, 'no-steps.db');
+  const db1 = new DatabaseSync(noSteps);
+  db1.exec('CREATE TABLE other (x integer)');
+  db1.close();
+  assert.throws(() => readAgyConversation({ file: noSteps }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  // steps 表存在但没有 step_payload 列
+  const noCol = path.join(dir, 'no-column.db');
+  const db2 = new DatabaseSync(noCol);
+  db2.exec('CREATE TABLE steps (idx integer PRIMARY KEY)');
+  db2.close();
+  assert.throws(() => readAgyConversation({ file: noCol }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  // 文件不存在 / file 缺失
+  assert.throws(
+    () => readAgyConversation({ file: path.join(dir, 'absent.db') }),
+    (e) => e.code === 'E_TRANSCRIPT_UNAVAILABLE',
+  );
+  assert.throws(() => readAgyConversation({}), (e) => e.code === 'E_INVALID_ARG');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── 5. findAgyConversationById ─────────────────────────────────────
+test('findAgyConversationById：命中返回路径；未命中/非法 id → null', () => {
+  const dir = tmpDir('byid');
+  const file = path.join(dir, `${SID}.db`);
+  writeFileSync(file, '');
+  assert.equal(findAgyConversationById(dir, SID), file);
+  assert.equal(findAgyConversationById(dir, '99999999-9999-4999-8999-999999999999'), null);
+  // 带路径分隔符的 sessionId 不允许越出根（fail-closed）
+  assert.equal(findAgyConversationById(dir, '../x'), null);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── 6. findLatestAgyConversation：元数据库匹配 ──────────────────────
+test('findLatestAgyConversation：workspace_uris 匹配（含百分号编码/逗号分隔）、按 last_modified_time 降序、窗口外→null、.db 缺失被跳过', () => {
+  const home = tmpDir('latest');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(home, 'conversation_summaries.db');
+  const now = Date.parse('2026-12-07T12:00:00.000Z');
+  const CWD_SPACE = '/tmp/agy demo';
+  const db = new DatabaseSync(summariesDb);
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id text, title text, preview text,
+    step_count integer, last_modified_time text, workspace_uris text, status integer)`);
+  const ins = db.prepare(
+    'INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  );
+  // 两条同 cwd 的记录：SID 更新（胜）；SID_OLD 更旧
+  ins.run(SID, 'agy 侧对话', '预览', 3, '2026-12-07T11:00:00Z', `file://${CWD}`, 1);
+  ins.run(SID_OLD, '更早一轮', '预览', 2, '2026-12-06T10:00:00Z', `file://${CWD}/subdir`, 1);
+  // 别的项目：更新但 cwd 不匹配；带空格的 cwd：百分号编码 + 逗号/空白分隔多 URI（不再含 CWD 本身）
+  ins.run('33333333-3333-4333-8333-333333333333', '别的项目', '预览', 2, '2026-12-07T11:30:00Z', 'file:///tmp/other-agy-project', 1);
+  ins.run('44444444-4444-4444-8444-444444444444', '编码路径', '预览', 5, '2026-12-07T11:45:00Z',
+    `file:///elsewhere, file://${encodeURI(CWD_SPACE)}`, 1);
+  db.close();
+
+  // 四个会话库都存在（SID_OLD 的正文落在 file://CWD/subdir 下，也算 CWD 的子路径匹配）
+  for (const id of [SID, SID_OLD, '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444']) {
+    createStepsDb(path.join(convRoot, `${id}.db`), [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  }
+  assert.equal(
+    findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD, now }),
+    path.join(convRoot, `${SID}.db`),
+    '同 cwd 取 last_modified_time 最新的',
+  );
+  assert.equal(
+    findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD_SPACE, now }),
+    path.join(convRoot, '44444444-4444-4444-8444-444444444444.db'),
+    '百分号编码 + 逗号/空白分隔的 workspace_uris 能匹配',
+  );
+  // 窗口外 → null
+  assert.equal(
+    findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD, now: now + 3 * 86_400_000 }),
+    null,
+    '回看窗口外 → null',
+  );
+  // .db 不存在的记录被跳过：删掉 SID 与编码路径的库后，同 cwd 只剩 SID_OLD
+  rmSync(path.join(convRoot, `${SID}.db`));
+  rmSync(path.join(convRoot, '44444444-4444-4444-8444-444444444444.db'));
+  assert.equal(
+    findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD, now }),
+    path.join(convRoot, `${SID_OLD}.db`),
+    '.db 缺失的最新记录被跳过，落到次新',
+  );
+  rmSync(path.join(convRoot, `${SID_OLD}.db`));
+  assert.equal(findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD, now }), null);
+  // 表不存在 / 元数据库不存在 → null
+  const emptyDb = path.join(home, 'empty.db');
+  const edb = new DatabaseSync(emptyDb);
+  edb.exec('CREATE TABLE unrelated (x)');
+  edb.close();
+  assert.equal(findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb: emptyDb, cwd: CWD, now }), null);
+  assert.equal(
+    findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb: path.join(home, 'absent.db'), cwd: CWD, now }),
+    null,
+  );
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 7. captureTask(sourceKind=agy) ─────────────────────────────────
+test('captureTask(sourceKind=agy)：source.kind/sessionId/skippedSteps 透出；dryRun 零写入；重复捕获幂等；sessionId 可经根目录解析', async () => {
+  const home = tmpDir('cap');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const dbFile = path.join(convRoot, `${SID}.db`);
+  createStepsDb(dbFile, [
+    { stepType: 14, payload: stepPayload({ type: 14, text: '决定：agy 捕获先走 dry-run 验证段来源字段。' }) },
+    { stepType: 15, payload: stepPayload({ type: 15, text: '注意：skippedSteps 要透出到段来源，便于核对跳过口径。' }) },
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+  ]);
+  const args = {
+    memoHome: home, taskId: 'task-agy', cwd: CWD,
+    sourceKind: 'agy', agyFile: dbFile, sessionId: SID, mode: 'rules',
+  };
+  const dry = await captureTask({ ...args, dryRun: true });
+  assert.equal(dry.created, 0, 'dryRun 不落盘');
+  assert.equal(dry.segments[0].source.kind, 'agy');
+  assert.equal(dry.segments[0].source.sessionId, SID);
+  assert.equal(dry.segments[0].source.path, dbFile);
+  assert.deepEqual(dry.segments[0].source.skippedSteps, { 132: 1 });
+  assert.equal(readSegments({ memoHome: home, taskId: 'task-agy' }).segments.length, 0, 'dryRun 零写入');
+
+  // 只给 sessionId + agyConversationsRoot：经 findAgyConversationById 解析（幂等捕获前先验，避免 covered 吞掉）
+  const viaId = await captureTask({ ...args, agyFile: undefined, agyConversationsRoot: convRoot, dryRun: true });
+  assert.equal(viaId.segments[0].source.path, dbFile);
+
+  const first = await captureTask(args);
+  assert.equal(first.created, 1);
+  const segs = readSegments({ memoHome: home, taskId: 'task-agy' }).segments;
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].source.kind, 'agy');
+  const second = await captureTask(args);
+  assert.equal(second.created, 0, '同一转录第二次捕获幂等');
+  assert.equal(second.skipped, 1);
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 8. resolveSessionSource：四级优先级 ─────────────────────────────
+test('resolveSessionSource：DSH → Codex → Claude → Antigravity；只给 cwd 且前三级为空落到 agy 最新', () => {
+  const home = tmpDir('resolve');
+  const sessionsRoot = path.join(home, 'dsh');
+  const codexRoot = path.join(home, 'codex');
+  const claudeRoot = path.join(home, 'claude');
+  const agyRoot = path.join(home, 'conversations');
+  const agySummaries = path.join(home, 'conversation_summaries.db');
+  // DSH 转录（stat 级夹具即可）
+  const dshFile = path.join(sessionsRoot, cwdToSessionSlug(CWD), SID, 'session.v4.jsonl.zstd');
+  mkdirSync(path.dirname(dshFile), { recursive: true });
+  writeFileSync(dshFile, 'z');
+  // Codex rollout
+  const codexFile = path.join(codexRoot, '2026', '12', '07', `rollout-2026-12-07T09-00-00-${SID}.jsonl`);
+  mkdirSync(path.dirname(codexFile), { recursive: true });
+  writeFileSync(codexFile, '{}\n');
+  // Claude 转录
+  const claudeFile = path.join(claudeRoot, `${SID}.jsonl`);
+  mkdirSync(claudeRoot, { recursive: true });
+  writeFileSync(claudeFile, '{}\n');
+  // agy 会话库 + 元数据
+  const agyFile = path.join(agyRoot, `${SID}.db`);
+  mkdirSync(agyRoot, { recursive: true });
+  createStepsDb(agyFile, [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  const sdb = new DatabaseSync(agySummaries);
+  sdb.exec(`CREATE TABLE conversation_summaries (conversation_id text, last_modified_time text, workspace_uris text)`);
+  sdb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)')
+    .run(SID, new Date(Date.parse('2026-12-07T12:00:00.000Z')).toISOString(), `file://${CWD}`);
+  sdb.close();
+
+  const base = { sessionId: SID, cwd: CWD, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb: agySummaries };
+  assert.equal(resolveSessionSource(base).kind, 'dsh', 'DSH 优先');
+  rmSync(path.join(sessionsRoot, cwdToSessionSlug(CWD)), { recursive: true, force: true });
+  assert.equal(resolveSessionSource(base).kind, 'codex', 'DSH 缺席 → Codex');
+  rmSync(codexFile);
+  assert.equal(resolveSessionSource(base).kind, 'claude', 'Codex 也缺席 → Claude');
+  rmSync(claudeFile);
+  const r4 = resolveSessionSource(base);
+  assert.equal(r4.kind, 'agy', 'Claude 也缺席 → Antigravity');
+  assert.equal(r4.file, agyFile);
+  assert.equal(r4.probe.kind, 'agy');
+
+  // 只给 cwd：DSH / Codex / Claude 根均为空 → 经 summaries 库落到 agy 最新
+  const r5 = resolveSessionSource({
+    cwd: CWD,
+    sessionsRoot: path.join(home, 'absent-dsh'),
+    codexRoot: path.join(home, 'absent-codex'),
+    claudeRoot: path.join(home, 'absent-claude'),
+    agyRoot,
+    agySummariesDb: agySummaries,
+  });
+  assert.equal(r5.kind, 'agy', '只给 cwd 且前三级为空 → agy');
+  assert.equal(r5.file, agyFile);
+  assert.equal(r5.sessionId, SID);
+  // 四级全空 → null
+  assert.equal(resolveSessionSource({
+    cwd: CWD,
+    sessionsRoot: path.join(home, 'absent-dsh'),
+    codexRoot: path.join(home, 'absent-codex'),
+    claudeRoot: path.join(home, 'absent-claude'),
+    agyRoot: path.join(home, 'absent-agy'),
+    agySummariesDb: path.join(home, 'absent-summaries.db'),
+  }), null);
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 9. probe / 挂车捕获宿主判定 ────────────────────────────────────
+test('probeAgyConversation：stat 级探测 kind=agy、sessionId 取文件名去 .db', () => {
+  const dir = tmpDir('probe');
+  const file = path.join(dir, `${SID}.db`);
+  writeFileSync(file, '');
+  const p = probeAgyConversation({ file });
+  assert.equal(p.kind, 'agy');
+  assert.equal(p.sessionId, SID);
+  assert.equal(p.file, file);
+  assert.ok(p.mtimeMs > 0 && p.size >= 0);
+  assert.equal(probeAgyConversation({ file: path.join(dir, 'absent.db') }), null);
+  assert.equal(probeAgyConversation({}), null);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('postToolAutoCapture：ANTIGRAVITY_CONVERSATION_ID 命中 → sourceKind=agy，agyFile/agyConversationsRoot 透传 captureTask', async () => {
+  const home = tmpDir('post');
+  const agyRoot = path.join(home, 'conversations');
+  mkdirSync(agyRoot, { recursive: true });
+  const agyFile = path.join(agyRoot, `${SID}.db`);
+  createStepsDb(agyFile, [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  mkdirSync(path.join(home, 'sessions', 'task-agy'), { recursive: true });
+  writeFileSync(path.join(home, 'sessions', 'task-agy', 'segments.jsonl'), '');
+
+  const calls = [];
+  const captureTaskImpl = async (args) => {
+    calls.push(args);
+    return { created: 1, skipped: 0, segments: [{ source: { kind: args.sourceKind, sessionId: args.sessionId } }] };
+  };
+  const r = await postToolAutoCapture({
+    state: { scope: 'session:task-agy' },
+    toolName: 'memory_write',
+    overrides: {
+      memoHome: home, taskId: 'task-agy', cwd: CWD,
+      sessionsRoot: path.join(home, 'dsh'),
+      codexRoot: path.join(home, 'codex'),
+      claudeRoot: path.join(home, 'claude'),
+      agyRoot, agySummariesDb: path.join(home, 'conversation_summaries.db'),
+      policy: BASE_POLICY, clock: { nowMs: () => 1_000_000 }, captureTaskImpl,
+      env: { ANTIGRAVITY_CONVERSATION_ID: SID },
+    },
+  });
+  assert.equal(r?.ran, true);
+  assert.equal(calls[0].sourceKind, 'agy', 'ANTIGRAVITY_CONVERSATION_ID → sourceKind=agy');
+  assert.equal(calls[0].sessionId, SID);
+  assert.equal(calls[0].agyFile, agyFile);
+  assert.equal(calls[0].agyConversationsRoot, agyRoot);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test('postToolAutoCapture：无 env 会话 id 且 Codex/Claude 均空 → Antigravity 最新兜底', async () => {
+  const home = tmpDir('post-fallback');
+  const agyRoot = path.join(home, 'conversations');
+  mkdirSync(agyRoot, { recursive: true });
+  const agyFile = path.join(agyRoot, `${SID}.db`);
+  createStepsDb(agyFile, [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  const sdb = new DatabaseSync(path.join(home, 'conversation_summaries.db'));
+  sdb.exec('CREATE TABLE conversation_summaries (conversation_id text, last_modified_time text, workspace_uris text)');
+  sdb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)')
+    .run(SID, new Date().toISOString(), `file://${CWD}`);
+  sdb.close();
+  mkdirSync(path.join(home, 'sessions', 'task-fallback'), { recursive: true });
+  writeFileSync(path.join(home, 'sessions', 'task-fallback', 'segments.jsonl'), '');
+
+  const calls = [];
+  const captureTaskImpl = async (args) => {
+    calls.push(args);
+    return { created: 1, skipped: 0, segments: [{ source: { kind: args.sourceKind, sessionId: args.sessionId } }] };
+  };
+  const r = await postToolAutoCapture({
+    state: { scope: 'session:task-fallback', cwd: CWD },
+    toolName: 'memory_search',
+    overrides: {
+      memoHome: home, taskId: 'task-fallback', cwd: CWD,
+      sessionsRoot: path.join(home, 'dsh'),
+      codexRoot: path.join(home, 'codex'),
+      claudeRoot: path.join(home, 'claude'),
+      agyRoot, agySummariesDb: path.join(home, 'conversation_summaries.db'),
+      policy: BASE_POLICY, clock: { nowMs: () => 1_000_000 }, captureTaskImpl,
+      env: {},
+    },
+  });
+  assert.equal(r?.ran, true);
+  assert.equal(calls[0].sourceKind, 'agy', 'Codex/Claude 均空 → Antigravity 最新兜底');
+  assert.equal(calls[0].agyFile, agyFile);
+  assert.equal(calls[0].sessionId, SID);
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 10. 默认路径 ───────────────────────────────────────────────────
+test('agyConversationsRoot / agySummariesDb：默认指向 ~/.gemini/antigravity-cli/ 下', () => {
+  // 运行时拼出同值样例串，避免字面量里出现真实 home 形态的路径（S4）
+  const geminiSample = ['', '.gemini', 'antigravity-cli', 'conversations'].join('/');
+  assert.ok(agyConversationsRoot().endsWith(geminiSample), `conversations 根：${agyConversationsRoot()}`);
+  assert.ok(agySummariesDb().endsWith(path.join('gemini', 'antigravity-cli', 'conversation_summaries.db')));
+});

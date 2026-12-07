@@ -156,7 +156,7 @@ export function buildSegmentRow(seg) {
     decisions: textList(rec.decisions),
     gotchas: textList(rec.gotchas),
     nextSteps: textList(rec.nextSteps),
-    sourceKind: rec?.source?.kind === 'codex' ? 'codex' : rec?.source?.kind === 'claude' ? 'claude' : '',
+    sourceKind: rec?.source?.kind === 'codex' ? 'codex' : rec?.source?.kind === 'claude' ? 'claude' : rec?.source?.kind === 'agy' ? 'agy' : '',
     anchorShort: rec?.source?.sessionId ? `…${String(rec.source.sessionId).slice(-6)}` : '',
     anchorFull: rec?.source?.sessionId ? String(rec.source.sessionId) : '',
     when: (() => { const t = Date.parse(rec?.fromAt) || Date.parse(rec?.createdAt); if (!Number.isFinite(t)) return ''; return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(t)).slice(5).replace('T', ' '); })(),
