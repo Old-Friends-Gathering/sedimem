@@ -5,10 +5,14 @@
 // r3.1 起词表（正则与常量）唯一实现在 ./lexicons.mjs（叶子模块），本文件只做判定逻辑组合。
 // r3.2（独立审核 R2 修订）：疑问判据 v4、negation@v4（排除词收窄 + 对照否定 / 数值更正豁免 +
 // 停用词与轻量词干）、转述与计划护栏按小句 / 按句重写、retract 按状态判。
+// r3.3（独立对抗审核 R3 修订）：negation@v5——数值更正豁免收紧（claim 不得含被否定的数字）、
+// 中文排除词加右边界；疑问判据 v5——wh 头名词闭集 + 语气词尾词 + 间接问句闭集补回；
+// 计划护栏按小句与动词完成态重写（hasActivePlan）；建议式词表收窄（SUGGEST_RE）；转述来源补词与英文锚定。
 
 import {
   normalizeApostrophes,
-  EN_NEG_EXCLUDES, EN_NEG_RE, ZH_NEG_MARKERS, ZH_UNREAD_NOUN_RE, ZH_MEIZHUN_RE, ZH_WUTOU_RE, ZH_BUGUO_RE, ZH_NEG_EXCLUDES,
+  EN_NEG_EXCLUDES, EN_NEG_RE, ZH_NEG_MARKERS, ZH_UNREAD_NOUN_RE, ZH_MEIZHUN_RE, ZH_WUTOU_RE, ZH_BUGUO_RE,
+  ZH_WUSHU_RE, ZH_WUFUWU_RE, ZH_WUZHUANGTAI_RE, ZH_WUXIAN_RE, ZH_WUFENG_RE, ZH_WEILAI_RE, ZH_NEG_EXCLUDES,
   NEGATION_CUES,
   CLAUSE_SPLIT_RE, EN_NEG_WORD_RE, ZH_NEG_CHAR_RE, ZH_CLAUSE_SPLIT_RE,
   OVERLAP_EN_TOKEN_RE, OVERLAP_ZH_RUN_RE, OVERLAP_STOPWORDS,
@@ -17,9 +21,9 @@ import {
   QUESTION_SPLIT_RE, ZH_WH_ANOTA_RE, ZH_WH_START_RE, ZH_WH_EMBEDDED_RE, ZH_QTY_ASK_RE,
   ZH_CLAUSE_EXCLUDE_RE, ZH_END_Q_RE, ZH_ME_END_RE, ZH_BA_EXCEPTION_RE, ZH_BA_END_RE, ZH_MA_ANY_RE, ZH_IMPERATIVE_RE, ZH_ACK_RE,
   EN_SENTENCE_FILLER_RE, EN_AUX_START_RE, EN_AUX_SUBJ_RE, EN_AUX_PRED_RE,
-  EN_WH_START_RE, EN_WH_AUX_RE, EN_WH_PRONOUN_RE,
+  EN_WH_START_RE, EN_WH_AUX_RE, EN_WH_HEAD_NOUN_RE, EN_AUX_ANYWORD_RE,
   EN_INDIRECT_Q_RE, EN_TAG_Q_RE, EN_IMPERATIVE_Q_RE, EN_TAG_AUX_RE,
-  PLAN_RE, PLAN_DONE_RE, PLAN_EXCLUDE_RE,
+  PLAN_WORD_RE, PLAN_TIMEVERB_RE, PLAN_CONFIRM_RE, PLAN_PAST_RE, PLAN_DONE_RE, PLAN_DONE_EN_RE, PLAN_EXCLUDE_RE,
   RELAY_PARTS, RELAY_NEGATED_RE, SELF_REF_RE, SUGGEST_RE,
 } from './lexicons.mjs';
 
@@ -76,20 +80,21 @@ function checkSpeaker(assertion, evidence) {
   return violations;
 }
 
-// —— negated（规格表第 2 行，negation@v4 / gate r3.2）——
+// —— negated（规格表第 2 行，negation@v5 / gate r3.3）——
 // 新口径只拦**真正的反转**，不再约束「negated=false 但 claim 自带否定」的标注约定。
 // 词汇化否定（aborted / 误报 / 中止 / false alarm / false positive）只作为
 // 「negated=true 时引文是否有否定依据」（hasNegationBasis），不参与作用域与 claim 侧判断。
 // 词表版本随 NEGATION_LEXICON_VERSION 演进；改动判据必须同步升版本。
-export const NEGATION_LEXICON_VERSION = 'negation@v4';
+export const NEGATION_LEXICON_VERSION = 'negation@v5';
 
 const NEG_MASK = '□';
 
 /**
- * hasNegation(text) -> boolean：文本是否含否定表达（negation@v4 词表口径）。
+ * hasNegation(text) -> boolean：文本是否含否定表达（negation@v5 词表口径）。
  * 英文：弯撇号归一 → 掩码非否定搭配 → 词边界匹配；中文：先掩码带边界的搭配
- * （未读+计数名词 / 语气词没准 / 无头+技术名词 / 不过+标点结尾）与非否定组合词，
- * 再扫单字标记。
+ * （未读+计数名词 / 语气词没准 / 无头+技术名词 / 不过+标点结尾，以及 v5 的
+ * 无数非据 / 无服务+技术词 / 无状态+技术词 / 无线+技术词 / 无缝+技术词 / 未来非自）
+ * 与非否定组合词，再扫单字标记。
  */
 export function hasNegation(text) {
   let masked = normalizeApostrophes(text);
@@ -99,6 +104,12 @@ export function hasNegation(text) {
   masked = masked.replace(ZH_MEIZHUN_RE, NEG_MASK);
   masked = masked.replace(ZH_WUTOU_RE, NEG_MASK);
   masked = masked.replace(ZH_BUGUO_RE, NEG_MASK);
+  masked = masked.replace(ZH_WUSHU_RE, NEG_MASK);
+  masked = masked.replace(ZH_WUFUWU_RE, NEG_MASK);
+  masked = masked.replace(ZH_WUZHUANGTAI_RE, NEG_MASK);
+  masked = masked.replace(ZH_WUXIAN_RE, NEG_MASK);
+  masked = masked.replace(ZH_WUFENG_RE, NEG_MASK);
+  masked = masked.replace(ZH_WEILAI_RE, NEG_MASK);
   for (const ex of ZH_NEG_EXCLUDES) masked = masked.split(ex).join(NEG_MASK);
   return ZH_NEG_MARKERS.some((m) => masked.includes(m));
 }
@@ -172,11 +183,14 @@ export function quoteNegation(quote, claim) {
       const overlapsAfter = [...tokens(after)].some((t) => claimTokens.has(t));
       if (!overlapsAfter) continue;
     }
-    // 豁免 2（数值更正句）：否定词紧跟数字、claim 含另一个数字 → 不计入；claim 含同一个数字 → 照常计入。
+    // 豁免 2（数值更正句，r3.3 收紧）：否定词紧跟数字时，取被否定的数字集合 N——从否定词起、
+    // 到该小句结束之间的全部数字（「端口范围不是 8000 到 8080」→ N={8000, 8080}）。
+    // claim 至少含一个数字且没有一个属于 N → 该处否定不计入；claim 含 N 中任一数字 → 照常计入。
+    // 已知代价：claim 自述新旧值的更正句（「端口从 8080 改成 9090」）会被拒（claim 含被否定的数字）。
     const numCorr = c.match(NEG_NUMBER_RE);
     if (numCorr) {
-      const negNum = parseFloat(numCorr[1]);
-      if (claimNums.length > 0 && claimNums.some((n) => n !== negNum)) continue;
+      const negatedNums = numbersOf(c.slice(numCorr.index));
+      if (claimNums.length > 0 && !claimNums.some((n) => negatedNums.includes(n))) continue;
     }
     // 单分句引文：否定即计入（negation@v3 起口径不变——「他没准时到场」整句就是否定，
     // 不做 (a)/(b) 的独有成分 / 省略式判断）
@@ -202,7 +216,7 @@ export function quoteNegation(quote, claim) {
 }
 
 /**
- * 否定三判据（negation@v4）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
+ * 否定三判据（negation@v5）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
  * 三条判据逐条独立判定：negation-drop / negated-without-evidence / negated-without-text-basis。
  */
 export function negationViolations({ negated, claimText, quote, eventId }) {
@@ -270,7 +284,7 @@ function checkSuggestionPromoted(assertion, evidence) {
 // 问号即疑问；不含问号时按句切句、任一句是问句即整体是问句；中文句内按小句判定，
 // 英文剥掉句首填充词后判助动词 / wh / 附加问 / 间接问 / 祈使。
 
-/** 中文小句是否是疑问（v4）：开头疑问词 / 数量疑问形态、结尾语气词或正反问、祈使式确认 / 查询请求。 */
+/** 中文小句是否是疑问（v5）：开头疑问词 / 数量疑问形态、结尾语气词（允许尾词）或正反问、祈使式确认 / 查询请求。 */
 function isZhQuestionClause(clause, imperExempt = false) {
   const c = clause.trim();
   if (!c) return false;
@@ -301,7 +315,7 @@ function isZhQuestionClause(clause, imperExempt = false) {
   return false;
 }
 
-/** 单个英文句是否是疑问（v4）：先剥句首填充词，再判间接问 / 祈使 / 附加问 / 句首助动词 / 句首 wh。 */
+/** 单个英文句是否是疑问（v5）：先剥句首填充词，再判间接问 / 祈使 / 附加问 / 句首助动词 / 句首 wh（头名词闭集）。 */
 function isEnQuestion(sentence) {
   let t = sentence.trim();
   // 剥掉开头的 and/so/but/or/okay/ok/thanks/hi/hello/quick question:/just checking（可叠多层）
@@ -328,20 +342,35 @@ function isEnQuestion(sentence) {
   }
   const wh = t.match(EN_WH_START_RE);
   if (wh) {
+    // r3.3：wh 后只有「紧跟助动词」或「紧跟头名词 + 助动词」才算问句；其余按陈述
+    //（「What matters is that it shipped」「What we did was…」「When we finished…」）。
+    // 已知代价：不带问号的主语疑问（「Who broke the build」「what changed in the config」）放行（09 §5 已知局限）。
     const rest = t.slice(wh[0].length).trim();
-    const first = (rest.split(/\s+/)[0] ?? '').toLowerCase();
+    const m1 = rest.match(/^\S+/);
+    const first = ((m1?.[0] ?? '')).toLowerCase();
     if (EN_WH_AUX_RE.test(first)) return true;
-    if (EN_WH_PRONOUN_RE.test(first)) return false; // What we did was… / When we finished…
-    return true; // whether the build passed 等默认按问句处理
+    if (m1 && EN_WH_HEAD_NOUN_RE.test(first)) {
+      const rest2 = rest.slice(m1[0].length).trim();
+      const second = (rest2.split(/\s+/)[0] ?? '').toLowerCase();
+      if (EN_WH_AUX_RE.test(second)) {
+        // 主语从句守卫：「How many were shipped is in the report」——头名词+助动词后
+        // 还有第二个助动词（主句谓语）→ 陈述
+        const rest3 = rest2.slice(rest2.match(/^\S+/)?.[0].length ?? 0).trim();
+        if (!EN_AUX_ANYWORD_RE.test(rest3)) return true;
+        return false;
+      }
+    }
+    return false;
   }
   return false;
 }
 
 /**
- * isQuestion(text) -> boolean：文本是否为疑问句（疑问判据 v4）。
+ * isQuestion(text) -> boolean：文本是否为疑问句（疑问判据 v5）。
  * 问号即疑问；按句切句、任一句是问句即整体是问句；中文句内按小句判定（开头疑问词 /
- * 数量疑问形态、结尾语气词或正反问、祈使式确认 / 查询请求）；英文剥句首填充词后判
- * 句首助动词（逗号后不再触发）/ 句首 wh / 附加问 / 间接问闭集 / 祈使式请求。
+ * 数量疑问形态、结尾语气词——语气词后允许一个尾词——或正反问、祈使式确认 / 查询请求）；
+ * 英文剥句首填充词后判句首助动词（逗号后不再触发）/ 句首 wh（头名词闭集）/ 附加问 /
+ * 间接问句闭集 / 祈使式请求。
  */
 export function isQuestion(text) {
   const t = normalizeApostrophes(text ?? '').trim();
@@ -364,10 +393,12 @@ export function isQuestion(text) {
 
 // —— 转述护栏（user-relayed，r3.2）——
 /**
- * isRelayedQuote(quote) -> boolean：引文是否在转述他人 / 文档（r3.2 按小句判定）。
+ * isRelayedQuote(quote) -> boolean：引文是否在转述他人 / 文档（r3.2 按小句判定，r3.3 补来源词）。
  * 按 ， , 。 ； ; ！ ？ ! ? 与换行切小句：任一小句只有转述短语即是转述；同一个小句里
  * 既有转述短语又有第一人称自指（我 / 我们 + 说 / 写 / 提）才豁免该小句；转述短语被
  * 不是 / 并非 / 不算 / 而非 / not per / not according to 否定时不计。
+ * 中文来源动词补 确认/写道（「测试报告确认迁移已完成」是转述）；英文来源短语锚定小句开头
+ * （「I updated the docs to state…」不算）并补 CI/tests/pipeline/build 来源名词。
  * checkSpeaker 与 completeEvidenceViolation 共用此实现，不写两份。
  */
 export function isRelayedQuote(quote) {
@@ -390,18 +421,32 @@ export function isRelayedQuote(quote) {
   return false;
 }
 
-// —— 计划护栏（future-plan-as-complete，r3.2 按句判定）——
-// 一句里出现计划表述、且同一句没有「已经发生」的标记，才算计划。
-// 「已经发生」标记只认完成态的固定搭配（is done / 上线了 / 完成了），不认 be done / ship / 完成。
+// —— 计划护栏（future-plan-as-complete，r3.3 按小句与动词完成态判定）——
+// 计划表述落在哪个小句，就用那个小句判「已发生」，不再按整句判（r3.2 的漏洞：真计划借同句
+// 完成标记通过）。三类判定（词表在 lexicons.mjs）：
+//   ① PLAN_CONFIRM_RE：「确定/定/安排/排 + 在/为/到 + 时间短语」恒为计划，不受已发生标记抵消；
+//   ② PLAN_WORD_RE：恒为计划的词——小句含「已经发生」标记或以「了」结尾时不算；
+//   ③ PLAN_TIMEVERB_RE：时间短语 + 动词——只在计划动词自身没有完成态时算（前紧邻完成标记 /
+//      后紧邻了过 / 小句含过去时间标记 / 动词后紧跟「的」都不算；隔了一个词就不算）。
+// 「已经发生」标记只认完成态的固定搭配与「了」结尾，不认动词原形（be done / ship / 完成都不是）。
 
-/** 小句以「……了」结尾视为已发生标记（按句内的中文小句判定）。 */
-function zhClauseEndsWithLe(sentence) {
-  return sentence.split(/[,，、：:]+/u).some((c) => /了\s*$/u.test(c.trim()));
+/** 计划动词是否有完成态：动词前紧邻 已经/已/提前/如期/按时/顺利/完成，或动词后紧邻 了/过 /「的」。 */
+function planVerbDoneAt(clause, verbStart, verbEnd) {
+  const before = clause.slice(Math.max(0, verbStart - 2), verbStart);
+  if (/(?:已经|已|提前|如期|按时|顺利|完成)$/u.test(before)) return true;
+  const after = clause.slice(verbEnd, verbEnd + 1);
+  return /^[了过的]/u.test(after);
 }
 
+// 时间短语与动词之间出现完成标记也算完成态（「本季度目标已全部完成」——「已全部」在间隔里）；
+// 「已经安排在周五上线」的「已经」在时间短语**之前**、不在间隔里，故不抵消（必拒）。
+const PLAN_GAP_DONE_RE = /已经|已|提前|如期|按时|顺利|完成/u;
+
 /**
- * hasActivePlan(text) -> boolean：文本是否含「未被已发生标记抵消」的计划表述（按句判定）。
- * 每句先掩掉固定短语（按计划 / as scheduled / pending work…），再查计划表述与已发生标记。
+ * hasActivePlan(text) -> boolean：文本是否含计划表述（r3.3 按小句判定）。
+ * 每句先掩掉固定短语（按计划 / as scheduled / pending work…），再按 `, ，` 切小句逐个判：
+ * ① 确定型恒为计划；② 恒为计划的词在小句无完成标记（PLAN_DONE_RE / PLAN_DONE_EN_RE /
+ * 以「了」结尾）时算；③ 时间短语+动词在动词无完成态、小句无过去标记、非定语化时算。
  */
 export function hasActivePlan(text) {
   const t = normalizeApostrophes(typeof text === 'string' ? text : '');
@@ -409,10 +454,21 @@ export function hasActivePlan(text) {
   for (const sent of t.split(/[。！？!?；;…\n]+/u)) {
     if (!sent.trim()) continue;
     const masked = sent.replace(PLAN_EXCLUDE_RE, '□');
-    if (!PLAN_RE.test(masked)) continue;
-    if (PLAN_DONE_RE.test(masked)) continue;
-    if (zhClauseEndsWithLe(masked)) continue;
-    return true;
+    for (const raw of masked.split(/[,，]+/u)) {
+      const c = raw.trim();
+      if (!c) continue;
+      if (PLAN_CONFIRM_RE.test(c)) return true;
+      const clauseDone = PLAN_DONE_RE.test(c) || PLAN_DONE_EN_RE.test(c) || /了\s*$/u.test(c);
+      if (!clauseDone && PLAN_WORD_RE.test(c)) return true;
+      if (PLAN_PAST_RE.test(c)) continue; // 过去时间标记：时间短语+动词不算计划
+      const glob = new RegExp(PLAN_TIMEVERB_RE.source, 'gu');
+      for (const m of c.matchAll(glob)) {
+        const verb = m[2];
+        const verbStart = m.index + m[0].length - verb.length;
+        if (PLAN_GAP_DONE_RE.test(m[1])) continue; // 间隔里有完成标记（目标已全部完成）
+        if (!planVerbDoneAt(c, verbStart, verbStart + verb.length)) return true;
+      }
+    }
   }
   return false;
 }

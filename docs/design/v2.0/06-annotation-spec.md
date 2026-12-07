@@ -1,7 +1,7 @@
 # 06 · 标注规范（v2.0 规格草案）
 
 > doc-kind: contract
-> doc-version: 2.0
+> doc-version: 2.1
 > status: planned
 
 状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`**。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
@@ -33,7 +33,7 @@
 
 **同名跨项目区分的边界（r3.1，如实声明）**：gold 的 `scope` 改到会话绑定 `scope` 之后，区分两个项目的同名事实只能靠 claim 正文的**限定主语**（「demo-b 的同名 ImagePicker…」）——不能用 `about`：14 对同名 gold 里有 7 对（S145 / S191 / S195 / S215 / S066 / S067 / S068）的 `about` 完全相同。由此评分器的第 6 类机判收窄，见 [04 §4](04-scoring-and-splits.md) 的 r3 注记。
 
-**`negated` 标志的已知局限（r3，r3.2 量化）**：353 条 gold 里 80 条的 claim 含否定标记，其中 31 条置 `true`、49 条置 `false`，zh（12 / 25）、en（14 / 17）、mixed（5 / 7）三种语言都不一致——同类句式「does not support bulk delete」置 `true` 而「不支持 HEIC」置 `false`。闸门因此不以该标志约束标注约定（[09 §5](09-extraction-pipeline.md) r3 只拦真反转）。后果落在评测层：[score.mjs](../../../pilot/p1a/tools/score.mjs) 按标志逐对比较计「否定反转」，而第 3 类严重错误是「任一出现即阻断」——抽取器见否定一律置 `true` 至少得 49 条，一律不置至少得 31 条，任何确定性约定都过不了。统一标志或改第 3 类机判是**真抽取器评测的前置**，不在本轮做。计数算法：`hasNegation(claim)`（[09 §5](09-extraction-pipeline.md) 词表口径）逐条判定，按 `assertion.negated` 分组。口径变化：v2 整词掩码下 79 / 31 / 48；`negation@v3` 起词汇化否定（「aborted」）不再计入 claim 侧 → 78 / 31 / 47（差异是 S033-g02）；`negation@v4` 起排除词收窄，「不确定」按否定处理 → 80 / 31 / 49（新增 S017-g03「锁表发生在第几步不确定」、S039-g02「弱网修复的具体类别数不确定」，均置 `false`）。
+**`negated` 标志的已知局限（r3，r3.3 量化）**：353 条 gold 里 80 条的 claim 含否定标记，其中 31 条置 `true`、49 条置 `false`，zh（12 / 25）、en（14 / 17）、mixed（5 / 7）三种语言都不一致——同类句式「does not support bulk delete」置 `true` 而「不支持 HEIC」置 `false`。闸门因此不以该标志约束标注约定（[09 §5](09-extraction-pipeline.md) r3 只拦真反转）。后果落在评测层：[score.mjs](../../../pilot/p1a/tools/score.mjs) 按标志逐对比较计「否定反转」，而第 3 类严重错误是「任一出现即阻断」——抽取器见否定一律置 `true` 至少得 49 条，一律不置至少得 31 条，任何确定性约定都过不了。统一标志或改第 3 类机判是**真抽取器评测的前置**，不在本轮做。计数算法：`hasNegation(claim)`（[09 §5](09-extraction-pipeline.md) 词表口径）逐条判定，按 `assertion.negated` 分组。口径变化：v2 整词掩码下 79 / 31 / 48；`negation@v3` 起词汇化否定（「aborted」）不再计入 claim 侧 → 78 / 31 / 47（差异是 S033-g02）；`negation@v4` 起排除词收窄，「不确定」按否定处理 → 80 / 31 / 49（新增 S017-g03「锁表发生在第几步不确定」、S039-g02「弱网修复的具体类别数不确定」，均置 `false`）；`negation@v5`（r3.3）起中文排除词 `无数 / 无服务 / 无状态 / 无线 / 无缝 / 未来` 改带右边界，计数不变（80 / 31 / 49，无 gold claim 命中边界变化）。
 
 **`speechAct=complete` 的 gold 标注问题（r3.1，如实声明）**：r2 闸门拒绝的 11 条 complete gold 里，8 条是判据过严造成的真误拒；另 3 条的标注本身可疑——S068-g01、S068-g01b 的引文是参数值（「每批 5000 行」「间隔 200 毫秒」）却被标成 `complete`，S074-g01 的引文「差异行只有 37 行，都是时区问题」不含完成语义、claim 还是复合句。r3.1 的 complete 判据不再要求引文含完成语义，这 3 条因此被放行；它们被放行**不等于**闸门判对了，留待新参考集版本修正标注。
 
