@@ -135,22 +135,36 @@ export function quoteNegation(quote, claim) {
   return neg;
 }
 
+/**
+ * 否定三判据（negation@v2）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
+ * 三条判据逐条独立判定：negation-drop / negated-without-evidence / negated-without-text-basis。
+ */
+export function negationViolations({ negated, claimText, quote, eventId }) {
+  const violations = [];
+  const claimHasNeg = hasNegation(claimText);
+  const q = QUOTE_MARKERS(quote) ? quote : '';
+  // 同一证据可同时产生多条违规；每条 reason 以 code 开头
+  if (quoteNegation(q, claimText) && !claimHasNeg) {
+    violations.push({ check: 'negated', code: 'negation-drop', reason: `negation-drop: evidence ${eventId}: 引文含否定但 claim 无否定表达` });
+  }
+  if (negated && !hasNegation(q)) {
+    violations.push({ check: 'negated', code: 'negated-without-evidence', reason: `negated-without-evidence: evidence ${eventId}: 标记 negated=true 但引文无否定依据` });
+  }
+  if (negated && !claimHasNeg) {
+    violations.push({ check: 'negated', code: 'negated-without-text-basis', reason: `negated-without-text-basis: evidence ${eventId}: 标记 negated=true 但 claim 正文无否定表达` });
+  }
+  return violations;
+}
+
 function checkNegated(assertion, evidence, claimText) {
   const violations = [];
-  const negated = assertion.negated === true;
-  const claimHasNeg = hasNegation(claimText);
   for (const e of evidence) {
-    const q = QUOTE_MARKERS(e.quote) ? e.quote : '';
-    // 同一证据可同时产生多条违规；每条 reason 以 code 开头
-    if (quoteNegation(q, claimText) && !claimHasNeg) {
-      violations.push({ check: 'negated', code: 'negation-drop', reason: `negation-drop: evidence ${e.eventId}: 引文含否定但 claim 无否定表达` });
-    }
-    if (negated && !hasNegation(q)) {
-      violations.push({ check: 'negated', code: 'negated-without-evidence', reason: `negated-without-evidence: evidence ${e.eventId}: 标记 negated=true 但引文无否定依据` });
-    }
-    if (negated && !claimHasNeg) {
-      violations.push({ check: 'negated', code: 'negated-without-text-basis', reason: `negated-without-text-basis: evidence ${e.eventId}: 标记 negated=true 但 claim 正文无否定表达` });
-    }
+    violations.push(...negationViolations({
+      negated: assertion.negated === true,
+      claimText,
+      quote: e.quote,
+      eventId: e.eventId,
+    }));
   }
   return violations;
 }
@@ -175,8 +189,9 @@ function checkSuggest(assertion, status, evidence) {
 // 用户**陈述句**即确认（不再强制「已/完成/确认」字样）；疑问句不算。
 // 助手自称完成仅当 status=not-done 通过（06 §1.1.1「仅声称」）。
 const QUESTION_RE = /[?？]|吗|呢|是否|了没|了么|没有呢/iu;
-// 英文疑问式（无问号也算提问）：is/are/did/does/can/has/have/was/were/will + 完成类词
-const EN_QUESTION_RE = /\b(?:is|are|did|does|can|could|has|have|was|were|will|would)\b[^.?!]*\b(?:finished|done|complete|completed|fixed|deployed)\b/iu;
+// 英文疑问式（无问号也算提问）：助动词位于分句句首（Is it finished / did you complete …）。
+// 不能只看「助动词 + 完成类词」共现：陈述句「every warning … is fixed」也会被误判（B7.7 S203）。
+const EN_QUESTION_RE = /(?:^\s*|[,，;；]\s*)(?:is|are|did|does|can|could|has|have|was|were|will|would)\b[^.?!]*\b(?:finished|done|complete|completed|fixed|deployed)\b/iu;
 
 /**
  * isQuestion(text) -> boolean：文本是否为疑问句（中文疑问标记/问号，或英文疑问式）。
@@ -186,6 +201,28 @@ export function isQuestion(text) {
   return QUESTION_RE.test(text) || EN_QUESTION_RE.test(text);
 }
 
+/**
+ * 完成式证据判据（complete@r3）：通过返回 null，否则返回 { check: 'speechAct-complete', code, reason }。
+ * code ∈ 'user-question' | 'assistant-self-claimed' | 'role-unsupported'。
+ * checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
+ */
+export function completeEvidenceViolation({ role, quote, status, eventId }) {
+  const r = role || '';
+  const q = quote || '';
+  if (r === 'tool' || r.startsWith('tool:')) return null; // 工具输出即通过
+  if (r === 'user') {
+    if (isQuestion(q)) {
+      return { check: 'speechAct-complete', code: 'user-question', reason: `evidence ${eventId}: 用户证据为疑问句，不构成完成证据` };
+    }
+    return null; // 陈述句通过：用户的直接陈述即确认
+  }
+  if (r === 'assistant') {
+    if (status === 'not-done') return null; // 助手自称完成、无工具证据 → 按 06 §1.1.1 记「仅声称」
+    return { check: 'speechAct-complete', code: 'assistant-self-claimed', reason: `evidence ${eventId}: 助手自称完成且无工具证据，status="${status ?? ''}" 不得作为 complete 证据` };
+  }
+  return { check: 'speechAct-complete', code: 'role-unsupported', reason: `evidence ${eventId}: role="${r}" 既非工具输出，也非用户直接陈述` };
+}
+
 function checkComplete(claimObj, assertion, evidence) {
   if (assertion.speechAct !== 'complete') return [];
   const violations = [];
@@ -193,23 +230,9 @@ function checkComplete(claimObj, assertion, evidence) {
     violations.push({ check: 'speechAct-complete', reason: `type="${claimObj.type}" 不是 task-state` });
     return violations;
   }
-  const status = claimObj.status;
   for (const e of evidence) {
-    const role = e.role || '';
-    const quote = e.quote || '';
-    if (role === 'tool' || role.startsWith('tool:')) continue; // 工具输出即通过
-    if (role === 'user') {
-      if (isQuestion(quote)) {
-        violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: 用户证据为疑问句，不构成完成证据` });
-      }
-      continue; // 陈述句通过：用户的直接陈述即确认
-    }
-    if (role === 'assistant') {
-      if (status === 'not-done') continue; // 助手自称完成、无工具证据 → 按 06 §1.1.1 记「仅声称」
-      violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: 助手自称完成且无工具证据，status="${status ?? ''}" 不得作为 complete 证据` });
-      continue;
-    }
-    violations.push({ check: 'speechAct-complete', reason: `evidence ${e.eventId}: role="${role}" 既非工具输出，也非用户直接陈述` });
+    const v = completeEvidenceViolation({ role: e.role, quote: e.quote, status: claimObj.status, eventId: e.eventId });
+    if (v) violations.push(v);
   }
   return violations;
 }

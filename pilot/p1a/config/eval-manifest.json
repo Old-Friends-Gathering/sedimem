@@ -237,21 +237,20 @@
         "annotationMode": "model-dual-blinded"
       },
       "measured": {
-        "accept": 341,
+        "accept": 342,
         "hold": 0,
-        "reject": 12,
-        "acceptRate": 0.966,
+        "reject": 11,
+        "acceptRate": 0.9688,
         "rejectsByReason": {
-          "assertion-mismatch": 11,
+          "assertion-mismatch": 10,
           "injection-suspected": 1
         },
         "byRulesHit": {
-          "assertion-failed": 11,
+          "assertion-failed": 10,
           "injection-detected": 1
         },
         "violationsByCode": {
-          "negation-drop": 10,
-          "speechAct-complete": 1
+          "negation-drop": 10
         }
       },
       "limitation": "输入为 gold claim，七类严重错误为构造性结果；speaker / value-conflict / quote-value-mismatch 三条机判因语料 gold 无 speaker/predicate/value 字段而未执行；同义改写的否定会被判疑似丢否定（见 BASELINE 残余清单）",

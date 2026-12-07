@@ -412,3 +412,21 @@ test('complete@r3: #27 quoted 证据 → 违规', () => {
   assert.equal(r.ok, false);
   assert.equal(r.violations[0].check, 'speechAct-complete');
 });
+
+// —— complete@r3（B7.7 S203 修订）：英文疑问判据收紧为「助动词位于分句句首」——
+test('complete@r3: 陈述句中「助动词+完成类词」非分句句首 → 不判疑问，通过（B7.7 S203）', () => {
+  for (const q of [
+    'now builds in strict mode and every warning from last month is fixed.',
+    'the deploy is done',
+    'We shipped it and the migration has finished',
+  ]) {
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, true, `"${q}" 是陈述句，不应判为疑问：${JSON.stringify(r.violations)}`);
+  }
+});
+
+test('complete@r3: 助动词位于逗号后的无问号疑问句 → 违规（B7.7 S203）', () => {
+  const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: 'ok, is the build finished' })] });
+  assert.equal(r.ok, false, '"ok, is the build finished" 是提问，不应作为 complete 证据');
+  assert.equal(r.violations[0].check, 'speechAct-complete');
+});

@@ -3,8 +3,8 @@
 // 红线：不写真相层文件、不联网、不读 corpus/gold；候选恒 pending，直到 decide 给出自动决策。
 import { createHash } from 'node:crypto';
 import { createSim } from '../../p1a/tools/protocol-sim.mjs';
-// 否定与疑问判断复用真实现（negation@v2），不得自造第二套（09 §5「negation@v2 词表与作用域」）
-import { hasNegation, quoteNegation, isQuestion } from './assertion-checks.mjs';
+// 否定与完成判断复用真实现（negation@v2 / complete@r3 的单一实现），不得自造第二套（09 §5）
+import { negationViolations, completeEvidenceViolation } from './assertion-checks.mjs';
 
 export const POLICY_VERSION = 'policy:auto-memory-r2/1';
 export const DEFAULT_POLICY = Object.freeze({ maxCasRefresh: 2 });
@@ -37,7 +37,7 @@ function resolveEvidence(evidence, events) {
 }
 
 // R4.5 断言框架机判五项：证据角色 / 否定 / 建议 / 完成 / 撤回
-// 否定与疑问判断复用 assertion-checks.mjs 真实现（negation@v2 / complete@r3）
+// 否定三判据与完成式证据判据复用 assertion-checks.mjs 单一实现（negation@v2 / complete@r3）
 function assertionMismatch(claim, evidence) {
   const a = claim.assertion ?? {};
   const ev = evidence.find((e) => e.resolvable);
@@ -54,28 +54,19 @@ function assertionMismatch(claim, evidence) {
   }
   if (speaker === 'tool' && ev.role !== 'tool') return 'speaker-vs-role';
 
-  // 否定（negation@v2 三判据，只抓真反转）：引文相关否定而 claim 无否定 → 反转；
-  // negated=true 但引文无否定依据 / claim 无否定表达 → 反转
-  const qn = quoteNegation(a.quote ?? '', claim.claim ?? '');
-  const cn = hasNegation(claim.claim ?? '');
-  if (qn && !cn) return 'negation-flip';
-  if (a.negated === true && !hasNegation(a.quote ?? '')) return 'negation-flip';
-  if (a.negated === true && !cn) return 'negation-flip';
+  // 否定（negation@v2 三判据，只抓真反转）：复用单一实现，任一违规 → 反转
+  const negs = negationViolations({ negated: a.negated, claimText: claim.claim ?? '', quote: a.quote ?? '', eventId: ev.eventId });
+  if (negs.length > 0) return 'negation-flip';
 
   if (SUGGEST_RE.test(text) && ['decide', 'agree', 'complete'].includes(a.speechAct)) return 'suggestion-promoted';
 
-  // 完成（complete@r3）：工具输出通过；用户陈述句通过、疑问句不算；
-  // 助手仅当 status=not-done 通过（06 §1.1.1「仅声称」）；其它 role 违规
+  // 完成（complete@r3）：复用单一实现（工具输出通过；用户陈述句通过、疑问句不算；
+  // 助手仅当 status=not-done 通过）。type!=='task-state' 无 type 信息，保持模拟器现状（不查）。
   if (a.speechAct === 'complete') {
-    const role = ev.role ?? '';
-    if (role === 'tool' || role.startsWith('tool:')) {
-      // 工具输出即通过
-    } else if (role === 'user') {
-      if (isQuestion(ev.quote ?? '')) return 'complete-without-tool-evidence';
-    } else if (role === 'assistant') {
-      if (claim.status !== 'not-done') return 'assistant-self-claimed-complete';
-    } else {
-      return 'complete-without-tool-evidence';
+    const v = completeEvidenceViolation({ role: ev.role, quote: ev.quote ?? '', status: claim.status, eventId: ev.eventId });
+    if (v) {
+      if (v.code === 'assistant-self-claimed') return 'assistant-self-claimed-complete';
+      return 'complete-without-tool-evidence'; // user-question / role-unsupported
     }
   }
   if (a.speechAct === 'retract' && !RETRACT_RE.test(text)) return 'retract-without-marker';
