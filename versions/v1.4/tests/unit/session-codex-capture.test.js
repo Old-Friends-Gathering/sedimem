@@ -49,7 +49,8 @@ test('readCodexSession: 解析 rollout 为 turns 并带 sessionId', () => {
 });
 
 test('findLatestCodexRollout: 按 cwd 找到该会话', () => {
-  assert.equal(findLatestCodexRollout({ sessionsRoot: root, cwd: CWD }), file);
+  // 夹具目录写死在 2026-11-18：必须注入时钟，否则过了回看窗（2 天）用例就会腐化
+  assert.equal(findLatestCodexRollout({ sessionsRoot: root, cwd: CWD, now: Date.parse('2026-11-19T12:00:00Z') }), file);
 });
 
 test('resolveSessionSource: 绑定 id 能解析到 Codex rollout', () => {
