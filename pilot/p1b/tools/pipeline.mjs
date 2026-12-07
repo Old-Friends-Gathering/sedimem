@@ -128,7 +128,9 @@ export function createPipeline({
   function ingest({ runKey, claims = [] }) {
     const inputHash = hashInput([...events.values()].map((e) => `${e.eventId}:${e.text}`).join('\n'));
     const out = [];
-    for (const claim of claims) {
+    for (const claimIn of claims) {
+      // 入参深拷贝：管线不持有调用方的对象——否则 ingest 之后改入参就能改掉已过矩阵的断言
+      const claim = structuredClone(claimIn);
       const meta = {
         claim,
         claimText: claim.claim,
@@ -675,16 +677,16 @@ export function createPipeline({
     decide,
     commit,
     semanticKey,
-    truthRecords: () => truth.slice(),
+    truthRecords: () => structuredClone(truth),
     trustWrites: () => [],
     packInputs: () =>
       truth
         .filter((t) => !quarantined.some((q) => q.candidateId === t.candidateId))
         .filter((t) => ![...candidates.values()].some((c) => c.candidateId === t.candidateId && revoked.has(c.meta.sourceEpoch)))
-        .map((t) => ({ ...t, sourceMark: t.trust })),
-    quarantine: () => quarantined.slice(),
+        .map((t) => ({ ...structuredClone(t), sourceMark: t.trust })),
+    quarantine: () => structuredClone(quarantined),
     correct,
-    holdAnnotations: () => holds.slice(),
+    holdAnnotations: () => structuredClone(holds),
     auditPendingOps: () => [...auditPending],
     failAuditOnOp: (opId) => {
       auditPending.add(opId);
@@ -724,7 +726,7 @@ export function createPipeline({
       auditPending.delete(opId);
       return { kind: 'receipt-repaired', recordId: found.recordId };
     },
-    auditLog: () => audit.slice(),
+    auditLog: () => structuredClone(audit),
   };
 
   // 仅测试的种子数据：不经决策矩阵。默认不挂载——写真相层的唯一入口是 commit（ingest → decide → commit）

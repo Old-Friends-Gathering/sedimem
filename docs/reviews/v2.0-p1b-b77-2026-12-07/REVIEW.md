@@ -31,7 +31,7 @@
 | M3 | major | `temporal-drift` 收紧后，`assertedValidFrom` 为空或不可解析的完成类命题没有「未做变已做」护栏 | 复现 | 部分修复（A5）：引文或 claim 含计划词表即拒（`future-plan-as-complete`）；词表覆盖不到的计划表述仍会放行——[BASELINE §5](BASELINE.md) 第 10 条声明 |
 | M4 | major | 模拟器与真管线是两套判据：09 §10 自己举的注入例句真管线放行；建议句标 decide 真管线放行；撤回无撤回式真管线放行；模拟器否定判据读错引文；同批 ingest 下标错位 | 复现（注入例句、建议句均 `policy-accept`） | 部分修复（A6）：注入 / 建议 / 否定 / 完成词表共享，策略版本从真管线导入，下标错位修正；撤回与转述词表在模拟器里未同步、`correct()` 在模拟器里不经矩阵——[BASELINE §5](BASELINE.md) 第 11 条声明。真管线**不**加「撤回式缺失即违规」：参考集对被撤回命题的证据约定是指向原陈述，加了会误拒合法记录（规格 09 §5 已注明） |
 | M5 | major | 多处变异没有用例变红：报告字段、词表逐词、停用词、「首分句恒计入」、`correct()` 的未绑定守卫 | 采信（审核者跑了 45 个变异） | 已修（A5 / A6）：词表逐项一例（约 300 条断言）、报告字段逐键断言、`timingStat` 固定样本、首分句规则向量、`T-C45` 未绑定守卫；主控另做三轮变异自检 |
-| M6 | major | 真相层写路径缺复核：`addTruthRecord` 绕过矩阵写任意 scope；`commit` 不带 `expected` 完全跳过 CAS；`get()` 返回内部引用可改 scope | 复现（任意 scope 进 `packInputs`） | 已修（A6）：`seedTruthRecord` 仅测试使用；主控收口时进一步改为只在显式开 `testHooks` 的管线上挂载，生产管线对象上没有这个入口（T-C46）；`expected` 必填；写前复核语义键 / scope / 证据 hash；`get()` 深拷贝 |
+| M6 | major | 真相层写路径缺复核：`addTruthRecord` 绕过矩阵写任意 scope；`commit` 不带 `expected` 完全跳过 CAS；`get()` 返回内部引用可改 scope | 复现（任意 scope 进 `packInputs`） | 已修（A6）：`seedTruthRecord` 仅测试使用；主控收口时进一步改为只在显式开 `testHooks` 的管线上挂载，生产管线对象上没有这个入口（T-C46）；`expected` 必填；写前复核语义键 / scope / 证据 hash；读取接口全部深拷贝、`ingest` 入参进入管线即深拷贝（T-C47；主控探针发现入参与真相层读取接口原先仍是引用） |
 | m1 | minor | 作用域与词表造成合规候选误拒（「我没时间，端口是 8080」）；逗号后短否定漏判（but not yet） | 复现 | 已修（A5）：分句同一规则 + 回指省略式；无标记又含实义词的省略主语否定分句仍不计入——已声明 |
 | m2 | minor | 英文疑问判据误伤陈述句（the patch, once approved, was deployed…）；中文「呢」误判 | 复现 | 已修（A5） |
 | m3 | minor | 文档与记录漂移：REVIEW 变异表不准；09 决策样例仍是 r2/1；模拟器策略版本未升；注释写 `--scenarios` 实现只认 `--only`，照注释跑会静默全量并落盘；分位算法与环境未入 manifest | 复现 | 已修（A6）：样例、策略版本、别名、未知选项报错；本文件变异表已按实测重写；manifest 的分位算法与环境说明——已修（A7：manifest v7 的 `quantileMethod` / `environmentNote`） |
@@ -73,6 +73,7 @@
 | 同时删除行 6 与行 8 的证据绑定（两处互为冗余，单删一处另一处兜住） | T-C41 |
 | 删除 `commit` 的「`expected` 必填」 | T-C38 |
 | 把 `seedTruthRecord` 的 `testHooks` 守卫改成恒真（生产管线又有了绕过矩阵的写入口） | T-C46 |
+| 读取接口改回浅拷贝、`ingest` 不再深拷贝入参 | T-C47 |
 
 ## R2
 

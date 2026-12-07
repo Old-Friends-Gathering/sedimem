@@ -10,7 +10,7 @@
 
 > **r1 审核修订记录（2026-11-18）**：双实例对抗审核（管线/恢复视角 5B+7M+4m；r2 策略/评测视角 2B+4M+1L）共 23 条意见已全部修订，逐条对照见 [REVIEW](../../reviews/v2.0-p1b-spec-2026-11-18/REVIEW.md)。要点：hold 改为 pending 注解（不扩状态机）；R7 锁内重查 sourceEpoch；纠正匹配键落到 01 结构化断言字段；真相层记录带 `opId` 并给出对账三分支；决策矩阵补配额/可消解异议两行；放行条件禁止桩绿灯与自选参考集；hold 计入 FN；保护测试给出桩接口与可证伪化要求。
 
-> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。**r3.1（同日，独立对抗审核修订）**：词表升 `negation@v3`、疑问判据与完成式护栏重写、新增 `suggestion-promoted` 与转述核对（§5）；候选自带的 `relations` 必须校验、更正必须有证据绑定（§6）；提交必带 CAS 且写前复核，不经矩阵的种子写入口默认不挂载（§8）。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。
+> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。**r3.1（同日，独立对抗审核修订）**：词表升 `negation@v3`、疑问判据与完成式护栏重写、新增 `suggestion-promoted` 与转述核对（§5）；候选自带的 `relations` 必须校验、更正必须有证据绑定（§6）；提交必带 CAS 且写前复核，读取接口与入参深拷贝，不经矩阵的种子写入口默认不挂载（§8）。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。
 
 ## 0. 本文负责什么、不负责什么
 
@@ -214,7 +214,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 ```
 
 - `noop`/`merge` 必须留持久收据（`opId → 目标记录`），重放不得产生第二条事实。
-- **提交必带 CAS、写前复核（r3.1，独立审核修订）**：`commit` 不允许省略 `expected`（三元组缺失即 `E_EXPECTED_REQUIRED`，否则两条互斥候选可以先后落库而不过 CAS）；通过 CAS 之后、追加真相层之前再核对三项，任一不符即抛错且不写——候选的语义键未变（`E_CANDIDATE_MUTATED`）、`scope` 仍等于来源绑定 `scope`（`E_SCOPE_MISMATCH`）、按当前事件重新解析得到的 `evidenceHash` 等于决策时的值（`E_EVIDENCE_CHANGED`）。候选的读取接口返回深拷贝，外部改不动内部状态。不经决策矩阵直接写真相层的入口只有 `seedTruthRecord` 一种，且只在显式开启 `testHooks` 的管线上挂载——生产管线对象上没有这个入口，测试夹具必须显式声明才拿得到；它只用于铺测试的初始真相层，不得用于生产写入。
+- **提交必带 CAS、写前复核（r3.1，独立审核修订）**：`commit` 不允许省略 `expected`（三元组缺失即 `E_EXPECTED_REQUIRED`，否则两条互斥候选可以先后落库而不过 CAS）；通过 CAS 之后、追加真相层之前再核对三项，任一不符即抛错且不写——候选的语义键未变（`E_CANDIDATE_MUTATED`）、`scope` 仍等于来源绑定 `scope`（`E_SCOPE_MISMATCH`）、按当前事件重新解析得到的 `evidenceHash` 等于决策时的值（`E_EVIDENCE_CHANGED`）。管线的读取接口（候选、真相层、hold 注解、审计日志、隔离队列）一律返回深拷贝；`ingest` 的入参在进入管线时深拷贝，管线不持有调用方的对象——外部改不动内部状态，也改不了已经过矩阵的断言。不经决策矩阵直接写真相层的入口只有 `seedTruthRecord` 一种，且只在显式开启 `testHooks` 的管线上挂载——生产管线对象上没有这个入口，测试夹具必须显式声明才拿得到；它只用于铺测试的初始真相层，不得用于生产写入。
 
 ## 9. R8：事件、用量与降级（接 [07](07-benefits-observability.md)）
 

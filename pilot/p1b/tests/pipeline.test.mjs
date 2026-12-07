@@ -872,3 +872,30 @@ test('T-C46 绕过矩阵的种子写入口默认不存在：只有显式开 test
   const seeded = createPipeline(baseFixture({ testHooks: true }));
   assert.equal(typeof seeded.seedTruthRecord, 'function');
 });
+
+test('T-C47 真相层读取接口全部返回深拷贝：改动返回值不影响内部状态', () => {
+  // 与 T-C46 / R1 M6 同类：get() 已深拷贝，truthRecords / packInputs / holdAnnotations / quarantine / auditLog 不得仍给内部引用
+  const p = createPipeline(baseFixture());
+  const input = claimOf();
+  const c = p.ingest({ runKey: 'r1', claims: [input] });
+  // 入参同理：ingest 之后改调用方手里的对象，不得改到管线里的候选
+  input.assertion.value = 'tampered';
+  input.evidence[0].quote = 'tampered';
+  input.relations = [{ kind: 'supersedes', targetRecordId: 'tr-999' }];
+  assert.equal(p.get(c[0].candidateId).meta.assertion.value, '8080');
+  p.decide(c[0].candidateId);
+  p.commit(c[0].candidateId, { opId: 'op-1', expected: expectedFor(p, c[0].candidateId) });
+  for (const read of [() => p.truthRecords(), () => p.packInputs()]) {
+    const rows = read();
+    assert.ok(rows.length >= 1);
+    rows[0].scope = 'repo:tampered';
+    rows[0].assertion.value = 'tampered';
+    rows[0].relations.push({ kind: 'supersedes', targetRecordId: 'tr-999' });
+  }
+  p.auditLog()[0].kind = 'tampered';
+  const before = p.truthRecords()[0];
+  assert.equal(before.scope, 'repo:demo');
+  assert.equal(before.assertion.value, '8080');
+  assert.equal(before.relations.length, 0);
+  assert.notEqual(p.auditLog()[0].kind, 'tampered');
+});
