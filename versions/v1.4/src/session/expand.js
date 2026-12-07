@@ -1,21 +1,32 @@
-// session/expand.js — 账本段展开（B2，契约：versions/v1.2/docs/SEGMENT-SPEC.md §6）
+// session/expand.js — 账本段展开（B2，契约：versions/v1.2/docs/SEGMENT-SPEC.md §6；B9 按来源还原）
 //
 // 只允许本地 CLI 调用（MCP 只回简报，不提供 expand）：按段的 anchor 重新读原始转录，
 // 把 [anchor.fromSeq, anchor.toSeq) 区间内的 turn 还原成 `[seq] role: text` 行文本。
 // 为什么重读转录而不在段里存原文：段是「不可变摘要」，转录才是真相层；展开必须与当时看到的一致，
 // 且能跟随转录的 zstd 多帧格式（每帧独立压缩）。
 //
-// 错误契约（SPEC §7）：
+// B9：按段的 source.kind 选择读取器——dsh（或历史段缺 kind）走原有 zstd/JSONL 路径；
+// claude / codex / agy 分别用各自的会话读取器（不再拿 DSH 解析器硬读 Codex / 把 agy 的
+// SQLite 库当文本）。序号一律经 capture.js 的 turnsWithSeq（唯一口径）；Claude 段的锚带
+// generation / fromUuid / toUuid，还原前先 anchorStillValid 判定——转录被宿主 compact /
+// rewind 改写后锚失效，抛 E_TRANSCRIPT_REWRITTEN，绝不静默返回错位内容。
+//
+// 错误契约（SPEC §7 + B9）：
 //   - 任务/段不存在 → E_NOT_FOUND
 //   - 转录缺失/无 zstd/锚点失效 → E_TRANSCRIPT_UNAVAILABLE
+//   - 转录被宿主改写（Claude 段锚失效）→ E_TRANSCRIPT_REWRITTEN
+//   - 不支持的 source.kind → E_TRANSCRIPT_UNAVAILABLE
 //   - 参数非法（segmentId、toFile、sessionsRoot）→ E_INVALID_ARG
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-import { readSegments } from './ledger.js';
-import { parseJsonl, toTurns } from './transcript.js';
+import { anchorStillValid, readSegments } from './ledger.js';
+import { turnsWithSeq } from './capture.js';
+import { parseJsonl, readCodexSession, toTurns } from './transcript.js';
+import { readClaudeSession } from './transcript-claude.js';
+import { readAgyConversation } from './transcript-agy.js';
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const SEGMENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -124,31 +135,56 @@ function resolveAnchorFile(anchorPath, { memoHome, taskId, sessionsRoot }) {
 }
 
 /**
- * 从 JSONL 记录还原「带 seq 的 turn」。transcript.js 的 toTurns 会丢掉 rec.seq，
- * 而展开必须对齐 seq，所以逐条记录跑 toTurns([rec])：一个记录最多产出一个 turn。
- * 记录没有数字 seq 时（旧格式/Codex）退回「第 N 个产生 turn 的记录」的序号，保证区间过滤仍可用。
+ * DSH 转录（含历史段缺 source.kind 的形态）的 turn 还原：逐条记录跑 toTurns([rec])——
+ * 一个记录最多产出一个 turn；记录自带数字 seq（DSH 事件带 seq）时挂到 turn 上，最终由
+ * turnsWithSeq 统一取号（自带 seq 优先，否则「产生序」从 1 起）。
  * @param {object[]} records
- * @returns {Array<{seq: number, role: string, text: string}>}
+ * @returns {Array<{turn: object, seq: number}>}
  */
-function turnsWithSeq(records) {
-  const out = [];
-  let ordinal = 0;
-  for (const rec of records) {
+function dshTurnsWithSeq(records) {
+  const list = [];
+  for (const rec of Array.isArray(records) ? records : []) {
     let turns;
     try {
       ({ turns } = toTurns([rec]));
     } catch {
       continue; // 单条坏记录不影响整段展开
     }
-    if (!Array.isArray(turns) || turns.length === 0) continue;
-    const t = turns[0];
-    const text = typeof t.text === 'string' ? t.text : String(t.text ?? '');
-    if (text === '') continue;
-    const seq = Number.isFinite(rec.seq) ? rec.seq : ordinal;
-    ordinal++;
-    out.push({ seq, role: typeof t.role === 'string' && t.role !== '' ? t.role : 'unknown', text });
+    const t = Array.isArray(turns) ? turns[0] : undefined;
+    if (!t) continue;
+    if (typeof t.text !== 'string' || t.text === '') continue;
+    list.push(Number.isFinite(rec.seq) ? { ...t, seq: rec.seq } : t);
   }
-  return out;
+  return turnsWithSeq(list);
+}
+
+/**
+ * 按段的 source.kind 读转录 → { turns(带 seq), generation? }。
+ * claude → readClaudeSession（返回 generation）；codex → readCodexSession；
+ * agy → readAgyConversation；dsh / 缺 kind（历史段）→ 原有 zstd/JSONL 路径；
+ * 其它 kind → E_TRANSCRIPT_UNAVAILABLE（不支持的来源，绝不猜测）。
+ * 文件定位复用 resolveAnchorFile（相对路径的几种基准与 DSH 时代一致）。
+ */
+function readTranscriptBySource({ file, sourceKind }) {
+  if (sourceKind === 'claude') {
+    const tx = readClaudeSession({ file });
+    return { seqd: turnsWithSeq(tx.turns), generation: tx.generation };
+  }
+  if (sourceKind === 'codex') {
+    const tx = readCodexSession({ sessionsRoot: path.dirname(file), file });
+    return { seqd: turnsWithSeq(tx.turns) };
+  }
+  if (sourceKind === 'agy') {
+    const tx = readAgyConversation({ file });
+    return { seqd: turnsWithSeq(tx.turns) };
+  }
+  if (sourceKind === 'dsh' || sourceKind === undefined || sourceKind === null) {
+    const text = readTranscriptText(file).text;
+    const { records } = parseJsonl(text);
+    return { seqd: dshTurnsWithSeq(records) };
+  }
+  throw err('E_TRANSCRIPT_UNAVAILABLE',
+    `expandSegment: 不支持的转录来源 source.kind=${JSON.stringify(sourceKind)}（已知：dsh/claude/codex/agy）`);
 }
 
 /**
@@ -207,19 +243,28 @@ export function expandSegment({ memoHome, taskId, segmentId, toFile = false, ses
       `expandSegment: 段 ${segmentId} 的 anchor 区间非法 (${fromSeq}, ${toSeq})`);
   }
 
-  // ---- 重读转录 → 取 [fromSeq, toSeq) 的 turn ----
+  // ---- 重读转录（按 source.kind 选择读取器）→ 改写检测 → 取 [fromSeq, toSeq) 的 turn ----
   const file = resolveAnchorFile(anchor.path, { memoHome, taskId, sessionsRoot });
-  let text;
+  const sourceKind = segment.source && typeof segment.source === 'object' ? segment.source.kind : undefined;
+  let seqd;
+  let generation;
   try {
-    text = readTranscriptText(file).text;
+    ({ seqd, generation } = readTranscriptBySource({ file, sourceKind }));
   } catch (e) {
-    if (e && e.code === 'E_TRANSCRIPT_UNAVAILABLE') throw e;
+    // 读取器自身抛的 E_TRANSCRIPT_UNAVAILABLE / E_AGY_FORMAT_UNSUPPORTED / E_INVALID_ARG 原样透出
+    //（agy 格式漂移要保留更精确的错误码）；其余意外错误统一收进 E_TRANSCRIPT_UNAVAILABLE。
+    if (e && (e.code === 'E_TRANSCRIPT_UNAVAILABLE' || e.code === 'E_AGY_FORMAT_UNSUPPORTED' || e.code === 'E_INVALID_ARG')) throw e;
     throw err('E_TRANSCRIPT_UNAVAILABLE', `expandSegment: 读转录失败 ${file}：${e && e.message ? e.message : e}`);
   }
-  const { records } = parseJsonl(text);
-  const turns = turnsWithSeq(records);
-  const inRange = turns.filter((t) => t.seq >= fromSeq && t.seq < toSeq);
-  const body = inRange.map((t) => `[${t.seq}] ${t.role}: ${t.text}`).join('\n');
+  // B9 改写检测：Claude 段的锚带 generation / fromUuid / toUuid，转录被宿主 compact / rewind
+  // 改写后锚失效——按原区间还原必然错位，必须 fail-loud。DSH / Codex / agy 段的锚不带
+  // generation，anchorStillValid 恒为真（行为不变）。
+  if (!anchorStillValid(anchor, { generation, turns: seqd })) {
+    throw err('E_TRANSCRIPT_REWRITTEN',
+      `expandSegment: 宿主已压缩或改写该转录，无法按原区间还原（段 ${segmentId}，anchor ${anchor.path}）`);
+  }
+  const inRange = seqd.filter((x) => x.seq >= fromSeq && x.seq < toSeq);
+  const body = inRange.map((x) => `[${x.seq}] ${x.turn.role}: ${x.turn.text}`).join('\n');
 
   // ---- 可选写文件（本地 CLI 默认行为；MCP 永不走到这里）----
   if (wantsFile !== null) {

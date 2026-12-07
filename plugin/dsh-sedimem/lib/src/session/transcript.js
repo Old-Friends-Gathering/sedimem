@@ -10,12 +10,8 @@
 //      （assistant 文本在 `data.message.content`），不是旧的 `user_message` 形状。
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
-import { createRequire } from 'node:module';
-
-const require = createRequire(import.meta.url);
 
 function err(code, msg) {
   const e = new Error(msg);

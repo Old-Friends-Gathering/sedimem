@@ -270,22 +270,85 @@ export function readIndex({ memoHome, taskId } = {}) {
 }
 
 /**
+ * 锚有效性判定（B9，唯一实现——coveredSeqs / staleSegmentIds / expand.js 都走这里）：
+ * 一个锚在该转录的当前内容下是否仍然有效。
+ *   - 锚不带 generation（DSH / Codex / agy 的段、历史段）→ 恒为有效（行为不变）。
+ *   - 锚带 generation：anchor.generation === generation 才可能有效（不同代际 = 文件开头被改写）。
+ *   - 锚带 fromUuid：区间第一条 turn（seq === anchor.fromSeq）的 uuid 必须相等（越界即无效）。
+ *   - 锚带 toUuid：区间最后一条 turn（seq === anchor.toSeq - 1，toSeq 是半开区间上界）的 uuid
+ *     必须相等。
+ * @param {object|null} anchor 段的 anchor（{path, fromSeq, toSeq, generation?, fromUuid?, toUuid?}）
+ * @param {{generation?: string, turns?: Array<{turn: object, seq: number}>}} ctx
+ *   turns 是 capture.js 的 turnsWithSeq(turns) 结果（capture 与 expand 必须传同一种形状）；
+ *   按 seq 查找（而非按下标），对 agy 这类序号有洞的转录同样成立。
+ * @returns {boolean}
+ */
+export function anchorStillValid(anchor, { generation, turns } = {}) {
+  if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) return true;
+  if (typeof anchor.generation !== 'string' || anchor.generation === '') return true;
+  if (anchor.generation !== generation) return false;
+  const seqd = Array.isArray(turns) ? turns : [];
+  const turnAtSeq = (seq) => (Number.isInteger(seq) && seq >= 1
+    ? seqd.find((x) => x && x.seq === seq)?.turn
+    : undefined);
+  if (typeof anchor.fromUuid === 'string' && anchor.fromUuid !== '') {
+    const first = turnAtSeq(anchor.fromSeq);
+    if (!first || first.uuid !== anchor.fromUuid) return false;
+  }
+  if (typeof anchor.toUuid === 'string' && anchor.toUuid !== '') {
+    const last = turnAtSeq(Number.isInteger(anchor.toSeq) ? anchor.toSeq - 1 : undefined);
+    if (!last || last.uuid !== anchor.toUuid) return false;
+  }
+  return true;
+}
+
+/**
+ * 锚在该 path 上、已失效（anchorStillValid 为假）的段 id 列表（B9）。
+ * 与 coveredSeqs 用同一条有效性规则（anchorStillValid，不写第二份）。
+ * @param {{memoHome: string, taskId: string, anchorPath: string,
+ *          anchorGeneration?: string, anchorTurns?: Array<{turn: object, seq: number}>}} args
+ * @returns {string[]}
+ */
+export function staleSegmentIds({ memoHome, taskId, anchorPath, anchorGeneration, anchorTurns } = {}) {
+  requireMemoHome(memoHome);
+  requireTaskId(taskId);
+  if (typeof anchorPath !== 'string' || anchorPath === '') return [];
+  const turns = Array.isArray(anchorTurns) ? anchorTurns : [];
+  const { segments } = readSegments({ memoHome, taskId });
+  const out = [];
+  for (const s of segments) {
+    if (!s || s?.anchor?.path !== anchorPath) continue;
+    if (anchorStillValid(s.anchor, { generation: anchorGeneration, turns })) continue;
+    if (typeof s.id === 'string' && s.id !== '') out.push(s.id);
+  }
+  return out;
+}
+
+/**
  * 已覆盖区间（index 优先；index 缺失/损坏时从段文件现算，不写盘）。
- * @param {{memoHome: string, taskId: string}} args
+ * B9 起支持可选的 anchorGeneration / anchorTurns：传了任一 → 只把「锚在该 path 上且
+ * anchorStillValid 为真」的段纳入覆盖区间（转录被宿主 compact/rewind 改写后，失效旧段不再
+ * 吞掉新内容的序号）；未传 → 行为完全不变。
+ * @param {{memoHome: string, taskId: string, anchorPath?: string,
+ *          anchorGeneration?: string, anchorTurns?: Array<{turn: object, seq: number}>}} args
  * @returns {Array<[number, number]>}
  */
-export function coveredSeqs({ memoHome, taskId, anchorPath } = {}) {
+export function coveredSeqs({ memoHome, taskId, anchorPath, anchorGeneration, anchorTurns } = {}) {
   // 真相是 segments.jsonl：index.json 只是派生缓存。若两者不一致（例如手动删了段文件、
   // 或上次写入中途崩溃），以段文件为准 —— 否则会「以为覆盖了」而静默漏捕获。
   const { segments, badLines } = readSegments({ memoHome, taskId });
   // 按转录过滤（issue #223 端到端）：段序号是每条转录独立的，换绑转录后旧行
   // 「任务级合并覆盖」会把新转录的 turn 1..N 全判成已捕获（skipped=1 静默漏掉）。
   // 带 anchorPath 时只合并锚在该转录文件上的段；此时 index 快路径不适用（它只有任务级合并区间）。
-  const scoped = typeof anchorPath === 'string' && anchorPath !== ''
-    ? segments.filter((s) => s?.anchor?.path === anchorPath)
-    : segments;
-  const fromSegments = mergeCovered(scoped);
-  if (anchorPath) return fromSegments;
+  if (typeof anchorPath === 'string' && anchorPath !== '') {
+    let scoped = segments.filter((s) => s?.anchor?.path === anchorPath);
+    if (anchorGeneration !== undefined || anchorTurns !== undefined) {
+      const turns = Array.isArray(anchorTurns) ? anchorTurns : [];
+      scoped = scoped.filter((s) => anchorStillValid(s.anchor, { generation: anchorGeneration, turns }));
+    }
+    return mergeCovered(scoped);
+  }
+  const fromSegments = mergeCovered(segments);
   const idx = readIndex({ memoHome, taskId });
   const idxCovered = idx && Array.isArray(idx.coveredSeqs) ? idx.coveredSeqs.length : 0;
   if (segments.length === 0 && badLines === 0 && idxCovered > 0) {
@@ -423,10 +486,14 @@ export function rememberSession({ memoHome, taskId, hostSessionId, clock = syste
 /**
  * 追加一段（锁内：判重叠 → append 一行 → 重建 index）。
  * 语义是幂等的：区间与已有段相交即抛 E_ALREADY_CAPTURED，且零写入（fail-closed）。
- * @param {{memoHome: string, taskId: string, segment: object, clock?: object}} args
+ * B9：可选 staleSegmentIds —— 转录被宿主 compact / rewind 改写后，旧段已失效、新内容要从头
+ * 重新计数，新区间必然与旧段重叠；id 在 staleSegmentIds 里的段跳过重叠判定（放行追加）。
+ * 旧段不删、不改（段是不可变历史）。未传或不合法（不是数组）→ 行为不变。
+ * @param {{memoHome: string, taskId: string, segment: object, clock?: object,
+ *          staleSegmentIds?: string[]}} args
  * @returns {Promise<{segment: object, index: object}>}
  */
-export async function appendSegment({ memoHome, taskId, segment, clock = systemClock } = {}) {
+export async function appendSegment({ memoHome, taskId, segment, clock = systemClock, staleSegmentIds } = {}) {
   requireMemoHome(memoHome);
   requireTaskId(taskId);
   validateSegment(segment);
@@ -439,12 +506,17 @@ export async function appendSegment({ memoHome, taskId, segment, clock = systemC
     // 重叠守卫按转录锚过滤（issue #223 端到端）：段序号是每条转录独立的，任务换绑转录后
     // 新转录的 [1,N) 与旧转录的 [1,M) 不算重叠；只有锚在同一转录文件上的段才互斥。
     // 锚缺失（无 anchor.path）时保持旧行为：与全部段比（保守，防重复捕获）。
+    // B9：失效旧段（staleSegmentIds 里的 id）跳过守卫——转录改写后从新内容重计数。
     const incomingPath = segment?.anchor?.path;
     const sameTranscript = (ex) =>
       typeof incomingPath === 'string' && incomingPath !== ''
         ? ex?.anchor?.path === incomingPath || ex?.anchor?.path == null
         : true;
+    const stale = Array.isArray(staleSegmentIds)
+      ? new Set(staleSegmentIds.filter((x) => typeof x === 'string' && x !== ''))
+      : null;
     for (const ex of segments) {
+      if (stale && typeof ex.id === 'string' && stale.has(ex.id)) continue;
       if (!sameTranscript(ex)) continue;
       if (fromSeq < ex.toSeq && ex.fromSeq < toSeq) {
         throw err('E_ALREADY_CAPTURED',

@@ -16,7 +16,7 @@ import { systemClock } from '../core/clock.js';
 import { newId } from '../core/ids.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
-import { appendSegment, coveredSeqs, SEGMENT_LIMITS } from './ledger.js';
+import { appendSegment, coveredSeqs, staleSegmentIds, SEGMENT_LIMITS } from './ledger.js';
 import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
 import { claudeConfigRoot, readClaudeSession } from './transcript-claude.js';
 import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
@@ -368,8 +368,27 @@ async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, 
 }
 
 /**
- * 按 turn 数切段（SPEC §3/§4）。跳过 covered 已覆盖的 seq；
- * turn 上没有 seq 时用「数组下标 + 1」当 seq。返回段的区间恒不与 covered 相交。
+ * turn 的序号口径（B9，唯一实现——planSegments / expand.js / captureTask 的锚与覆盖判定都走它）：
+ * turn 自带有限 seq 就用它（agy 的 seq = idx+1，序号可能有洞），否则用「数组下标 + 1」。
+ * 返回 [{ turn, seq }]；captureTask（Claude 分支）与 expandSegment 必须把同一形状传给
+ * ledger 的 anchorStillValid / coveredSeqs / staleSegmentIds。
+ * @param {Array<object>} turns
+ * @returns {Array<{turn: object, seq: number}>}
+ */
+export function turnsWithSeq(turns) {
+  const list = Array.isArray(turns) ? turns : [];
+  const out = [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const turn = list[idx];
+    const rawSeq = turn && typeof turn === 'object' ? turn.seq : undefined;
+    out.push({ turn, seq: Number.isFinite(rawSeq) ? rawSeq : idx + 1 });
+  }
+  return out;
+}
+
+/**
+ * 按 turn 数切段（SPEC §3/§4）。跳过 covered 已覆盖的 seq；序号一律经 turnsWithSeq 取
+ * （turn 自带 seq 优先，否则下标 + 1）。返回段的区间恒不与 covered 相交。
  * @param {{turns: object[], covered?: Array<[number, number]>, maxTurnsPerSegment?: number}} args
  * @returns {Array<{fromSeq: number, toSeq: number, turns: object[]}>}
  */
@@ -384,13 +403,11 @@ export function planSegments({ turns, covered = [], maxTurnsPerSegment = 120 } =
   // 1) 过滤 covered + 去重，按 seq 形成「连续 run」（run 内 seq 严格 +1）
   const free = [];
   const seen = new Set();
-  list.forEach((turn, idx) => {
-    const rawSeq = turn && typeof turn === 'object' ? turn.seq : undefined;
-    const seq = Number.isFinite(rawSeq) ? rawSeq : idx + 1;
-    if (isCovered(seq) || seen.has(seq)) return;
+  for (const { turn, seq } of turnsWithSeq(list)) {
+    if (isCovered(seq) || seen.has(seq)) continue;
     seen.add(seq);
     free.push({ turn, seq });
-  });
+  }
   const runs = [];
   let run = [];
   for (const item of free) {
@@ -505,8 +522,21 @@ export async function captureTask({
   }
 
   // 2) 只捕获上次以来的新增区间（覆盖区间按转录锚过滤：换绑转录后新转录从自己的 turn 1 开始，
-  //    不会被旧转录的覆盖区间吞掉——issue #223 端到端）
-  const covered = coveredSeqs({ memoHome, taskId, anchorPath: tx.file });
+  //    不会被旧转录的覆盖区间吞掉——issue #223 端到端）。
+  //    B9：Claude 转录会被宿主 compact / rewind 改写——锚记 generation（首条带 uuid 记录的 uuid）
+  //    与首、末 turn 的 uuid，覆盖区间只纳入仍然有效的段；失效旧段算出 staleIds，重叠守卫放行。
+  const anchorTurns = sourceKind === 'claude' ? turnsWithSeq(tx.turns) : undefined;
+  const covered = coveredSeqs({
+    memoHome,
+    taskId,
+    anchorPath: tx.file,
+    ...(sourceKind === 'claude'
+      ? { anchorGeneration: tx.generation, anchorTurns }
+      : {}),
+  });
+  const staleIds = sourceKind === 'claude'
+    ? staleSegmentIds({ memoHome, taskId, anchorPath: tx.file, anchorGeneration: tx.generation, anchorTurns })
+    : [];
   const plans = planSegments({
     turns: tx.turns,
     covered,
@@ -519,12 +549,24 @@ export async function captureTask({
   let created = 0;
   for (const plan of plans) {
     const anchor = { path: tx.file, fromSeq: plan.fromSeq, toSeq: plan.toSeq };
+    if (sourceKind === 'claude') {
+      // 段锚带上代际与首、末 turn 的 uuid（turn 没有 uuid 时不加对应键，老转录形态兼容）
+      anchor.generation = tx.generation;
+      const firstTurn = plan.turns[0];
+      const lastTurn = plan.turns[plan.turns.length - 1];
+      if (firstTurn && typeof firstTurn.uuid === 'string' && firstTurn.uuid !== '') anchor.fromUuid = firstTurn.uuid;
+      if (lastTurn && typeof lastTurn.uuid === 'string' && lastTurn.uuid !== '') anchor.toUuid = lastTurn.uuid;
+    }
     const source = sourceKind === 'codex'
       ? { kind: 'codex', path: tx.file, sessionId: tx.sessionId, events: tx.events }
       : sourceKind === 'claude'
         ? { kind: 'claude', path: tx.file, sessionId: tx.sessionId, events: tx.events }
         : sourceKind === 'agy'
-          ? { kind: 'agy', path: tx.file, sessionId: tx.sessionId, events: tx.events, skippedSteps: tx.skippedSteps }
+          ? {
+            kind: 'agy', path: tx.file, sessionId: tx.sessionId, events: tx.events,
+            skippedSteps: tx.skippedSteps, badPayloads: tx.badPayloads,
+            incompleteSteps: tx.incompleteSteps, unknownTypes: tx.unknownTypes,
+          }
           : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
     let extracted = extractSegment({
       turns: plan.turns,
@@ -547,7 +589,13 @@ export async function captureTask({
       source,
     };
     if (!dryRun) {
-      await appendSegment({ memoHome, taskId, segment, clock });
+      await appendSegment({
+        memoHome,
+        taskId,
+        segment,
+        clock,
+        ...(sourceKind === 'claude' ? { staleSegmentIds: staleIds } : {}),
+      });
       created++;
     }
     segments.push(segment);

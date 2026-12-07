@@ -1,11 +1,30 @@
-// session/transcript-agy.js — Antigravity CLI 会话转录（agy / Gemini，v1.4.4，B4 自 transcript.js 拆出）
-// 每个会话是 SQLite 库 ~/.gemini/antigravity-cli/conversations/<uuid>.db，对话正文在
-// steps.step_payload（protobuf）；元数据在 ~/.gemini/antigravity-cli/conversation_summaries.db。
-// step_payload 字段路径（agy 1.5.23）：公共 f1=step_type、f5.f1.f1=创建秒、f5.f1.f2=纳秒；
-// 14 用户消息 f19.f2（空退 f19.f3.f1）；15 模型回复 f20.f1（空退 f20.f8）；
-// 132 工具调用 f4.f1 id / f4.f2 名 / f4.f3 参数 JSON —— 不成 turn，与其它类型一起计入跳过统计。
+// session/transcript-agy.js — Antigravity CLI 会话转录（agy / Gemini，v1.4.4，B4 自 transcript.js 拆出，B9 对齐真实布局）
+//
+// 【实验性支持】以下格式事实逆向自单机 agy 1.5.23 的一个含对话会话（样本有限）；本机 agy 已自动
+// 升级到 1.5.25，新版本写入的会话未经真实库验证。格式一旦变化（字段迁移 / 步类型扩充），本读取器
+// 按 fail-loud 抛 E_AGY_FORMAT_UNSUPPORTED，绝不静默解出空文本——因此 Antigravity 的会话捕获
+// 属实验性支持，稳定之前不要依赖它的捕获结果。
+//
+// 布局（agy 1.5.23）：每个会话是 SQLite 库 ~/.gemini/antigravity-cli/conversations/<uuid>.db，
+// 对话正文在 steps.step_payload（protobuf）；元数据在 conversation_summaries.db。
+// steps 表列：idx（主键，稳定）、step_type、status、step_payload。宿主会原地 UPDATE 单条步
+// （UPDATE steps SET step_type=?, status=?, …, step_payload=? WHERE idx=?），一条步会从
+// 「生成中」逐步变成「完成」，内容随之补全——status 列与 payload 顶层 f4 携带同一枚举。
+// step_payload 字段路径（agy 1.5.23 真实样本）：
+//   顶层 f1 = step_type；f4 = 状态（varint，DONE=3；状态枚举 12 值 UNSPECIFIED/PENDING/QUEUED/
+//     GENERATING/RUNNING/DONE/ERROR/CANCELED/CLEARED/HALTED/INTERRUPTED/INVALID）；
+//     f5 = 元数据（其中 f5.f1.f1 = 创建秒、f5.f1.f2 = 纳秒、f5.f3 = 来源：用户步=4、模型步=2）。
+//   14 用户消息正文：f19.f2 → f19.f1 → f19.f3.f1 取第一个非空（真实样本正文在 f2 与 f3.f1；
+//     只有 f1 有正文的步曾被漏读，B9 起补上）。15 模型回复：f20.f1（空退 f20.f8）。
+//   132 是通用步（1.5.23 真实样本里工具调用在 f5.f4：id / 名 / 参数 JSON），不是「载荷在 f4」；
+//     与其它类型一样不成 turn，计入 skippedSteps。
+//   词汇化局限：当前只认 14/15 两种承载正文的步；宿主还有多种承载用户或模型文本的步（错误消息、
+//     反馈、提问回答、通知等）未覆盖，全部计入 skippedSteps——如实计入统计，不猜测其内部布局。
+//
+// 打开方式：node:sqlite 只读连接（22.13 起免 flag）。真实库以 WAL 模式运行；只读连接会在 agy
+// 目录留下 -wal / -shm 文件（属正常现象，SQLite 会话结束后由宿主清理）。
 
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -22,6 +41,13 @@ function err(code, msg) {
 function loadSqliteMod() {
   try { return require('node:sqlite'); } catch { return null; }
 }
+
+/** 状态枚举里「已完成」的值（DONE）。宿主对生成中的步会原地 UPDATE 到 DONE。 */
+const AGY_STEP_STATUS_DONE = 3;
+/** 来源枚举里「系统」的值。主控对「用户步 = 4」有真实样本佐证；系统 = 5 取自宿主枚举
+ * （用户隐式 / 用户显式 / 系统三类），无真实样本直证——按已知事实实现，若日后观察到
+ * 系统步未被过滤，优先复核此值。 */
+const AGY_STEP_SOURCE_SYSTEM = 5;
 
 function agyErr(msg) {
   const e = new Error(`E_AGY_FORMAT_UNSUPPORTED: ${msg}`);
@@ -104,21 +130,31 @@ function pbVarintField(fields, num) {
   return typeof v === 'bigint' ? v : undefined;
 }
 
-/** 步正文：14 取 f19.f2（空退 f19.f3.f1）；15 取 f20.f1（空退 f20.f8）。 */
+/** 步正文（第一个非空者；去首尾空白后为空视为无正文）：
+ * 14 取 f19.f2 → f19.f1 → f19.f3.f1；15 取 f20.f1（空退 f20.f8）。 */
 function agyTextOf(fields, type) {
   const msg = pbField(fields, type === 14 ? 19 : 20);
   if (!msg) return undefined;
   const m = decodeProtobuf(msg);
-  const primary = pbText(m, type === 14 ? 2 : 1);
-  if (typeof primary === 'string' && primary.trim() !== '') return primary;
   if (type === 14) {
+    for (const num of [2, 1]) {
+      const t = pbText(m, num);
+      if (typeof t === 'string' && t.trim() !== '') return t;
+    }
     const f3 = pbField(m, 3);
-    return f3 ? pbText(decodeProtobuf(f3), 1) : primary;
+    if (f3) {
+      const t = pbText(decodeProtobuf(f3), 1);
+      if (typeof t === 'string' && t.trim() !== '') return t;
+    }
+    return undefined;
   }
+  const primary = pbText(m, 1);
+  if (typeof primary === 'string' && primary.trim() !== '') return primary;
   return pbText(m, 8);
 }
 
-/** 由 f5.f1.f1（秒）+ f5.f1.f2（纳秒）合成 ISO 时间串；取不到 → undefined。 */
+/** 由 f5.f1.f1（秒）+ f5.f1.f2（纳秒）合成 ISO 时间串。秒或纳秒不是有限非负数、或合成毫秒
+ * 超出 Date 有效范围（含负秒按 64 位二补码解成超大正数）→ undefined——时间坏了不能丢正文。 */
 function agyStepTs(fields) {
   const f5 = pbField(fields, 5);
   if (!f5) return undefined;
@@ -128,84 +164,186 @@ function agyStepTs(fields) {
   const sec = pbVarintField(t, 1);
   if (sec === undefined) return undefined;
   const nano = pbVarintField(t, 2) ?? 0n;
-  return new Date(Number(sec) * 1000 + Math.round(Number(nano) / 1e6)).toISOString();
+  const secN = Number(sec);
+  const nanoN = Number(nano);
+  if (!Number.isFinite(secN) || secN < 0 || !Number.isFinite(nanoN) || nanoN < 0) return undefined;
+  const ms = secN * 1000 + Math.round(nanoN / 1e6);
+  if (!Number.isFinite(ms) || ms < 0 || ms > 8.64e15) return undefined; // Date 上限（约 275760-09-13）
+  return new Date(ms).toISOString();
 }
 
 /**
- * agy 单步 → 统一 turn：14 → 'user'、15 → 'assistant'；132（工具调用）与其它类型不成 turn → null。
- * 先解码再分发：payload 解不开时无论类型都抛 E_AGY_FORMAT_UNSUPPORTED（readAgyConversation 捕获计
- * badPayloads；「未知类型且无正文」的库要能 fail-loud）。正文去首尾空白后为空 → null；ts 由秒 + 纳秒
- * 合成 ISO 字符串，取不到 → undefined。
+ * agy 单步解析（B9）。返回 { kind, turn }，kind ∈：
+ *   'turn'       — 解出 { role, text, ts }（text 去首尾空白后非空）
+ *   'incomplete' — 状态存在且非 DONE（宿主还在生成/排队等），跳过
+ *   'system'     — 14 步且来源 = 系统（宿主注入的伪用户步），跳过
+ *   'unknown'    — 14/15 之外的 step_type（工具调用、错误消息、通知……），跳过
+ *   'empty'      — DONE 的已知正文步但正文为空（真空或格式漂移，由调用方参与 fail-loud 判定）
+ * payload 解不开直接抛 E_AGY_FORMAT_UNSUPPORTED（readAgyConversation 捕获计 badPayloads）。
+ * 传 idx（数据库主键）时解出的 turn 带 seq = idx + 1（与 DSH / Codex / Claude 一样从 1 起）。
+ * 状态取值：显式 status 参数（DB 的 status 列）优先，缺省回退 payload 顶层 f4；两者都缺按已写完
+ * 处理（兼容旧数据）。来源读 f5.f3，仅对 14 步生效。
  */
-export function agyStepToTurn({ stepType, payload } = {}) {
+function agyParseStep({ stepType, payload, status, idx } = {}) {
   const fields = decodeProtobuf(payload);
   const type = Number(stepType);
-  if (type !== 14 && type !== 15) return null;
+  if (type !== 14 && type !== 15) return { kind: 'unknown' };
+  const columnStatus = Number(status);
+  const payloadStatus = pbVarintField(fields, 4);
+  const effective = Number.isFinite(columnStatus) ? columnStatus : (payloadStatus !== undefined ? Number(payloadStatus) : undefined);
+  if (effective !== undefined && effective !== AGY_STEP_STATUS_DONE) return { kind: 'incomplete' };
+  if (type === 14) {
+    const f5 = pbField(fields, 5);
+    const source = f5 ? pbVarintField(decodeProtobuf(f5), 3) : undefined;
+    if (source !== undefined && Number(source) === AGY_STEP_SOURCE_SYSTEM) return { kind: 'system' };
+  }
   const text = agyTextOf(fields, type);
-  if (typeof text !== 'string' || text.trim() === '') return null;
-  return { role: type === 14 ? 'user' : 'assistant', text, ts: agyStepTs(fields) };
+  if (typeof text !== 'string' || text.trim() === '') return { kind: 'empty' };
+  const turn = { role: type === 14 ? 'user' : 'assistant', text, ts: agyStepTs(fields) };
+  const seq = Number(idx);
+  if (Number.isFinite(seq)) turn.seq = seq + 1;
+  return { kind: 'turn', turn };
 }
 
-/** 只读打开 SQLite 库；node:sqlite 缺失 / 打不开 → null。 */
+/**
+ * agy 单步 → 统一 turn：14 → 'user'、15 → 'assistant'；132（通用步/工具调用）与其它类型、
+ * 未完成步、系统注入步、空正文步 → null。传 idx（数据库主键）时 turn 带 seq = idx + 1
+ * （与 DSH / Codex / Claude 一样从 1 起）。抛 E_AGY_FORMAT_UNSUPPORTED 的情况见 agyParseStep。
+ */
+export function agyStepToTurn({ stepType, payload, idx, status } = {}) {
+  const parsed = agyParseStep({ stepType, payload, status, idx });
+  return parsed.kind === 'turn' ? parsed.turn : null;
+}
+
+/** 只读打开 SQLite 库：返回 { db, error }。node:sqlite 缺失 → error 带 E_NO_SQLITE；
+ * 打开失败（非 SQLite 文件 / 目录 / WAL 目录不可写）→ error 为底层异常。 */
 function openAgyDbReadOnly(file) {
   const DatabaseSync = loadSqliteMod()?.DatabaseSync;
-  if (typeof DatabaseSync !== 'function') return null;
+  if (typeof DatabaseSync !== 'function') {
+    return { db: null, error: err('E_NO_SQLITE', '当前 Node 版本的 node:sqlite 不可用（需 Node >= 22.13，免 flag）') };
+  }
   try {
-    return new DatabaseSync(file, { readOnly: true });
-  } catch {
-    return null;
+    return { db: new DatabaseSync(file, { readOnly: true }), error: null };
+  } catch (e) {
+    return { db: null, error: e };
   }
 }
 
+/** 只读打开 + 基础可用性探针。打不开（含非 SQLite 文件——node:sqlite 打开是惰性的，
+ * 首条查询才报「file is not a database」）→ 抛 E_TRANSCRIPT_UNAVAILABLE，底层错误挂 .cause。 */
+function openAgyDbOrThrow(file) {
+  const { db, error } = openAgyDbReadOnly(file);
+  if (!db) {
+    const unavailable = err('E_TRANSCRIPT_UNAVAILABLE',
+      `agy 会话库无法只读打开（node:sqlite 需 Node >= 22.13；WAL 库的只读连接要求目录可写或已有 -shm；`
+      + `只读连接会在同目录留下 -wal/-shm）: ${file}`);
+    unavailable.cause = error;
+    throw unavailable;
+  }
+  try {
+    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+  } catch (e) {
+    try { db.close(); } catch { /* 已失效的连接关闭失败忽略 */ }
+    const unavailable = err('E_TRANSCRIPT_UNAVAILABLE',
+      `agy 会话库不是可用的 SQLite 库（可能不是库文件 / WAL 目录不可写 / 文件损坏）: ${file}`);
+    unavailable.cause = e;
+    throw unavailable;
+  }
+  return db;
+}
+
 /**
- * 读 agy 会话库 → 统一 turns：按 idx 升序逐行 agyStepToTurn；工具调用与未知类型按 step_type
- * 计入 skippedSteps，解码失败的步计入 badPayloads。有步数但没有任何一步被识别（turns 与
- * skippedSteps 都为空）→ 抛 E_AGY_FORMAT_UNSUPPORTED（格式变了要 fail-loud）。sessionId = 文件名去 .db。
- * @throws E_INVALID_ARG（file 缺失）/ E_TRANSCRIPT_UNAVAILABLE（文件不存在 / node:sqlite 不可用）
- *   / E_AGY_FORMAT_UNSUPPORTED（缺 steps 表或 step_payload 列、全步未被识别）
+ * 读 agy 会话库 → 统一 turns：按 idx 升序逐行解析（agyParseStep 分类）。
+ * 返回字段：turns、events（全部步数）、skippedSteps（14/15 之外类型按 step_type 计数）、
+ * badPayloads（解码失败步数）、incompleteSteps（状态非 DONE 被跳过）、systemSteps（来源为系统
+ * 被跳过）、unknownTypes（被跳过的非 14/15 step_type 去重升序列表）。
+ * fail-loud（events > 0 且 turns.length === 0 时，满足任一即抛 E_AGY_FORMAT_UNSUPPORTED）：
+ *   A. 没有任何一步被识别（skippedSteps / incompleteSteps / systemSteps 全空——格式完全变了）；
+ *   B. 存在 DONE（或状态缺失）的 14/15 非系统步，却一条正文都没解出来（载荷可解但已知正文字段
+ *      全空——正文迁到别的字段号的典型格式漂移）。
+ * 一份只有工具调用、或所有正文步都还在生成中的会话不抛，返回 0 条 turn。
+ * sessionId = 文件名去 .db。
+ * @throws E_INVALID_ARG（file 缺失）/ E_TRANSCRIPT_UNAVAILABLE（文件不存在 / 不是可用 SQLite 库 /
+ *   node:sqlite 不可用）/ E_AGY_FORMAT_UNSUPPORTED（缺 steps 表或 step_payload 列、查询失败、
+ *   全步未被识别或已知正文步零正文）
  */
 export function readAgyConversation({ file } = {}) {
   if (typeof file !== 'string' || file === '') throw err('E_INVALID_ARG', 'readAgyConversation: file 必填');
   if (!existsSync(file)) throw err('E_TRANSCRIPT_UNAVAILABLE', `agy 会话库不存在: ${file}`);
-  const db = openAgyDbReadOnly(file);
-  if (!db) throw err('E_TRANSCRIPT_UNAVAILABLE', `agy 会话库无法只读打开（需 Node >= 22.5 的 node:sqlite）: ${file}`);
-  let turns = [], events = 0, badPayloads = 0;
+  const db = openAgyDbOrThrow(file);
+  let turns = [], events = 0, badPayloads = 0, incompleteSteps = 0, systemSteps = 0, knownBodySteps = 0;
   const skippedSteps = {};
+  const unknownTypes = new Set();
   try {
     let cols = null;
     try {
       cols = db.prepare("SELECT name FROM pragma_table_info('steps')").all().map((r) => String(r.name));
     } catch { /* steps 表不存在 → cols null */ }
     if (!cols || !cols.includes('step_payload')) throw agyErr(`steps 表或 step_payload 列不存在: ${file}`);
-    const rows = db.prepare('SELECT idx, step_type, step_payload FROM steps ORDER BY idx ASC').all();
+    let rows;
+    try {
+      rows = db.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all();
+    } catch (e) {
+      throw agyErr(`steps 查询失败（列可能与已知布局不符）: ${file}（${e?.message ?? e}）`);
+    }
     events = rows.length;
     for (const row of rows) {
-      let turn = null;
+      const stepTypeNum = Number(row.step_type);
+      let parsed;
       try {
-        turn = agyStepToTurn({ stepType: Number(row.step_type), payload: row.step_payload });
+        parsed = agyParseStep({ stepType: stepTypeNum, payload: row.step_payload, status: row.status, idx: row.idx });
       } catch {
         badPayloads++;
         continue;
       }
-      if (turn) turns.push(turn);
-      else {
-        const key = String(row.step_type);
+      if (parsed.kind === 'turn') {
+        turns.push(parsed.turn);
+        knownBodySteps++;
+      } else if (parsed.kind === 'unknown') {
+        const key = String(stepTypeNum);
         skippedSteps[key] = (skippedSteps[key] ?? 0) + 1;
+        unknownTypes.add(stepTypeNum);
+      } else if (parsed.kind === 'incomplete') {
+        incompleteSteps++;
+      } else if (parsed.kind === 'system') {
+        systemSteps++;
+      } else if (parsed.kind === 'empty') {
+        knownBodySteps++; // DONE 的已知正文步但零正文 → 参与 fail-loud 条件 B
       }
     }
   } finally {
     db.close();
   }
-  if (events > 0 && turns.length === 0 && Object.keys(skippedSteps).length === 0) {
-    throw agyErr(`会话库有 ${events} 步但没有任何一步被识别（格式可能已变化）: ${file}`);
+  const identified = Object.keys(skippedSteps).length > 0 || incompleteSteps > 0 || systemSteps > 0;
+  if (events > 0 && turns.length === 0 && (!identified || knownBodySteps > 0)) {
+    throw agyErr(`会话库有 ${events} 步但没有任何一条正文被解出（格式可能已变化）: ${file}`);
   }
-  return { turns, events, skippedSteps, badPayloads, file, sessionId: path.basename(file).replace(/\.db$/, '') };
+  return {
+    turns,
+    events,
+    skippedSteps,
+    badPayloads,
+    incompleteSteps,
+    systemSteps,
+    unknownTypes: [...unknownTypes].sort((a, b) => a - b),
+    file,
+    sessionId: path.basename(file).replace(/\.db$/, ''),
+  };
 }
 
-/** 按 sessionId 找 agy 会话库：<root>/<sessionId>.db 存在则返回，否则 null；带路径分隔符 → null（防越出根）。 */
+/** agy 会话 id 的合法形态：uuid（conversation 文件即 <uuid>.db）。路径分隔符 / '..' / 非 uuid
+ * 一律拒绝——调用方不得经 path.join 让非法 id 越出 conversationsRoot。 */
+const AGY_CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function validAgyConversationId(id) {
+  return typeof id === 'string' && id !== ''
+    && id !== '..' && !/[\\/]/.test(id) && AGY_CONVERSATION_ID_RE.test(id);
+}
+
+/** 按 sessionId 找 agy 会话库：<root>/<sessionId>.db 存在则返回，否则 null；非法 id（路径分隔符、
+ * '..'、非 uuid 形态）→ null（防越出根，fail-closed）。 */
 export function findAgyConversationById(conversationsRoot, sessionId) {
   if (typeof conversationsRoot !== 'string' || conversationsRoot === '') return null;
-  if (typeof sessionId !== 'string' || sessionId === '' || /[\\/]/.test(sessionId) || sessionId === '..') return null;
+  if (!validAgyConversationId(sessionId)) return null;
   const f = path.join(conversationsRoot, `${sessionId}.db`);
   return existsSync(f) ? f : null;
 }
@@ -232,6 +370,8 @@ function agyTimeToMs(v) {
  * （非字符串元素忽略）；解析失败（将来格式变化 / 手工写入的裸字符串）退回按逗号/空白切分。
  * 逐个元素先 decodeURI（失败用原文）再比较：编码后的 URI（空格是 %20）内部没有裸空白，先切分后解码
  * 的次序不能反——解码会把 URI 里的空格误当分隔符。
+ * 命中条件（B9）：decoded === want、raw === wantEnc、或各自加 '/' 前缀（子路径）——
+ * 宿主把 # 等保留字符编成 %23，decodeURI 不会还原它们，所以编码形态也要比对一次。
  */
 function agyUrisMatch(raw, want) {
   const s = String(raw ?? '');
@@ -242,24 +382,40 @@ function agyUrisMatch(raw, want) {
     if (Array.isArray(parsed)) uris = parsed;
   } catch { /* 非法 JSON → 走切分分支 */ }
   if (uris === null) uris = s.split(/[,\s]+/).filter((u) => u !== '');
+  // want 的「宿主编码形态」候选：encodeURI 刻意不编码 # 等保留分隔符（encodeURI('#') === '#'），
+  // 而宿主写 URI 时把它们编成 %23（decodeURI 不会还原 %23）——所以除 encodeURI 形态外，再把 '#'
+  // 补编成 %23 生成第二个候选（只补 #，不整串 encodeURIComponent：路径分隔符 / 在宿主写出的
+  // URI 里保持字面量，整串编码反而匹配不上）。任务书原文写的是 raw === encodeURI(want)，按
+  // encodeURI 的实际语义改为这组候选（见实现笔记）。
+  const wantRaw = String(want);
+  const enc1 = encodeURI(wantRaw);
+  const enc2 = enc1.replace(/#/g, '%23');
+  const encodedVariants = enc2 === enc1 ? [enc1] : [enc1, enc2];
+  const matchesEncoded = (u) => encodedVariants.some((v) => u === v || u.startsWith(`${v}/`));
   return uris.some((u) => {
     if (typeof u !== 'string') return false;
     let decoded = u;
     try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
-    return decoded === want || decoded.startsWith(`${want}/`);
+    return decoded === wantRaw || decoded.startsWith(`${wantRaw}/`) || matchesEncoded(u);
   });
 }
 
-/** 找某个 cwd 最近活跃的 agy 会话（兜底）：只读打开 summariesDb 遍历 conversation_summaries，取
- * last_modified_time 在窗口内且 workspace_uris 任一 URI 命中 file://<cwd>（或其子路径）的记录；
- * 按时间降序返回第一个 .db 存在的会话路径；元库 / 表不存在 → null。 */
+/**
+ * 找某个 cwd 最近活跃的 agy 会话（兜底）：只读打开 summariesDb 遍历 conversation_summaries。
+ * 过滤条件（按序）：conversation_id 是合法 uuid 形态（复用 findAgyConversationById 的校验，
+ * 不得经 path.join 越出 conversationsRoot）→ last_modified_time 在窗口 [now - lookbackDays,
+ * now + 1h] 之内（上界把 9999 年之类的异常行挡在窗外，不得恒被选中）→ workspace_uris 任一
+ * URI 命中 file://<cwd>（或其子路径）。按时间降序取第一个 .db 存在且非空（0 字节不选）的会话路径；
+ * 元库 / 表不存在 → null。
+ */
 export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, lookbackDays = 2, now = Date.now() } = {}) {
   if (!conversationsRoot || !summariesDb || !cwd) {
     throw err('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
   }
   if (!existsSync(summariesDb)) return null;
-  const db = openAgyDbReadOnly(summariesDb);
-  if (!db) return null;
+  const opened = openAgyDbReadOnly(summariesDb);
+  if (!opened.db) return null;
+  const db = opened.db;
   let rows = [];
   try {
     const cols = db.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")
@@ -272,16 +428,27 @@ export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd,
     db.close();
   }
   const windowStart = now - Math.max(1, lookbackDays) * 86_400_000;
+  const windowEnd = now + 3_600_000;
   const want = `file://${String(cwd)}`;
   const scored = [];
   for (const row of rows) {
+    const id = String(row.conversation_id ?? '');
+    if (!validAgyConversationId(id)) continue;
     const t = agyTimeToMs(row.last_modified_time);
-    if (!Number.isFinite(t) || t < windowStart) continue;
+    if (!Number.isFinite(t) || t < windowStart || t > windowEnd) continue;
     if (!agyUrisMatch(row.workspace_uris, want)) continue;
-    scored.push({ t, f: path.join(String(conversationsRoot), `${String(row.conversation_id)}.db`) });
+    scored.push({ t, f: path.join(String(conversationsRoot), `${id}.db`) });
   }
   scored.sort((a, b) => b.t - a.t);
-  return scored.find((c) => existsSync(c.f))?.f ?? null;
+  const usable = (c) => {
+    try {
+      const st = statSync(c.f);
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  };
+  return scored.find(usable)?.f ?? null;
 }
 
 /** agy 会话库根（~/.gemini/antigravity-cli/conversations）。 */

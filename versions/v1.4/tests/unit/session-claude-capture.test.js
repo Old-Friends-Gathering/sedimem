@@ -7,14 +7,17 @@ import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, readFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { captureTask } from '../../src/session/capture.js';
+import { captureTask, turnsWithSeq } from '../../src/session/capture.js';
 import { cwdToSessionSlug } from '../../src/session/transcript.js';
 import {
   CLAUDE_HOST_INJECTED_RE, claudeConfigRoot, cwdToClaudeSlug, claudeRecordToTurn,
   findClaudeTranscriptById, findLatestClaudeTranscript, readClaudeSession,
 } from '../../src/session/transcript-claude.js';
 import { harnessByKind } from '../../src/session/harnesses.js';
-import { readSegments } from '../../src/session/ledger.js';
+import {
+  anchorStillValid, appendSegment, coveredSeqs, readSegments, segmentsFile, staleSegmentIds,
+} from '../../src/session/ledger.js';
+import { expandSegment } from '../../src/session/expand.js';
 
 // postToolAutoCapture / rememberSession 用模块常量 MEMO_HOME（import 时固化）：
 // 必须在动态 import auto-capture.js 之前把 MEMO_HOME 指到临时目录，避免测试写真实 ~/.memo。
@@ -1032,4 +1035,179 @@ test('lead:claudeRecordToTurn — turn 带记录的 uuid（宿主按 uuid 删消
   const withUuid = claudeRecordToTurn({ ...userRec('端口是 8080'), uuid: 'aaaa1111-0000-0000-0000-000000000001' });
   assert.equal(withUuid.uuid, 'aaaa1111-0000-0000-0000-000000000001');
   assert.equal('uuid' in claudeRecordToTurn(userRec('没有 uuid 的旧记录')), false);
+});
+
+// ── 18. B9：转录被宿主改写（rewind / compact）后重新计数 ─────────────
+// 夹具全部合成：每条记录带 uuid，全部在临时目录里，不读真实 ~/.claude/projects。
+const B9_TS = '2026-12-01T09:00:00.000Z';
+const cl = (uuid, role, text) =>
+  JSON.stringify({ type: role, uuid, timestamp: B9_TS, cwd: CWD, message: { role, content: text } });
+const U1 = 'aaaa1111-1111-4111-8111-111111111101';
+const A1 = 'aaaa1111-1111-4111-8111-111111111102';
+const U2 = 'aaaa1111-1111-4111-8111-111111111103';
+const A2 = 'aaaa1111-1111-4111-8111-111111111104';
+const U3 = 'aaaa1111-1111-4111-8111-111111111105';
+const A3 = 'aaaa1111-1111-4111-8111-111111111106';
+const FIRST_BATCH = [
+  cl(U1, 'user', '问题一'),
+  cl(A1, 'assistant', '回答一'),
+  cl(U2, 'user', '问题二'),
+  cl(A2, 'assistant', '回答二'),
+];
+function b9Task(home, taskId, file) {
+  return {
+    memoHome: home, taskId, cwd: CWD, sourceKind: 'claude',
+    claudeProjectsRoot: home, claudeFile: file, sessionId: SID_B, mode: 'rules',
+  };
+}
+
+test('B9 rewind：删尾 2 条（含末 turn uuid）再追加 2 条新 uuid → 第二次捕获不抛、新区间从头计数、旧段原样保留', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b9-rewind-'));
+  const taskId = 'task-b9-rewind';
+  try {
+    const file = path.join(home, `${SID_B}.jsonl`);
+    writeFileSync(file, `${FIRST_BATCH.join('\n')}\n`);
+    const first = await captureTask(b9Task(home, taskId, file));
+    assert.equal(first.created, 1);
+    const segs1 = readSegments({ memoHome: home, taskId }).segments;
+    assert.equal(segs1.length, 1);
+    assert.deepEqual([segs1[0].anchor.fromSeq, segs1[0].anchor.toSeq], [1, 5]);
+    assert.equal(segs1[0].anchor.generation, U1, '段的 anchor 带 generation');
+    assert.equal(segs1[0].anchor.fromUuid, U1);
+    assert.equal(segs1[0].anchor.toUuid, A2, '末 turn 的 uuid 也进锚');
+    const before = readFileSync(segmentsFile(home, taskId), 'utf8');
+
+    // rewind：末尾 2 条（U2/A2）被删，其后追加 2 条新 uuid —— 新发言拿到已被覆盖的序号
+    writeFileSync(file, `${[cl(U1, 'user', '问题一'), cl(A1, 'assistant', '回答一'), cl(U3, 'user', '新问题三'), cl(A3, 'assistant', '新回答三')].join('\n')}\n`);
+
+    // 与 captureTask 同一条有效性规则：改写后、重捕前，旧段判失效、covered 排除它
+    const tx = readClaudeSession({ projectsRoot: home, file });
+    const seqd = turnsWithSeq(tx.turns);
+    assert.deepEqual(
+      staleSegmentIds({ memoHome: home, taskId, anchorPath: file, anchorGeneration: tx.generation, anchorTurns: seqd }),
+      [segs1[0].id],
+    );
+    assert.deepEqual(
+      coveredSeqs({ memoHome: home, taskId, anchorPath: file, anchorGeneration: tx.generation, anchorTurns: seqd }),
+      [],
+      '失效旧段不纳入覆盖区间',
+    );
+
+    const second = await captureTask(b9Task(home, taskId, file));
+    assert.equal(second.created, 1, 'rewind 后不得静默跳过（旧行为会被 covered 吞掉）');
+    assert.deepEqual(second.segments.map((s) => [s.fromSeq, s.toSeq]), [[1, 5]], '新发言按新内容从头计数，两条都进新段');
+    const after = readFileSync(segmentsFile(home, taskId), 'utf8');
+    const lines = after.split('\n').filter((l) => l.trim() !== '');
+    assert.equal(lines.length, 2, '旧段不删不改（append-only 历史）');
+    assert.ok(after.startsWith(before), '旧段那行字节级原样保留');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B9 compact：首条记录被替换（generation 变）+ 追加新发言 → 第二次捕获新首条之后的发言，旧段仍在', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b9-compact-'));
+  const taskId = 'task-b9-compact';
+  try {
+    const file = path.join(home, `${SID_B}.jsonl`);
+    writeFileSync(file, `${FIRST_BATCH.join('\n')}\n`);
+    await captureTask(b9Task(home, taskId, file));
+    const before = readFileSync(segmentsFile(home, taskId), 'utf8');
+
+    // compact：宿主改写文件开头（首条换成另一条 uuid），其后追加一条新发言
+    const NEW_U0 = 'aaaa1111-1111-4111-8111-111111111201';
+    const NEW_U5 = 'aaaa1111-1111-4111-8111-111111111202';
+    writeFileSync(file, `${[
+      cl(NEW_U0, 'user', '压缩后重写的开场'),
+      cl(A1, 'assistant', '回答一'),
+      cl(U2, 'user', '问题二'),
+      cl(A2, 'assistant', '回答二'),
+      cl(NEW_U5, 'user', '追加的新发言'),
+    ].join('\n')}\n`);
+
+    const second = await captureTask(b9Task(home, taskId, file));
+    assert.equal(second.created, 1);
+    assert.deepEqual(second.segments.map((s) => [s.fromSeq, s.toSeq]), [[1, 6]], '新代际从头计数，追加的发言也进段');
+    assert.equal(second.segments[0].anchor.generation, NEW_U0);
+    const after = readFileSync(segmentsFile(home, taskId), 'utf8');
+    assert.equal(after.split('\n').filter((l) => l.trim() !== '').length, 2, '旧段仍在');
+    assert.ok(after.startsWith(before), '旧段未被改写');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B9 未改写、只追加：第二次只捕获新增段（幂等语义不变）；不带 staleSegmentIds 的重叠追加照旧被拒', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b9-append-'));
+  const taskId = 'task-b9-append';
+  try {
+    const file = path.join(home, `${SID_B}.jsonl`);
+    writeFileSync(file, `${FIRST_BATCH.join('\n')}\n`);
+    const first = await captureTask(b9Task(home, taskId, file));
+    assert.equal(first.created, 1);
+
+    // 只追加一条（首条与既有 uuid 全部不变 → 锚仍有效）
+    writeFileSync(file, `${[...FIRST_BATCH, cl(U3, 'assistant', '追加的一条回答')].join('\n')}\n`);
+    const second = await captureTask(b9Task(home, taskId, file));
+    assert.equal(second.created, 1);
+    assert.deepEqual(second.segments.map((s) => [s.fromSeq, s.toSeq]), [[5, 6]], '只捕新增区间');
+    const third = await captureTask(b9Task(home, taskId, file));
+    assert.equal(third.created, 0, '第三次幂等');
+
+    // 同一转录上的重叠区间照旧拒绝（未传 staleSegmentIds → 行为不变）
+    await assert.rejects(
+      () => appendSegment({
+        memoHome: home, taskId,
+        segment: {
+          fromSeq: 2, toSeq: 4,
+          anchor: { path: file, fromSeq: 2, toSeq: 4 },
+          source: { kind: 'claude', path: file, sessionId: SID_B },
+          summary: '手工重叠段（合成夹具）',
+        },
+      }),
+      (e) => e.code === 'E_ALREADY_CAPTURED',
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B9 expand：旧代际 / 末 uuid 对不上的段抛 E_TRANSCRIPT_REWRITTEN；新段还原出新发言', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b9-expand-'));
+  const taskId = 'task-b9-expand';
+  try {
+    const file = path.join(home, `${SID_B}.jsonl`);
+    writeFileSync(file, `${FIRST_BATCH.join('\n')}\n`);
+    const first = await captureTask(b9Task(home, taskId, file));
+    const oldId = first.segments[0].id;
+    // rewind 改写
+    writeFileSync(file, `${[cl(U1, 'user', '问题一'), cl(A1, 'assistant', '回答一'), cl(U3, 'user', '新问题三'), cl(A3, 'assistant', '新回答三')].join('\n')}\n`);
+    const second = await captureTask(b9Task(home, taskId, file));
+    const newId = second.segments[0].id;
+
+    assert.throws(
+      () => expandSegment({ memoHome: home, taskId, segmentId: oldId }),
+      (e) => e.code === 'E_TRANSCRIPT_REWRITTEN' && e.message.includes('宿主已压缩或改写'),
+      '旧段不得静默还原出错位内容',
+    );
+    const res = expandSegment({ memoHome: home, taskId, segmentId: newId });
+    assert.ok(res.text.includes('[3] user: 新问题三'), `实际：${res.text}`);
+    assert.ok(res.text.includes('[4] assistant: 新回答三'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B9 anchorStillValid：锚不带 generation 恒为有效（DSH / Codex / agy / 历史段行为不变）', () => {
+  const seqd = turnsWithSeq([
+    { role: 'user', text: 'a', uuid: 'u-1' },
+    { role: 'assistant', text: 'b', uuid: 'u-2' },
+  ]);
+  assert.equal(anchorStillValid({ path: '/x/t.jsonl', fromSeq: 1, toSeq: 3 }, { generation: '别的代际', turns: seqd }), true);
+  assert.equal(anchorStillValid({}, { generation: 'g', turns: seqd }), true);
+  assert.equal(anchorStillValid(null, {}), true);
+  // 带 generation 才判：代际不同 → 无效；同代际且首末 uuid 对上 → 有效
+  const anchored = { path: '/x/t.jsonl', fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' };
+  assert.equal(anchorStillValid(anchored, { generation: 'g1', turns: seqd }), true);
+  assert.equal(anchorStillValid(anchored, { generation: 'g2', turns: seqd }), false);
 });

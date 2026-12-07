@@ -11,8 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  appendSegment, archiveTask, coveredSeqs, readIndex, readSegments, rebuildIndex, segmentsFile,
+  anchorStillValid, appendSegment, archiveTask, coveredSeqs, readIndex, readSegments, rebuildIndex, segmentsFile, staleSegmentIds,
 } from '../../src/session/ledger.js';
+import { turnsWithSeq } from '../../src/session/capture.js';
 import { newId } from '../../src/core/ids.js';
 
 /** 固定时钟：index 的 builtAt 可预测，验证「内容不写 Date.now」 */
@@ -295,5 +296,123 @@ describe('ledger: 段文件是覆盖区间的唯一真相', () => {
       [[1, 4]], 'B 转录只被自己的段覆盖');
     assert.deepEqual(coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath: join(home, 'never.jsonl') }),
       [], '没锚过的转录 = 未覆盖');
+  });
+});
+
+describe('ledger: B9 转录改写后的锚有效性（generation / fromUuid / toUuid）', () => {
+  /** 当前转录的 turns（turnsWithSeq 形状）：seq 1 = u-1、seq 2 = u-2 */
+  const seqd = turnsWithSeq([
+    { role: 'user', text: '第一问', uuid: 'u-1' },
+    { role: 'assistant', text: '答一', uuid: 'u-2' },
+  ]);
+
+  test('coveredSeqs 不传新参数 → 行为完全一致（带 generation 的旧段也纳入覆盖）', async () => {
+    await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' },
+    });
+    assert.deepEqual(coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath }), [[1, 3]]);
+    assert.deepEqual(coveredSeqs({ memoHome: home, taskId: 'task-1' }), [[1, 3]]);
+  });
+
+  test('传 anchorGeneration 且不同代际 → 段不纳入覆盖；staleSegmentIds 含该段 id', async () => {
+    await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' },
+    });
+    const segId = readSegments({ memoHome: home, taskId: 'task-1' }).segments[0].id;
+    assert.deepEqual(
+      coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g2', anchorTurns: seqd }),
+      [], '不同代际 = 文件开头被改写，覆盖区间作废',
+    );
+    assert.deepEqual(
+      staleSegmentIds({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g2', anchorTurns: seqd }),
+      [segId],
+    );
+  });
+
+  test('同代际但 toUuid 对不上（或 toSeq-1 越界）→ 不纳入；staleSegmentIds 含它', async () => {
+    // toUuid 对不上：转录当前 seq 2 的 uuid 已不是 u-2（rewind 换了新发言）
+    await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-old' },
+    });
+    const segId = readSegments({ memoHome: home, taskId: 'task-1' }).segments[0].id;
+    assert.deepEqual(
+      coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [],
+    );
+    assert.deepEqual(
+      staleSegmentIds({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [segId],
+    );
+    // toSeq-1 越界：锚声称覆盖到 seq 9，但当前转录只有 2 条 turn
+    await append(3, 10, {
+      anchor: { path: anchorPath, fromSeq: 3, toSeq: 10, generation: 'g1', fromUuid: 'u-2', toUuid: 'u-9' },
+    });
+    assert.deepEqual(
+      coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [],
+    );
+    assert.deepEqual(
+      staleSegmentIds({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }).length,
+      2,
+    );
+  });
+
+  test('同代际且首、末 uuid 都对得上 → 纳入覆盖；staleSegmentIds 不含它', async () => {
+    await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' },
+    });
+    const segId = readSegments({ memoHome: home, taskId: 'task-1' }).segments[0].id;
+    assert.deepEqual(
+      coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [[1, 3]],
+    );
+    assert.deepEqual(
+      staleSegmentIds({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
+      [],
+    );
+    assert.equal(anchorStillValid(
+      { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' },
+      { generation: 'g1', turns: seqd },
+    ), true);
+  });
+
+  test('appendSegment 传 staleSegmentIds → 与失效旧段重叠的区间可追加；不传 / 传非数组照旧抛 E_ALREADY_CAPTURED', async () => {
+    const appended = await append(1, 3, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-old' },
+    });
+    const staleId = appended.segment.id;
+    // 不传 → 照旧抛
+    await assert.rejects(() => append(2, 5), (e) => e.code === 'E_ALREADY_CAPTURED');
+    // 传了但不合法（非数组）→ 照旧抛
+    await assert.rejects(
+      () => appendSegment({
+        memoHome: home, taskId: 'task-1',
+        segment: makeSegment(2, 5, { anchor: { path: anchorPath, fromSeq: 2, toSeq: 5, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' } }),
+        clock: fixedClock(),
+        staleSegmentIds: 'not-an-array',
+      }),
+      (e) => e.code === 'E_ALREADY_CAPTURED',
+    );
+    // 传失效段 id → 放行（转录被改写后新区间必然与旧段重叠）
+    const again = await appendSegment({
+      memoHome: home, taskId: 'task-1',
+      segment: makeSegment(1, 5, { anchor: { path: anchorPath, fromSeq: 1, toSeq: 5, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' } }),
+      clock: fixedClock(),
+      staleSegmentIds: [staleId],
+    });
+    assert.notEqual(again.segment.id, staleId, '旧段不删不改，新区间是新的一条段');
+    const all = readSegments({ memoHome: home, taskId: 'task-1' }).segments;
+    assert.equal(all.length, 2, '旧段保留在账本里');
+  });
+
+  test('段锚带 generation / fromUuid / toUuid 通过结构校验；不带也通过（老段形态不变）', async () => {
+    await append(1, 2, {
+      anchor: { path: anchorPath, fromSeq: 1, toSeq: 2, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-1' },
+    });
+    await append(2, 3);
+    const all = readSegments({ memoHome: home, taskId: 'task-1' }).segments;
+    assert.equal(all.length, 2, '两种锚形态都通过 appendSegment 的结构校验');
+    assert.equal(all[0].anchor.generation, 'g1');
+    assert.equal('generation' in all[1].anchor, false);
   });
 });

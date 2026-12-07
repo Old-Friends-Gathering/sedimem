@@ -45,7 +45,8 @@ const BASE_POLICY = {
 
 // ── 夹具：小型 protobuf 编码器（只覆盖本格式用到的线类型）────────────
 function pbVarint(n) {
-  let v = BigInt(n);
+  let v = typeof n === 'bigint' ? n : BigInt(n);
+  if (v < 0n) v += 1n << 64n; // protobuf 负整数 = 64 位二补码 varint（10 字节）
   const bytes = [];
   do {
     let b = Number(v & 0x7fn);
@@ -64,36 +65,41 @@ function pbMsg(field, inner) { return pbLenDelim(field, inner); }
 function pbInt(field, n) { return Buffer.concat([pbTag(field, 0), pbVarint(n)]); }
 
 /**
- * 合成一条 steps.step_payload（照任务书的字段号表）：
- *   公共：f1=step_type；f5(message).f1(message).f1=创建秒、f2=纳秒。
- *   14 用户消息：f19(message).f2=正文；为空退 f19.f3(message).f1。
+ * 合成一条 steps.step_payload（照任务书的字段号表，B9 对齐真实布局）：
+ *   公共：f1=step_type；f4=状态（varint，DONE=3）；f5(message)=元数据，其中 f5.f1(message).f1=创建秒、
+ *   f2=纳秒、f5.f3=来源（用户=4、系统=5）。
+ *   14 用户消息：f19(message).f2=正文，空则 f19.f1，再空则 f19.f3(message).f1。
  *   15 模型回复：f20(message).f1=正文；为空退 f20.f8。
- *   132 工具调用：f4(message).f1 id / f4.f2 名称 / f4.f3 参数 JSON（不成 turn）。
+ *   132 通用步：真实样本里工具调用在 f5.f4（id/名/参数 JSON）——不成 turn。
  */
-function stepPayload({ type, text, fallbackText, sec = TS_SEC, nano = 0 } = {}) {
+function stepPayload({ type, text, fallbackText, sec = TS_SEC, nano = 0, status, source, f1Text } = {}) {
   const timeMsg = pbMsg(1, Buffer.concat([pbInt(1, sec), pbInt(2, nano)]));
-  const parts = [pbInt(1, type), pbMsg(5, timeMsg)];
+  const meta = [timeMsg];
+  if (source !== undefined) meta.push(pbInt(3, source));
+  const parts = [pbInt(1, type)];
+  if (status !== undefined) parts.push(pbInt(4, status));
+  parts.push(pbMsg(5, Buffer.concat(meta)));
   if (type === 14) {
-    const inner = [pbStr(2, text ?? '')];
+    const inner = [];
+    if (f1Text !== undefined) inner.push(pbStr(1, f1Text));
+    inner.push(pbStr(2, text ?? ''));
     if (fallbackText !== undefined) inner.push(pbMsg(3, pbStr(1, fallbackText)));
     parts.push(pbMsg(19, Buffer.concat(inner)));
   } else if (type === 15) {
     const inner = [pbStr(1, text ?? '')];
     if (fallbackText !== undefined) inner.push(pbStr(8, fallbackText));
     parts.push(pbMsg(20, Buffer.concat(inner)));
-  } else if (type === 132) {
-    parts.push(pbMsg(4, Buffer.concat([pbStr(1, 'call-1'), pbStr(2, 'read_file'), pbStr(3, '{"path":"x.ts"}')])));
   }
   return Buffer.concat(parts);
 }
 
-/** 在临时目录建一个 steps 表库并插入合成步（idx 按 1 起升序）。 */
+/** 在临时目录建一个 steps 表库并插入合成步（idx 按 1 起升序；status 缺省 3=DONE，与已完成会话一致）。 */
 function createStepsDb(file, rows) {
   const db = new DatabaseSync(file);
   db.exec(`CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0,
     status integer NOT NULL DEFAULT 0, step_payload blob)`);
   const ins = db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)');
-  rows.forEach((r, i) => ins.run(i + 1, r.stepType, 1, r.payload));
+  rows.forEach((r, i) => ins.run(i + 1, r.stepType, r.status ?? 3, r.payload));
   db.close();
 }
 
@@ -239,6 +245,181 @@ test('readAgyConversation：全是未知 step_type 且无正文→E_AGY_FORMAT_U
   );
   assert.throws(() => readAgyConversation({}), (e) => e.code === 'E_INVALID_ARG');
   rmSync(dir, { recursive: true, force: true });
+});
+
+// ── 4b. B9：状态 / 来源 / 正文优先级 / seq / fail-loud 收紧 ─────────
+test('B9 agyStepToTurn：14 正文优先级 f2 > f1 > f3.f1（只有 f1 的步不再漏读）；传 idx 时 turn 带 seq=idx+1', () => {
+  // 只有 f1 有正文：真实样本里曾被漏读的形态
+  const onlyF1 = agyStepToTurn({
+    stepType: 14, payload: stepPayload({ type: 14, text: '', f1Text: '正文只在 f1 的用户步' }), idx: 5,
+  });
+  assert.equal(onlyF1.text, '正文只在 f1 的用户步');
+  assert.equal(onlyF1.seq, 6, 'seq = idx + 1（idx 为数据库主键，从 1 起）');
+  // f2 与 f1 同时存在 → 取 f2
+  const both = agyStepToTurn({
+    stepType: 14, payload: stepPayload({ type: 14, text: 'f2 的正文', f1Text: 'f1 的正文' }), idx: 0,
+  });
+  assert.equal(both.text, 'f2 的正文');
+  assert.equal(both.seq, 1);
+  // 不传 idx → 不加 seq 键（旧直调形态不变）
+  const noIdx = agyStepToTurn({ stepType: 14, payload: stepPayload({ type: 14, text: '没有 idx' }) });
+  assert.equal('seq' in noIdx, false);
+});
+
+test('B9 readAgyConversation：status 非 DONE（8=生成中）不成 turn 且 incompleteSteps=1；来源=5 系统步不成 turn 且 systemSteps=1；有其它正文步时不抛', () => {
+  const dir = tmpDir('b9-status');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 14, status: 8, payload: stepPayload({ type: 14, text: '还在生成中，不该成 turn' }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '已完成的提问' }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '系统注入的伪用户步', source: 5 }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.deepEqual(tx.turns.map((t) => [t.seq, t.role, t.text]), [[3, 'user', '已完成的提问']]);
+  assert.equal(tx.incompleteSteps, 1);
+  assert.equal(tx.systemSteps, 1);
+  assert.deepEqual(tx.unknownTypes, []);
+  assert.equal(tx.events, 3);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B9 同一 idx：生成中（无正文）→ 宿主原地 UPDATE 成 DONE 且补全正文 → 第二次读出该 turn，seq 前后一致', () => {
+  const dir = tmpDir('b9-update');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 14, status: 8, payload: stepPayload({ type: 14, text: '' }) },
+    { stepType: 15, payload: stepPayload({ type: 15, text: '回答先到一步' }) },
+  ]);
+  const first = readAgyConversation({ file });
+  assert.deepEqual(first.turns.map((t) => t.seq), [3], '第一次只有 idx2 的 assistant turn（seq=idx+1）');
+  assert.equal(first.incompleteSteps, 1);
+  // 宿主对同一 idx 原地 UPDATE（UPDATE steps SET step_type=?, status=?, …, step_payload=? WHERE idx=?）
+  const db = new DatabaseSync(file);
+  db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = 1')
+    .run(stepPayload({ type: 14, text: 'UPDATE 补全后的提问' }));
+  db.close();
+  const second = readAgyConversation({ file });
+  assert.deepEqual(second.turns.map((t) => [t.seq, t.role, t.text]), [
+    [2, 'user', 'UPDATE 补全后的提问'],
+    [3, 'assistant', '回答先到一步'],
+  ], '第二次解出该 turn；assistant 的 seq 在两次读取之间保持 3（由 idx 决定，不漂移）');
+  assert.equal(second.incompleteSteps, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B9 fail-loud 收紧：DONE 的 14/15 步载荷可解但正文字段全空（正文迁到别的字段号）→ E_AGY_FORMAT_UNSUPPORTED', () => {
+  const dir = tmpDir('b9-drift');
+  const file = path.join(dir, `${SID}.db`);
+  // 有 skippedSteps（132 被识别）→ 触发的是新条件 B：已知正文步一条正文都没解出来
+  createStepsDb(file, [
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '' }) },
+    { stepType: 15, payload: stepPayload({ type: 15, text: '' }) },
+  ]);
+  assert.throws(() => readAgyConversation({ file }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B9 unknownTypes：全是工具步（132）与未知类型 → 不抛、turns 0、unknownTypes 升序去重', () => {
+  const dir = tmpDir('b9-unknown');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 9, payload: stepPayload({ type: 9 }) },
+    { stepType: 132, payload: stepPayload({ type: 132 }) },
+    { stepType: 9, payload: stepPayload({ type: 9 }) },
+    { stepType: 7, payload: stepPayload({ type: 7 }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.deepEqual(tx.turns, []);
+  assert.deepEqual(tx.skippedSteps, { 9: 2, 132: 1, 7: 1 });
+  assert.deepEqual(tx.unknownTypes, [7, 9, 132], '去重 + 升序');
+  assert.equal(tx.incompleteSteps, 0);
+  assert.equal(tx.systemSteps, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B9 秒数为负 varint（64 位二补码 10 字节）→ turn 保留、ts undefined、badPayloads 不增加', () => {
+  const dir = tmpDir('b9-negts');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 14, payload: stepPayload({ type: 14, text: '时间坏了但正文还在', sec: -1 }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.equal(tx.turns.length, 1, '坏时间不丢正文');
+  assert.equal(tx.turns[0].ts, undefined);
+  assert.equal(tx.turns[0].seq, 2);
+  assert.equal(tx.badPayloads, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('B9 非 SQLite 文件 → E_TRANSCRIPT_UNAVAILABLE（不是格式错误），底层错误挂在 .cause', () => {
+  const dir = tmpDir('b9-notdb');
+  const file = path.join(dir, 'not-a-db.db');
+  writeFileSync(file, '这绝不是 SQLite 库文件，只是一段普通文本。\n'.repeat(4));
+  assert.throws(
+    () => readAgyConversation({ file }),
+    (e) => {
+      assert.equal(e.code, 'E_TRANSCRIPT_UNAVAILABLE', '打不开不得误报成格式不支持');
+      assert.ok(e.cause, '底层错误要挂在 .cause 上');
+      return true;
+    },
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── 6e. B9：findLatestAgyConversation 的窗口上界 / id 校验 / %23 URI / 0 字节库 ──
+test('B9 findLatestAgyConversation：9999 年不选（窗口上界）；../escape 的 id 跳过；%23 编码 URI 命中；0 字节 .db 不选', () => {
+  const home = tmpDir('b9-latest');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(home, 'conversation_summaries.db');
+  const now = Date.parse('2026-12-07T12:00:00.000Z');
+  // 四行各一个独立 cwd，互不串扰
+  createSummariesDb(summariesDb, [
+    { id: '99999999-9999-4999-8999-999999999999', time: '9999-12-31 23:59:59+00:00', uris: JSON.stringify(['file:///tmp/b9-forever']) },
+    { id: '../escape', time: '2026-12-07T11:00:00Z', uris: JSON.stringify(['file:///tmp/b9-escape']) },
+    { id: 'aaaa1111-1111-4111-8111-111111111111', time: '2026-12-07T11:30:00Z', uris: JSON.stringify(['file:///tmp/b9-hash%23x']) },
+    { id: 'bbbb2222-2222-4222-8222-222222222222', time: '2026-12-07T11:45:00Z', uris: JSON.stringify(['file:///tmp/b9-empty-db']) },
+  ]);
+  // 命中行给真库；0 字节行写空文件
+  createStepsDb(path.join(convRoot, 'aaaa1111-1111-4111-8111-111111111111.db'), [
+    { stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) },
+  ]);
+  writeFileSync(path.join(convRoot, 'bbbb2222-2222-4222-8222-222222222222.db'), '');
+  const q = (cwd) => findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd, now });
+  assert.equal(q('/tmp/b9-forever'), null, 'last_modified_time 在窗口上界之外（9999 年）→ 不选');
+  assert.equal(q('/tmp/b9-escape'), null, 'conversation_id 非 uuid 形态（../escape）→ 跳过该行，绝不越出根');
+  assert.equal(
+    q('/tmp/b9-hash#x'),
+    path.join(convRoot, 'aaaa1111-1111-4111-8111-111111111111.db'),
+    'raw === encodeURI(want) 命中（宿主把 # 编成 %23，decodeURI 不会还原它）',
+  );
+  assert.equal(q('/tmp/b9-empty-db'), null, '选中行对应的 .db 为 0 字节 → 不选');
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 7b. B9：captureTask(sourceKind=agy) 的 source 透出新计数字段 ──
+test('B9 captureTask(sourceKind=agy)：source 透出 badPayloads / incompleteSteps / unknownTypes', async () => {
+  const home = tmpDir('b9-cap');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const dbFile = path.join(convRoot, `${SID}.db`);
+  createStepsDb(dbFile, [
+    { stepType: 14, status: 8, payload: stepPayload({ type: 14, text: '' }) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '完成的提问' }) },
+    { stepType: 3, payload: stepPayload({ type: 3 }) },
+    { stepType: 15, payload: Buffer.from([0xff, 0x00, 0xff]) },
+  ]);
+  const dry = await captureTask({
+    memoHome: home, taskId: 'task-b9-agy-src', cwd: CWD,
+    sourceKind: 'agy', agyFile: dbFile, sessionId: SID, mode: 'rules', dryRun: true,
+  });
+  assert.equal(dry.segments.length, 1);
+  const src = dry.segments[0].source;
+  assert.equal(src.incompleteSteps, 1);
+  assert.deepEqual(src.unknownTypes, [3]);
+  assert.equal(src.badPayloads, 1);
+  rmSync(home, { recursive: true, force: true });
 });
 
 // ── 5. findAgyConversationById ─────────────────────────────────────
@@ -597,6 +778,9 @@ test('postToolAutoCapture：无 env 会话 id 且 Codex/Claude 均空 → Antigr
       codexRoot: path.join(home, 'codex'),
       claudeRoot: path.join(home, 'claude'),
       agyRoot, agySummariesDb: path.join(home, 'conversation_summaries.db'),
+      // B9 起 findLatestAgyConversation 的窗口有上界（now+1h），clock 桩只服务 captureTask 的
+      // id 生成；扫描 summaries 必须传真实 now，否则 2026 年的 last_modified_time 落在窗外。
+      now: Date.now(),
       policy: BASE_POLICY, clock: { nowMs: () => 1_000_000 }, captureTaskImpl,
       env: {},
     },
