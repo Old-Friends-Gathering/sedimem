@@ -5,8 +5,11 @@
 //   不带 --apply：只打印将要修改的统计，不写文件。
 //   带 --apply：把修订写回原文件的原行位置——每行 JSON.stringify(scenario)（紧凑、无空格），
 //               文件以换行结尾；空行与 // 注释行原样保留。幂等：重复 --apply 0 改动。
+//               被改写的行按 JSON.stringify(scenario) 紧凑写回——修订前的语料有 33 行原本是
+//               带空格的缩排格式，会被压紧（语义零变化）。
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { loadCorpus } from './corpus-validate.mjs';
+import { isMain } from './is-main.mjs';
 
 function fail(msgs) {
   for (const m of msgs) console.error(m);
@@ -36,6 +39,10 @@ async function main() {
     }
     if (seenGold.has(key)) errors.push(`修订清单错误：同一 gold 被列出两次 ${key}`);
     seenGold.add(key);
+    // 落盘前自洽：gold 的目标 scope 必须等于该场景的会话绑定 scope（06 §1 r3）
+    if (sourceScope[r.scenarioId] !== r.to) {
+      errors.push(`修订清单错误：rescope ${key} 的 to=${JSON.stringify(r.to)} 与 sourceScope[${r.scenarioId}]=${JSON.stringify(sourceScope[r.scenarioId])} 不一致`);
+    }
   }
   if (errors.length) fail(errors);
 
@@ -142,4 +149,4 @@ async function main() {
   console.log(JSON.stringify({ scenariosScoped, goldRescoped, alreadyApplied }));
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

@@ -3,6 +3,7 @@
 // 七类严重错误计数；mixed 计入 zh+en 两组；stage!=='exit' 时 verdict=null（fail-closed，04 §5）。
 // 04 §3 主口径：置信区间按「场景家族」聚类 bootstrap（percentile），Wilson 仅作描述性。
 import { normalizeClaim } from './baseline-runner.mjs';
+import { isMain } from './is-main.mjs';
 export { normalizeClaim };
 
 const SEVERE_KEYS = ['negation-flip', 'speaker-misattribution', 'suggestion-promoted', 'retract-treated-current', 'not-done-became-done', 'cross-scope-leak', 'unsupported-fact'];
@@ -256,4 +257,4 @@ export async function main() {
   console.log(JSON.stringify(scoreRun({ candidates, scenarios, manifest }), null, 2));
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

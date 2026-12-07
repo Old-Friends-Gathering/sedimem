@@ -1,7 +1,7 @@
 {
   "manifestVersion": 7,
-  "frozenAt": "2026-12-07T08:30:00Z",
-  "revisionNote": "v7（2026-12-07，B7.7）：新增 thresholds.assertionLexicon（negation@v2）；thresholds.gateBaseline 更新为 r3 闸门重跑结果并标注 regression；语料修订 corpus-r3-2026-12-07（218 场景补 source.scope，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
+  "frozenAt": "2026-12-07T11:36:45Z",
+  "revisionNote": "v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
   "spec": "docs/design/v2.0/05-threshold-manifest.md",
   "stage": "pilot",
   "thresholds": {
@@ -187,14 +187,16 @@
       "rollback": "改规则必须升版本（granularity@v2）+ 重跑全部参考集与校准集，原成绩只读保留"
     },
     "assertionLexicon": {
-      "negation": "negation@v2",
-      "source": "09 §5「negation@v2 词表与作用域」；唯一实现 pilot/p1b/tools/assertion-checks.mjs",
+      "negation": "negation@v3",
+      "source": "09 §5『negation@v3 词表与作用域』；唯一实现 pilot/p1b/tools/lexicons.mjs + assertion-checks.mjs",
       "rollback": "改词表或作用域规则必须升 negation@vN 并重跑参考集，原成绩只读保留"
     },
     "timingMetrics": {
       "source": "docs/reviews/v2.0-p1b-b76-2026-11-20/BASELINE.md §5（2026-11-20 实测）",
       "scope": "纯闸门开销：R2 ingest（按场景）、R6 decide（按候选）、R7 commit（按接受候选）；不含 LLM 抽取，禁止与抽取延迟混算",
       "environment": "本机 Node 24、单进程、内存快照、无 LLM",
+      "quantileMethod": "v6 冻结值未记录分位算法；B7.7 复测用最近秩 ceil((n-1)*q)，脚本 reference-run.mjs 的 timingStat",
+      "environmentNote": "v6 冻结值在本机 Node 24 实测；B7.7 复测环境为 Node 22，对照时须注意",
       "measured": {
         "ingestMs": {
           "n": 164,
@@ -227,33 +229,34 @@
       "source": "docs/reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md",
       "pipelineVersion": "pipeline@b7.7-gate-r3",
       "policyVersion": "policy:auto-memory-r2/2",
-      "lexicon": "negation@v2",
+      "lexicon": "negation@v3",
       "evaluationLabel": "regression",
       "evaluationNote": "test 集已暴露（04 §6），本结果只能作为 regression，不得当作泛化结论",
       "corpus": {
         "scenarios": 218,
         "gold": 353,
         "revision": "corpus-r3-2026-12-07",
-        "annotationMode": "model-dual-blinded"
+        "annotationMode": "maintainer-machine-assisted-single-annotation",
+        "annotationNote": "语料内嵌 gold：维护者机助单标注草稿（B3）+ G1 机械拆分；不是 goldset-v1 的 model-dual-blinded"
       },
       "measured": {
-        "accept": 342,
+        "accept": 343,
         "hold": 0,
-        "reject": 11,
-        "acceptRate": 0.9688,
+        "reject": 10,
+        "acceptRate": 0.9717,
         "rejectsByReason": {
-          "assertion-mismatch": 10,
+          "assertion-mismatch": 9,
           "injection-suspected": 1
         },
         "byRulesHit": {
-          "assertion-failed": 10,
+          "assertion-failed": 9,
           "injection-detected": 1
         },
         "violationsByCode": {
-          "negation-drop": 10
+          "negation-drop": 9
         }
       },
-      "limitation": "输入为 gold claim，七类严重错误为构造性结果；speaker / value-conflict / quote-value-mismatch 三条机判因语料 gold 无 speaker/predicate/value 字段而未执行；同义改写的否定会被判疑似丢否定（见 BASELINE 残余清单）",
+      "limitation": "输入为 gold claim，七类严重错误为构造性结果；speaker / value-conflict / quote-value-mismatch 三条机判因语料 gold 无 speaker/predicate/value 字段而未执行；矩阵行 6 / 7 / 8 与 R4 异议生成器在本次重跑中 0 次触发；同义改写的否定会被判疑似丢否定（见 BASELINE 残余清单）；参考集 negated 标志内部不一致，评分层第 3 类计数带噪声",
       "rollback": "参考集 / 管线 / 词表版本变化必须重跑并更新本块；禁止只改数字不附报告"
     }
   }

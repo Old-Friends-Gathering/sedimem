@@ -9,6 +9,7 @@
 
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { isMain } from './is-main.mjs';
 
 /** 字符二元组 Dice 系数（0..1）；空串对定义为 0。中英混排都按码点切。 */
 export function diceBigram(a, b) {
@@ -187,4 +188,4 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

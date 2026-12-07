@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { isAtomic, splitHints } from './granularity-check.mjs';
+import { isMain } from './is-main.mjs';
 
 export const TYPE_CLOSED_SET = ['fact', 'decision', 'preference', 'gotcha', 'task-state', 'hypothesis'];
 export const SPEECH_ACT_SET = ['state', 'suggest', 'agree', 'decide', 'complete', 'retract'];
@@ -289,4 +290,4 @@ export async function main() {
   if (errs.length || quotaFails.length) process.exit(1);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

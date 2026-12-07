@@ -3,6 +3,7 @@
 // 边界：只做规则判定与校准集校验；不评分、不改参考集、不写真相层。
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { isMain } from './is-main.mjs';
 
 export const RULESET_VERSION = 'granularity@v2';
 
@@ -289,6 +290,6 @@ async function main() {
   console.log(`✅ 粒度校准集 ${records.length} 条全部通过（规则集 ${RULESET_VERSION}）`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   await main();
 }

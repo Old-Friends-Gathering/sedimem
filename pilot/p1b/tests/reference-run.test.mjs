@@ -134,7 +134,7 @@ test('R6-9 --timing：报告含 ingest/decide/commit 统计（n>=1 且数值非�
 
 // —— A6 新增：报告口径 / 行级归因 / 汇总计数 / timingStat / CLI 参数守护 ——
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -218,4 +218,21 @@ test('R6-14 未知选项报错退出，--scenarios 与 --only 等价', () => {
   };
   assert.equal(readScenarioCount('--scenarios'), 1);
   assert.equal(readScenarioCount('--only'), 1);
+});
+
+test('R6-15 经符号链接目录调用时入口仍然执行（不得静默 exit 0）', { skip: process.platform === 'win32' ? 'Windows 上符号链接需要特权' : false }, () => {
+  // 与 pilot/p1a 的入口判断同一缺陷：argv[1] 是符号链接路径而 import.meta.url 是真实路径时，
+  // 旧的字符串比较不成立 → main() 不执行且 exit 0（校验 / 重跑「静默通过」）
+  const real = mkdtempSync(join(tmpdir(), 'a7-real-'));
+  const link = join(tmpdir(), `a7-link-${process.pid}`);
+  symlinkSync(real, link, 'dir');
+  const outDir = join(real, 'out');
+  // 工具本身在仓库里，经「符号链接目录/…」的路径调用：
+  const toolReal = fileURLToPath(new URL('../tools/reference-run.mjs', import.meta.url));
+  const toolViaLink = join(link, 'tool.mjs');
+  symlinkSync(toolReal, toolViaLink, 'file');
+  const rr = spawnSync(process.execPath, [toolViaLink, '--corpus', CORPUS, '--out', outDir], { encoding: 'utf8' });
+  assert.equal(rr.status, 0, `stderr=${rr.stderr}`);
+  assert.ok(rr.stdout.includes('参考集重跑完成'), `stdout=${rr.stdout.slice(0, 200)}`);
+  assert.ok(readdirSync(outDir).length === 1, '经符号链接调用也必须真正写出报告');
 });

@@ -1,4 +1,5 @@
 // B2 复核骨架：只读 list/show；accept/reject 为 P1b 桩（完整复核流程属 P1b，计划 §8）。
+import { isMain } from './is-main.mjs';
 export function listCandidates(cands, { status, scope } = {}) {
   return cands.filter((c) => (!status || c.status === status) && (!scope || c.scope === scope));
 }
@@ -33,4 +34,4 @@ export async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

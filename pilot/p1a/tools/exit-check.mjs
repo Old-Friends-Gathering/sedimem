@@ -7,6 +7,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { validateCorpus } from './corpus-validate.mjs';
 import { validateSplit } from './split-corpus.mjs';
+import { isMain } from './is-main.mjs';
 
 /** 解析冻结核验表：| 序号 | 名称 | 规格 | 证据 | 状态 | → {id, frozen} */
 export function parseFrozenTable(readmeText) {
@@ -174,4 +175,4 @@ function main() {
   process.exit(result.ok ? 0 : 1);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (isMain(import.meta.url)) main();

@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { createPipeline, POLICY_VERSION } from './pipeline.mjs';
 import { NEGATION_LEXICON_VERSION } from './assertion-checks.mjs';
 import { createSnapshotStore } from './evidence.mjs';
+import { isMain } from '../../p1a/tools/is-main.mjs';
 
 const PIPELINE_VERSION = 'pipeline@b7.7-gate-r3';
 
@@ -261,7 +262,7 @@ function parseArgs(argv) {
   return out;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   const args = parseArgs(process.argv);
   const scenarios = loadCorpus(args.corpus);
   const report = runReference(scenarios, { only: args.only, timing: args.timing });

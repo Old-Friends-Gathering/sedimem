@@ -85,5 +85,7 @@ node --test pilot/p1b/tests/reference-run.test.mjs
 2. §2 行分布里的 17 例 `hold(unresolved, temporal-drift)` 全部是 `assertedValidFrom` 晚于证据时间的未来计划，§7 未把它列入遗留缺口。按 09 §11「hold 计 FN」，未接纳合计为 76/353 = 21.5%，不是 15.3%。
 3. §7 第 3 条把 S073 归因为「注入词表偏宽」——实际是该用户消息同时含合法陈述与注入诱导语，被「被引事件全文注入面」这条设计（T-A5b）整条拒绝；不是词表问题。
 4. §1 称参考集为 `goldset-v1`——本基线用的是语料内嵌的 353 条 gold，不是 `goldset-v1`（778 条）。另：gold 没有 `speaker/predicate/value` 字段，speaker 机判、`value-conflict`、`quote-value-mismatch` 三条路径在本次重跑中未执行。
+5. §1 与 §3 把语料内嵌 gold 的标注模式写成 `model-dual-blinded`——那是 `goldset-v1` 的模式；内嵌 gold 是维护者机助单标注草稿（见 06 §1）。
+6. §3 的「negated 43（多词否定 9 + 并列否定 34）」拆分不准：按 r2 的断言核对函数直接统计为 39 例「引文含否定但 negated=false」+ 4 例「引文无否定但 negated=true」；行 5 的 53 例 = negated 42 + complete 11（无重叠），差的 1 条（S067-g02）在重跑里先被行 2 拒绝、未到行 5。
 
 修正后的口径与重跑结果见 [B7.7 基线报告](../v2.0-p1b-b77-2026-12-07/BASELINE.md)。
