@@ -7,8 +7,9 @@
 #   bash configs/claude-mcp.sh --local    # 仅注册到当前项目
 #   bash configs/claude-mcp.sh --remove   # 移除
 #   bash configs/claude-mcp.sh --help     # 本说明
-# 只认上面四个参数；其它一律打印用法、退出 2、不调用任何 claude mcp add（fail-closed，
-# 防止拼错的参数落到默认分支真的去注册）。
+# 只认上面四个参数，且一次只给一个；参数多于一个或未知参数一律打印用法、退出 2、
+# 不调用任何 claude mcp add / claude mcp remove（fail-closed，防止拼错或多带的参数
+# 落到默认分支真的去注册 / 去移除）。
 #
 # 需要：claude CLI + Node ≥ 22.15（与 package.json 的 engines 一致）。Node 默认取 PATH 里的 node，
 # 也可显式指定：MEMO_NODE=/abs/path/to/node bash configs/claude-mcp.sh
@@ -34,9 +35,16 @@ usage() {
   --local    仅注册到当前项目
   --remove   移除（claude mcp remove memo）
   --help     本说明
-只认这四个参数；其它一律打印用法、退出 2、不注册。
+只认这四个参数（一次只给一个）；参数多于一个或未知参数一律打印用法、退出 2、不注册。
 EOF
 }
+
+# 参数个数 > 1 一律 fail-closed（B13）：`--local --remove`、`'' --remove` 这类多余参数
+# 不允许落到下面 case 的第一个参数分支真的去注册 / 移除。
+if [ "$#" -gt 1 ]; then
+  usage
+  exit 2
+fi
 
 case "${1:-}" in
   --help)

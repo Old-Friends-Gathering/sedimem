@@ -16,7 +16,7 @@
 #   - 注册经仓库根入口脚本 /bin/sh <repo>/scripts/sedimem-run.sh mcp——入口脚本按
 #     versions/CURRENT 解析当前版本（写死版本目录只适用于冻结版本；写死路径的注册在
 #     发新版后仍跑冻结代码，实测教训）。
-#   - MEMO_NODE = 当前 DSH 进程的 node 可执行文件（DSH 内置 runtime，≥22）：
+#   - MEMO_NODE = 当前 DSH 进程的 node 可执行文件（DSH 内置 runtime，≥22.15）：
 #     入口脚本启动 server 时会重新找 node，DSH 子进程的 PATH 里未必有 node，
 #     所以显式把 DSH 的 node 传过去。
 #   - MEMO_HOME = $HOME/.memo（stdio 子进程不继承 shell 的 ~ 展开，所以显式给绝对路径）

@@ -13,14 +13,18 @@
 # 已安装但没有 listCommand 可自动确认（如 cursor-agent）。
 #
 # 「已配置」的判定口径（listCommand 与 configGlobs 两个分支同一条）：memo / configNeedle 作
-# 「独立名字」出现——前后都不是 [A-Za-z0-9_./-]；configGlobs 分支还要求出现在**非注释行**
-# （模板文件自带的说明注释不应让体检误报「已配置」）。
+# 「独立名字」出现——前后都不是 [A-Za-z0-9_./-]；configGlobs 分支还要求出现在**去注释行**上：
+# 先滤掉整行注释，再把行尾 ` #…`（含 # 起的余文）去掉后才匹配——`x: y # memo` 这类行尾注释
+# 不应让体检误报「已配置」。
 #
-# 两点如实说明（本脚本自身的边界）：
+# 三点如实说明（本脚本自身的边界）：
 #   - 防挂死包装依赖 timeout / coreutils 的 gtimeout；本机两者都没有时该包装不生效
 #     （列表命令以 </dev/null 执行，误进交互界面时会立刻 EOF 退出而不是挂住）。
 #   - `claude mcp list` 这类列表命令会做健康检查并拉起已注册的 server——这和平常启动
 #     该客户端等价。本脚本不注册、不修改任何客户端配置。
+#   - 协议自检默认用临时 MEMO_HOME；**预设了 MEMO_HOME** 时会以该库起一个真实 server
+#     （server 启动即跑一轮 watcher tick，可能向该库 open 任务的账本捕获）——要完全无副作用
+#     就不要预设 MEMO_HOME 来跑本脚本。
 #
 # 配置事实源是 configs/clients.json（本脚本不硬编码客户端清单）。
 # 官方三步验证（写→召回→作答）继续由 configs/verify-three-clients.sh 承担，两脚本互补。
@@ -40,6 +44,9 @@ NODE=${NODE:-$(command -v node || true)}
 [ -x "${NODE:-}" ] || { echo "找不到 node（需 ≥22.15）；可用 NODE=/abs/path/to/node 显式指定" >&2; exit 1; }
 [ -f "${SERVER}" ] || { echo "找不到 ${SERVER}（请在版本目录完整检出后运行）" >&2; exit 1; }
 [ -f "${CLIENTS_JSON}" ] || { echo "找不到 ${CLIENTS_JSON}" >&2; exit 1; }
+# HOME 必须设置（B13）：expand_tilde 要用它展开 configPath / configGlobs 里的 ~；未设置时
+# bash 只在展开瞬间报 unbound variable、体检照常往下走并可能打出误导性的结论——明确报错退出 1。
+[ -n "${HOME:-}" ] || { echo "HOME 未设置，无法展开配置路径里的 ~；拒绝继续" >&2; exit 1; }
 
 # 参数：只认 --strict 与 --help；未知参数报错退出 2（拼错的门禁等于没跑，fail-loud）
 STRICT=0
@@ -188,8 +195,8 @@ while IFS=$'\x1f' read -r id label bins listcmd configpath note vlevel detectdir
       # shellcheck disable=SC2086  # 故意不带引号：让 glob 展开（无匹配时保持字面量，-f 兜底跳过）
       for f in $p; do
         [ -f "$f" ] || continue
-        # 先滤掉整行注释再按独立名字匹配
-        if grep -v '^[[:space:]]*#' "$f" 2>/dev/null | grep -Eq "$nre"; then configured="yes"; break 2; fi
+        # 先滤掉整行注释，再去掉行尾注释（x: y # memo 的 # 起余文不算已配置），再按独立名字匹配
+        if grep -v '^[[:space:]]*#' "$f" 2>/dev/null | sed 's/#.*//' | grep -Eq "$nre"; then configured="yes"; break 2; fi
       done
     done
     if [ "$configured" = "yes" ]; then

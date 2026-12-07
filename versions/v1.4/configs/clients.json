@@ -30,7 +30,7 @@
       "configPath": "claude mcp add --scope user memo --env MEMO_HOME=<home>/.memo --env MEMO_NODE=<node 绝对路径> -- /bin/sh <repo>/scripts/sedimem-run.sh mcp",
       "listCommand": ["claude", "mcp", "list"], "verified": true, "verifiedLevel": "registered" },
     { "id": "agy", "label": "Antigravity CLI（Gemini）", "binary": ["agy"], "capture": true, "configFile": "agy-mcp.sh",
-      "configPath": "agy mcp add --env MEMO_HOME=<home>/.memo memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp",
+      "configPath": "agy mcp add --env MEMO_HOME=<home>/.memo --env MEMO_NODE=<node 绝对路径> memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp",
       "listCommand": ["agy", "mcp", "list"], "verified": false, "verifiedLevel": "help-only",
       "note": "命令形态取自 agy 1.5.23 的 `agy mcp add --help` 并已带桩实跑；本机尚未实际注册" },
     { "id": "gemini-cli", "label": "Gemini CLI", "binary": ["gemini"], "capture": false, "configFile": "gemini-settings.snippet.json",

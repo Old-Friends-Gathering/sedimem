@@ -147,6 +147,10 @@ export function expandSegment({memoHome, taskId, segmentId, toFile, sessionsRoot
   取 turn，拼成 `[seq] role: text` 行文本。
 - Claude 段（锚带 generation/fromUuid/toUuid）还原前先 `anchorStillValid` 判定；转录被宿主 compact /
   rewind 改写后锚失效 → 抛 `E_TRANSCRIPT_REWRITTEN`，绝不静默返回错位内容。
+- 影响面（B10 序号口径，如实声明）：展开文本行首的 `[N]` 是**捕获序号**（与 planSegments / coveredSeqs
+  同一口径），不是转录记录自带的事件 seq——本分支之前生成的 DSH 段**无需迁移**（锚只存 fromSeq/toSeq，
+  展开时按当前口径重取）；main 上展开曾按事件 seq 取号，`turn/start` 这类非消息事件占号，同一段会
+  展开出错位的两三行。
 
 ## 7. 错误码
 

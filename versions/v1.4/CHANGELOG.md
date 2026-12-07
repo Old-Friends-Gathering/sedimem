@@ -14,9 +14,9 @@
   实测口径如实标注：**DSH / Codex / Claude Code 三家已实测；Antigravity 为实验性支持**——格式逆向自
   单机 agy 1.5.23、样本有限；自动登记依赖的 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；格式变化
   显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，新版本下的格式尚未验证。
-- **来源解析与 cwd 兜底（B7，B10 第二轮修订）**：`detectHarnessEnv` 在多个宿主同时命中时沿进程祖先链
-  消歧（只认祖先进程的可执行名与命令串里的裸宿主名，最近的命中宿主胜出；嵌套宿主正反两个方向的 env
-  签名相同，只有祖先链能分出方向）——消不了就返回 `ambiguous-harness`：不登记、不捕获（fail-closed），
+- **来源解析与 cwd 兜底（B7 引入；宿主判定规则后被 B12 重写，现行规则见下「宿主判定改由最近的
+  非包装祖先进程决定」条）**：`detectHarnessEnv` 在多个宿主同时命中时沿进程祖先链消歧——消不了就
+  返回 `ambiguous-harness`：不登记、不捕获（fail-closed），
   嵌套宿主不会把外层会话的转录灌进内层账本；无会话 id 时的 cwd 兜底只做「一次性、最近」，候选转录的 mtime
   必须落在新策略键 `session.ledger.autoCapture.cwdFallbackMaxAgeMs`（默认 90000，即 90 秒）与
   `now + 1 小时`（防时钟回拨）之间，且**管全部没有会话 id 的路径**（挂车 / 周期扫描 / 收官捕获一视同仁；
@@ -25,7 +25,8 @@
   直接走 `captureTask`，不经过 `maybeAutoCapture`，不受该时限约束。
 - **Claude Code 读取器对齐宿主（B8）**：配置根目录 = `CLAUDE_CONFIG_DIR`（空串视为未设置）`?? ~/.claude`
   再 NFC 规范化；给了会话 id 却找不到转录抛 `E_TRANSCRIPT_UNAVAILABLE`，不再退「同 cwd 最新」；
-  cwd slug 超 200 字符（宿主目录名带哈希后缀）时扫描各项目目录按转录首行 `cwd` 匹配；user 行按宿主
+  cwd slug 超 200 字符（宿主目录名带哈希后缀）时扫描各项目目录、按转录**头部第一条带 `cwd` 的记录**
+  匹配（B10 已改实现：首行常是宿主的 summary 标题行、没有 `cwd`，只读首行会永远匹配不上）；user 行按宿主
   自身判据过滤宿主注入（小写标签开头 / `[Request interrupted…]` / `isCompactSummary`；已知局限：
   用户自己写出成对 `<system-reminder>` 同样被处理）；`readClaudeSession` 返回 `generation`。
 - **账本对转录改写的防御 + expand 按来源还原（B9）**：Claude 段锚新增可选 `generation` / `fromUuid` /
@@ -36,7 +37,7 @@
   用户/模型正文步（其余计入 `skippedSteps`）、状态非完成与系统来源步跳过。
 - **适配器第二轮修订（B10，独立审核 R2-B1）**：
   - **宿主判定与收官捕获**：env 二义时沿进程祖先链消歧（`hostAncestry()` / `harnessMatchesProcess`，
-    只认可执行名与裸宿主名，包装进程命令行里的宿主名路径片段不误认）；`memory_session_close` 的收官
+    B10 当时只认可执行名与裸宿主名；该口径后被 B12 重写为「最近的非包装祖先」，见下）；`memory_session_close` 的收官
     捕获改用同一套宿主判定（不再只认 `DSH_SESSION_ID`），歧义时不捕获（`ran:false, reason:
     'ambiguous-harness'`）；env 值为空白串或 `0 / false / no / off` 视为未设置。
   - **cwd 兜底时限扩到全部无会话 id 的路径**（挂车 / 周期扫描 / 收官捕获一视同仁，收官不再豁免）并加
@@ -53,6 +54,20 @@
     状态 / 来源枚举取值越界抛 `E_AGY_FORMAT_UNSUPPORTED`；取值都在枚举内但全部步非完成时返回 0 段不抛、
     `captureTask` 带 `sourceStats` 来源统计。
   - 测试补齐审核指出的 5 处空落地，B10 共新增 25 条用例。
+- **宿主判定改由最近的非包装祖先进程决定（B12，终审 R3-B1 修订）**：真实的 DSH 宿主不把 `DSH_*`
+  传给 MCP server、Codex 没有任何 env 标记，「外层 Claude 的 Bash 里起内层 DSH / Codex」时内层
+  server 的 env 只有外层泄漏的标记——旧规则按 env 单命中直接判给外层。现在宿主由 `hostAncestry()`
+  沿父进程链找到的**最近的非包装祖先**决定：shell（`sh / bash / zsh / dash / env / exec / command /
+  sudo / nohup / open`）一律视为包装进程跳过，即使命令串里出现宿主名（删掉「前 6 个 token 裸宿主名」
+  规则）；第一个非包装祖先是已注册宿主（可执行名 `dsh / claude / codex / agy / antigravity` 或 DSH
+  桌面版 App 路径）即为当前宿主，新导出 `classifyAncestorLine`。**env 只在两种情况下被采信**：给祖先链
+  认出的宿主补会话 id；或祖先链完全没有宿主信息时单独采信（多宿主命中判 `ambiguous-harness`）。
+  第一个非包装祖先是未知启动器（MCP 代理 / 聚合器）而链上更远处有宿主时同样判 `ambiguous-harness`
+  （fail-closed，不登记不捕获；可用 `memo session bind` 显式绑定）。测试与排障可设
+  `MEMO_HOST_ANCESTRY`（JSON 数组）覆盖祖先链，与宿主会话 env 同一信任级别。**cwd 兜底按宿主限定**：
+  周期扫描与收官捕获无会话 id 时只在已判出宿主的转录里找（`maybeAutoCapture` 新入参 `harnessKind`，
+  三处共用 `scanHostCwdTranscript`）；**墓碑失败带出**：失效段打墓碑失败不再静默，随 `captureTask` /
+  `maybeAutoCapture` 成功返回值 `staleTombstoneErrors` 带出，watcher 打含段 id 与错误码的日志。
 - **任意 stdio MCP 客户端接入模板**：新增 `configs/clients.json`（机读事实源：配置文件 / 验证命令 /
   核实等级，`verified` 只标本机实测、`verifiedLevel` ∈ registered/manual/help-only/docs 如实标注）与
   Gemini CLI / Qwen Code / OpenCode / Cursor 四个客户端共 3 个 snippet 文件
@@ -67,6 +82,11 @@
   `memo` 匹配（`memories`、`/srv/memoized/` 不算）、dsh（桌面 App，不在 PATH）走 `detect` 目录/App
   探测 + `configGlobs`/`configNeedle` 文件判定。原 `verify-three-clients.sh`（官方三步验证）保留，
   同样补临时 MEMO_HOME 硬失败。
+- **脚本第二轮加固（B11，独立审核 R2-B2）**：`verify-mcp-clients.sh` 未知参数退出 2（拼错的门禁
+  等于没跑）；注册脚本 `claude-mcp.sh` / `agy-mcp.sh` 的 `--remove` 不依赖 node 与入口脚本（拆掉也
+  能删注册项）；DSH 配置判定口径收紧——`configGlobs` 里 needle 作「独立名字」出现在非注释行才算
+  已配置（`memories` / `memo-mcp` / 注释行里的 memo 不算）；stderr 临时文件创建失败硬失败（绝不
+  丢 stderr 还照样 PASS）。
 - **注册命令跟随 CURRENT**：`configs/claude-mcp.sh`（修复指向不存在目录的 RUNNER 路径、注册时传
   `--env MEMO_NODE`、`--remove` 提示改「已移除；可用 claude mcp list 确认」）与 `configs/agy-mcp.sh`
   （由 `node <server>` 改经入口脚本并传 `MEMO_NODE`）都改经仓库根 `scripts/sedimem-run.sh mcp` 注册，

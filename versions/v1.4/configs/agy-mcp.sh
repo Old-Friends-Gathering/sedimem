@@ -5,8 +5,9 @@
 #   bash configs/agy-mcp.sh            # 注册（经仓库根入口脚本，跟随 versions/CURRENT）
 #   bash configs/agy-mcp.sh --remove   # 移除
 #   bash configs/agy-mcp.sh --help     # 本说明
-# 只认上面三个参数；其它一律打印用法、退出 2、不调用任何 agy mcp add（fail-closed，
-# 防止拼错的参数落到默认分支真的去注册）。
+# 只认上面三个参数，且一次只给一个；参数多于一个或未知参数一律打印用法、退出 2、
+# 不调用任何 agy mcp add / agy mcp remove（fail-closed，防止拼错或多带的参数
+# 落到默认分支真的去注册 / 去移除）。
 #
 # 需要：agy CLI（`agy mcp add --help` 可用，命令形态取自 agy 1.5.23）+ Node ≥ 22.15
 # （与 package.json 的 engines 一致）。
@@ -27,9 +28,16 @@ usage() {
   （无参数）  注册（agy mcp add --env MEMO_HOME=… --env MEMO_NODE=… memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp）
   --remove   移除（agy mcp remove memo）
   --help     本说明
-只认这三个参数；其它一律打印用法、退出 2、不注册。
+只认这三个参数（一次只给一个）；参数多于一个或未知参数一律打印用法、退出 2、不注册。
 EOF
 }
+
+# 参数个数 > 1 一律 fail-closed（B13）：`'' --remove` 这类多余参数
+# 不允许落到下面 case 的第一个参数分支真的去注册 / 移除。
+if [ "$#" -gt 1 ]; then
+  usage
+  exit 2
+fi
 
 case "${1:-}" in
   --help)

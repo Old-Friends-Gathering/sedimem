@@ -3,10 +3,11 @@
 // 在临时目录搭一个隔离的小仓库（wrapper/repo/configs + wrapper/scripts/sedimem-run.sh +
 // versions/CURRENT + 最小 server.js 桩），clients.json 由测试生成；用 spawnSync('/bin/bash', …)
 // 以隔离的 HOME / TMPDIR / PATH 跑：
-//   - versions/v1.4/configs/verify-mcp-clients.sh（协议自检、--strict 语义、clients.json 损坏、
-//     stderr 临时文件失败、dsh 探测（dirs/macApp）、configGlobs 独立名字判定等场景）
+//   - versions/v1.4/configs/verify-mcp-clients.sh（协议自检（含缺核心工具 FAIL）、--strict 语义、
+//     clients.json 损坏、stderr 临时文件失败、临时 MEMO_HOME 清理、HOME 未设置、dsh 探测
+//     （dirs/macApp）、configGlobs 独立名字与行尾注释判定等场景）
 //   - versions/v1.4/configs/claude-mcp.sh 与 agy-mcp.sh（claude / agy 是记录参数的桩；
-//     含未知参数 fail-closed、--remove 不依赖 node、bash 3.2 UTF-8 全角标点）
+//     含未知参数与多余参数 fail-closed、--remove 不依赖 node、bash 3.2 UTF-8 全角标点）
 // 不读写真实的 ~/.memo，不调用真实的 claude / agy / codex。
 
 import { spawnSync } from 'node:child_process';
@@ -49,6 +50,12 @@ const REGISTRAR_STUB = `#!/bin/sh
 printf '%s\\n' "$@" >> "$STUB_LOG"
 exit 0
 `;
+
+/** 缺核心工具的 server 桩（B13）：tools/list 里少了 memory_brief——协议自检必须 FAIL。 */
+const SERVER_STUB_MISSING_TOOL = SERVER_STUB.replace(
+  "const tools = ['memory_write', 'memory_search', 'memory_brief', 'memory_session_checkpoint',",
+  "const tools = ['memory_write', 'memory_search', 'memory_session_checkpoint',",
+);
 
 function writeExecutable(file, body) {
   fs.writeFileSync(file, body, { mode: 0o755 });
@@ -156,6 +163,27 @@ test('正常路径：协议自检 PASS，桩列表命令显示已配置，退出
     assert.match(r.stdout, /\[registered\]/);
     assert.match(r.stdout, /^PASS$/m);
     assert.equal(fs.existsSync(path.join(fx.fakeHome, '.memo')), false, '隔离 HOME 下不得新建 .memo');
+  } finally {
+    cleanupFixture(fx);
+  }
+});
+
+test('协议自检：server 桩缺一个核心工具 → FAIL、退出 1（B13 补变异缺口）', () => {
+  const fx = makeFixture({
+    // 至少一个客户端条目：clients 为空会在协议自检之前硬失败，走不到要测的分支
+    clients: [{
+      id: 'absent', label: 'Absent', binary: ['absentbin'], capture: false,
+      configPath: 'stub://config', verifiedLevel: 'docs', listCommand: null,
+    }],
+  });
+  try {
+    // 覆盖掉 fixture 的最小 server 桩：tools/list 少 memory_brief
+    fs.writeFileSync(path.join(fx.vDir, 'src', 'mcp', 'server.js'), SERVER_STUB_MISSING_TOOL);
+    const r = runVerify(fx);
+    assert.equal(r.status, 1, `exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.match(r.stdout, /\[FAIL\] tools\/list 响应缺少/);
+    assert.match(r.stdout, /memory_brief/);
+    assert.doesNotMatch(r.stdout, /^PASS$/m);
   } finally {
     cleanupFixture(fx);
   }
@@ -277,6 +305,27 @@ test('TMPDIR 指向不存在的目录 → 退出 1、输出「拒绝继续」、
   }
 });
 
+test('HOME 未设置 → 明确报错退出 1，不打印 PASS（B13：不再 unbound variable 后照常 PASS）', () => {
+  const fx = makeFixture({ clients: [] });
+  try {
+    writeClientsJson(fx, [{
+      id: 'stubok', label: 'Stub OK', binary: ['stubok'], capture: false,
+      configPath: 'stub://config', verifiedLevel: 'docs', listCommand: null,
+    }]);
+    const env = baseEnv(fx);
+    delete env.HOME;
+    const r = spawnSync('/bin/bash', [path.join(fx.vDir, 'configs', 'verify-mcp-clients.sh')], {
+      encoding: 'utf8', timeout: 60_000, env,
+    });
+    assert.equal(r.status, 1, `exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.match(r.stderr, /HOME 未设置/);
+    assert.doesNotMatch(r.stdout + r.stderr, /unbound variable/);
+    assert.doesNotMatch(r.stdout, /^PASS$/m);
+  } finally {
+    cleanupFixture(fx);
+  }
+});
+
 test('未知参数 --strick → 退出 2', () => {
   const fx = makeFixture({ clients: [] });
   try {
@@ -382,6 +431,36 @@ test('configGlobs 否定分支：配置文件只有 memories / memo 只在注释
   }
 });
 
+test('configGlobs 行尾注释：`x: y # memo` 不算已配置（B13 行尾注释口径）', () => {
+  const fx = makeFixture({ clients: [] });
+  try {
+    fs.mkdirSync(path.join(fx.fakeHome, '.dsh'), { recursive: true });
+    // 行尾注释里的 memo 之前会被判「已配置」——现在 # 起的余文先去掉再匹配
+    fs.writeFileSync(
+      path.join(fx.fakeHome, '.dsh', 'cordis.patch.yml'),
+      'serverName: dsh # 参考 memo server 的接入写法见 configs/claude-mcp.sh\n',
+    );
+    writeClientsJson(fx, [dshClientFor(fx)]);
+    const r = runVerify(fx);
+    assert.equal(r.status, 0, `exit=${r.status} stdout=${r.stdout}`);
+    assert.match(r.stdout, /已安装但未确认配置/, '行尾注释里的 memo 不得判「已配置」');
+    assert.doesNotMatch(r.stdout, /✅ 已配置/);
+  } finally {
+    cleanupFixture(fx);
+  }
+  // 正向对照：同一行去掉行尾注释后（serverName: memo # 说明）→ 已配置
+  const fx2 = makeFixture({ clients: [] });
+  try {
+    fs.mkdirSync(path.join(fx2.fakeHome, '.dsh'), { recursive: true });
+    fs.writeFileSync(path.join(fx2.fakeHome, '.dsh', 'cordis.patch.yml'), 'serverName: memo # memo 接入\n');
+    writeClientsJson(fx2, [dshClientFor(fx2)]);
+    const r = runVerify(fx2);
+    assert.match(r.stdout, /✅ 已配置/, `stdout=${r.stdout}`);
+  } finally {
+    cleanupFixture(fx2);
+  }
+});
+
 test('clients.json 为空文件 / 缺 clients / clients 不是数组 / 空数组 → FAIL、退出 1（B11 补分支用例）', () => {
   const payloads = [
     ['', '空文件（JSON 解析失败）'],
@@ -421,6 +500,34 @@ test('ERRF 创建失败（预设 MEMO_HOME + TMPDIR 坏）→ 退出 1，不打�
   }
 });
 
+test('临时 MEMO_HOME 与 stderr 临时文件在成功与失败路径都被清理（B13）', () => {
+  // 成功路径：TMPDIR 指向沙箱目录，跑完后 memo-verify-* 临时文件一个不剩
+  const fx = makeFixture({ clients: [] });
+  try {
+    writeClientsJson(fx, [{
+      id: 'absent', label: 'Absent', binary: ['absentbin'], capture: false,
+      configPath: 'stub://config', verifiedLevel: 'docs', listCommand: null,
+    }]);
+    const r = runVerify(fx, [], { TMPDIR: fx.fakeTmp });
+    assert.equal(r.status, 0, `exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+    const left = fs.readdirSync(fx.fakeTmp).filter((n) => n.startsWith('memo-verify-'));
+    assert.deepEqual(left, [], `成功路径临时文件应清理干净，残留：${left.join(', ')}`);
+  } finally {
+    cleanupFixture(fx);
+  }
+  // 失败路径（clients.json 损坏 → exit 1）：trap cleanup 同样要清干净
+  const fxBad = makeFixture({ clients: [] });
+  try {
+    fs.writeFileSync(path.join(fxBad.vDir, 'configs', 'clients.json'), 'not-json{{{');
+    const r = runVerify(fxBad, [], { TMPDIR: fxBad.fakeTmp });
+    assert.equal(r.status, 1, `exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+    const left = fs.readdirSync(fxBad.fakeTmp).filter((n) => n.startsWith('memo-verify-'));
+    assert.deepEqual(left, [], `失败路径临时文件应清理干净，残留：${left.join(', ')}`);
+  } finally {
+    cleanupFixture(fxBad);
+  }
+});
+
 // ── 注册脚本 fail-closed / --remove 不依赖 node（B11） ───────────────
 
 test('claude-mcp.sh / agy-mcp.sh 未知参数 → 打印用法、退出 2，桩零调用（不注册）', () => {
@@ -432,6 +539,31 @@ test('claude-mcp.sh / agy-mcp.sh 未知参数 → 打印用法、退出 2，桩�
       assert.equal(r.status, 2, `${script}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
       assert.match(r.stdout + r.stderr, /用法/);
       assert.equal(fs.existsSync(fx.stubLog), false, `${script}: 未知参数不得调用 claude/agy 桩`);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+});
+
+test('claude-mcp.sh / agy-mcp.sh 多余参数（个数 > 1）→ 打印用法、退出 2，桩零调用（B13 fail-closed）', () => {
+  // 终审 R3-B2 指出的六种形态：此前只校验第一个参数，`--local --remove`、`'' --remove` 等
+  // 会落到默认分支真的去注册 / 移除——现在参数个数 > 1 一律 exit 2。
+  const cases = [
+    ['claude-mcp.sh', ['--local', '--remove']],
+    ['claude-mcp.sh', ['--local', '--bogus']],
+    ['claude-mcp.sh', ['', '--remove']],
+    ['claude-mcp.sh', ['', 'extra']],
+    ['claude-mcp.sh', ['--remove', 'extra']],
+    ['agy-mcp.sh', ['', '--remove']],
+  ];
+  for (const [script, args] of cases) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      fs.rmSync(fx.stubLog, { force: true });
+      const r = runRegistrar(fx, script, args);
+      assert.equal(r.status, 2, `${script} ${JSON.stringify(args)}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.match(r.stdout + r.stderr, /用法/, `${script} ${JSON.stringify(args)} 应打印用法`);
+      assert.equal(fs.existsSync(fx.stubLog), false, `${script} ${JSON.stringify(args)} 不得调用 claude/agy 桩`);
     } finally {
       cleanupFixture(fx);
     }

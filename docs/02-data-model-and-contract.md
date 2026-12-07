@@ -1134,26 +1134,37 @@ v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部�
 
 ```js
 // src/session/harnesses.js（宿主注册表，叶子模块——不得 import 同目录其它模块）
-export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root()——新宿主只在这里加一项
+export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root() / exeNames（B12：
+                               // 宿主进程可执行名，小写，祖先链判定用；agy 另带 format / validatedWith
+                               // 如实标注口径）——新宿主只在这里加一项
 export const SOURCE_KINDS;     // 全部合法来源 kind（由 HARNESSES 派生，冻结）
-export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：多个宿主同时命中且
-                               // 祖先链消不了歧时返回；调用方见到它必须 fail-closed（不登记、不按 env/cwd 捕获）
-export function detectHarnessEnv(env, { ancestry } = {}) // -> {kind, sessionId|null}|null。env 只命中一个宿主时
-                                      // 照常返回（envMark 命中且无会话 id → {kind, sessionId: null}）。
-                                      // 多个宿主命中（嵌套宿主正反两个方向的 env 签名相同，如
-                                      // {CLAUDECODE, CLAUDE_CODE_SESSION_ID, DSH_SESSION_ID}）→ 用 ancestry
-                                      // （从近到远的祖先进程命令行数组；未传由 hostAncestry() 惰性计算）消歧：
-                                      // 只认祖先进程的可执行名与命令串里的裸宿主名，最近的命中宿主胜出，
-                                      // 返回该宿主 {kind, sessionId}；找不到命中宿主 → {kind: AMBIGUOUS_HARNESS}
-                                      // （fail-closed）。env 值空白串或 0/false/no/off 视为未设置（B10）
-export function hostAncestry()        // 本进程祖先链命令行（从近到远的字符串数组，B10）：ps -axo 一次取全表后
-                                      // 沿 ppid 向上，最多 12 层、到 ppid 0/1 为止；结果模块级缓存；
-                                      // ps 不存在或失败 → []（二义消不了歧 → fail-closed）
-export function harnessMatchesProcess(harness, line) // 一条祖先进程命令行是否属于某宿主（B10）：首 token 的
-                                      // 可执行名（首 token 是 node/sh/env 等解释器包装时再加第二个 token）
-                                      // 或前 6 个 token 里不含 / 的裸宿主名与注册项 exeNames 完全相等；
-                                      // 路径片段（.claude/shell-snapshots/…）与带前后缀的名字不算；
-                                      // DSH 桌面版 App 路径（DeepSeek Harness.app）单独认
+export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：最近的非包装祖先
+                               // 分不清宿主、或祖先链与 env 都认不出唯一宿主时返回；调用方见到它必须
+                               // fail-closed（不登记、不按 env/cwd 捕获）
+export function classifyAncestorLine(line) // 祖先进程命令行归三类（B12）：wrapper（首个 token 的可执行名是
+                               // sh/bash/zsh/dash/env/exec/command/sudo/nohup/open 之一——shell 一律是包装，
+                               // 即使命令串里出现宿主名）；host（可执行名等于某宿主 exeNames，或 DSH 桌面版
+                               // App 路径）；other（node --test、MCP 代理等未知启动器）
+export function detectHarnessEnv(env, { ancestry } = {}) // -> {kind, sessionId|null}|null。B12 规则：宿主由
+                                      // 最近的**非包装**祖先进程决定（ancestry 未传时由 hostAncestry() 惰性
+                                      // 计算）；env 只在两种情况下被采信——给该宿主补会话 id（其 sessionEnv），
+                                      // 或祖先链完全没有宿主信息时单独采信（恰一命中 → 该宿主，多命中 →
+                                      // AMBIGUOUS_HARNESS）。认出宿主但 env 未命中 → {kind, sessionId: null}
+                                      // （外层泄漏的宿主标记不使用）；最近非包装祖先是未知启动器而链上更远处
+                                      // 有宿主 → AMBIGUOUS_HARNESS。env 值空白串或 0/false/no/off 视为未设置
+                                      // （B10）
+export function hostAncestry()        // 本进程祖先链命令行（从近到远的字符串数组，B10；不含本进程）：
+                                      // ps -axo 一次取全表后沿 ppid 向上，最多 12 层、到 ppid ≤ 1 为止；
+                                      // 成功才写模块级缓存，ps 失败 / 输出为空不缓存（下次再试）。
+                                      // 环境变量 MEMO_HOST_ANCESTRY 存在时直接返回它的 JSON 数组（解析失败
+                                      // 按 []），不调用 ps、不写缓存——仅用于测试与排障，与宿主会话 env 是
+                                      // 同一信任级别（谁能给 server 设 env，谁就能设它）
+export function harnessMatchesProcess(harness, line) // 一条祖先进程命令行是否属于某宿主（B12 修订）：
+                                      // wrapper 行一律 false（「前 6 个 token 里的裸宿主名」规则已删除——
+                                      // 它会把 `sh -c "claude --version"` 判成宿主）；可执行名 = 首 token 的
+                                      // basename（首 token 是 node 时取第二个 token 的 basename）与注册项
+                                      // exeNames 完全相等；路径片段（.claude/shell-snapshots/…）与带前后缀的
+                                      // 名字不算；DSH 桌面版 App 路径（DeepSeek Harness.app）单独认
 export function harnessByKind(kind)   // -> 注册项|null（未知 kind 返回 null）
 
 // src/session/transcript-claude.js（Claude Code 转录）
@@ -1245,6 +1256,20 @@ maybeAutoCapture：没有任何会话 id（显式 / 宿主 env / 绑定 id 都�
 probe.mtimeMs 必须落在 [now − cwdFallbackMaxAgeMs, now + 3600000] 之内，否则返回
 {ran:false, reason:'cwd-fallback-stale'}——周期扫描与收官捕获（captureOnClose）一视同仁；
 按 id 定位的路径不受限。postToolAutoCapture 的 cwd 兜底 probe 同样加 now + 1h 未来上界。
+```
+
+v1.4.4 B12 的行为变更（契约口径；实现见各模块顶部注释）：
+
+```js
+// src/session/auto-capture.js
+export async function maybeAutoCapture({..., harnessKind}) // B12 新增可选入参：调用方（周期扫描 / 收官捕获）
+                                       // 传 detectHarnessEnv(process.env) 的无歧义 kind——没有会话 id、按 cwd
+                                       // 兜底时只在**该宿主**的转录里找（scanHostCwdTranscript，模块级共用，
+                                       // 时限与挂车层一致；未知 kind → null，fail-closed 不回退全宿主扫描）；
+                                       // 歧义时调用方不传（收官捕获歧义时照旧不捕获）。
+                                       // 成功返回值新增 staleTombstoneErrors（仅非空时带上）：captureTask 带回的
+                                       // 失效段打墓碑失败清单，不再静默——周期扫描对每次失败打一条含段 id 与
+                                       // 错误码的日志
 ```
 
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）

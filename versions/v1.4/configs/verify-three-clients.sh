@@ -8,7 +8,7 @@
 set -uo pipefail
 
 NODE=${NODE:-$(command -v node || true)}
-[ -x "${NODE:-}" ] || { echo "找不到 node（需 ≥22）；可用 NODE=/abs/path/to/node 显式指定" >&2; exit 1; }
+[ -x "${NODE:-}" ] || { echo "找不到 node（需 ≥22.15）；可用 NODE=/abs/path/to/node 显式指定" >&2; exit 1; }
 HERE="$(cd "$(dirname "$0")/.." && pwd)"   # versions/vX.Y
 SERVER="$HERE/src/mcp/server.js"
 # 默认用临时 MEMO_HOME：验证脚本必须**幂等且可重复**，否则每次运行都会往真实记忆库里

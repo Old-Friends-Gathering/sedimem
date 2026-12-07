@@ -568,8 +568,9 @@ memo session close --scope session:20261113-1200-abcd
 # session 20261113-1200-abcd 已关闭：晋升 2 条到主库，tombstone 3 条；交接文档 ~/.memo/handoffs/20261113-1200-abcd.md
 ```
 
-MCP 侧一一对应五个工具：`memory_session_start / checkpoint / status / close / sweep`（同一份
-`src/session/*` 实现，语义与 CLI 完全一致）。
+MCP 侧一一对应 `src/mcp/session-tools.js` 实际注册的七个工具（`tools/list` 里 `memory_session_*` 共 7 个）：
+`memory_session_start / checkpoint / status / close / sweep / brief / segments`（同一份
+`src/session/*` 实现，语义与 CLI 完全一致；`brief` / `segments` 是 v1.2 账本加入后的读侧入口）。
 
 ### 17.3 8 段 checkpoint
 
@@ -801,31 +802,47 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
 
 - **周期扫描（v1.4.1，主要路径）**：MCP server 启动时拉起一个 60s 定时器，扫描 `$MEMO_HOME/sessions/*.json` 里所有 `status: open` 的任务，按任务 meta 的 `hostSessionIds`（全部已关联会话，旧库回退 `hostSessionId`）逐个精确定位转录；增长达阈值就 `captureTask`，每个会话各自维护 `autocapture.json` 的 `sessions[<sessionId>]` 状态。agent 在任务库上调用 `memory_session_*` 时会自动登记当前会话，不需要人工 `memo session bind`。不依赖 agent 是否调用 memory 工具，多端同时跑时由 `$MEMO_HOME/autocapture-watch.pid` 保证只有一个 watcher；定时器 `unref()`，不阻止进程退出。
 - **挂车捕获**：MCP server 在每次工具调用完成后，若当前 scope 是 `session:<taskId>` 且账本已存在，
-  就检查绑定转录是否增长。转录绑定顺序：① `memo session bind` 写进任务 meta 的 `hostSessionId`
-  （精确，推荐——agent shell 里有 `$DSH_SESSION_ID`，宿主 spawn 的 server 进程没有）→
-  ② 宿主会话环境变量（`DSH_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`，
-  按宿主注册表 `detectHarnessEnv` 判定）→ ③ 进程 cwd 折算 slug 目录下最新转录（兜底）。
-  v1.4.4（B7，B10 第二轮修订）起对来源解析加了四条行为约束：
-  1. **宿主判定：env 二义时沿进程祖先链消歧，消不了就 fail-closed**。嵌套宿主两个方向的 env 签名
-     完全相同（外层 DSH → 内层 Claude，或外层 Claude 的 Bash 里跑内层 DSH，env 里都是
-     `CLAUDECODE` + `CLAUDE_CODE_SESSION_ID` + `DSH_SESSION_ID`），只靠 env 分不出方向。多个宿主同时命中时
-     沿进程祖先链消歧（`hostAncestry()`：从本进程沿 ppid 向上，最多 12 层）：只认祖先进程的**可执行名**
-     与命令串里的裸宿主名（`dsh / claude / codex / agy / antigravity`，以及 DSH 桌面版的 App 路径），
-     最近的命中宿主胜出；包装进程的命令行里带宿主名**路径片段**（如 `.claude/shell-snapshots/…`）
-     不会被误认。找不到任何命中宿主的祖先 → 返回 `ambiguous-harness`：**不登记、不捕获**（fail-closed）。
-     已知局限：祖先链里没有内层宿主进程（宿主经别的名字启动等）时消不了歧，同样 fail-closed。
+  就检查绑定转录是否增长。转录绑定顺序（B12 起按代码实际顺序：env 会话 id 优先，其次绑定 id）：
+  ① 宿主会话环境变量——按 `detectHarnessEnv` 判出的当前宿主取它的 `sessionEnv` 会话 id
+  （`DSH_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）→
+  ② `memo session bind` 写进任务 meta 的绑定 id → ③ 进程 cwd 折算 slug 目录下最新转录（兜底）。
+  v1.4.4（B7 引入，B10 / B12 两轮修订）起对来源解析加了四条行为约束：
+  1. **宿主判定由最近的非包装祖先进程决定（B12 规则）**。`hostAncestry()` 沿父进程链取祖先命令行
+     （`ps` 一次取全表后从 `process.ppid` 向上，最多 12 层、到 ppid ≤ 1 为止）；每条祖先命令行经
+     `classifyAncestorLine` 分三类：首个 token 的可执行名是 `sh / bash / zsh / dash / env / exec /
+     command / sudo / nohup / open` 之一的**一律视为包装进程跳过**——即使命令串里出现宿主名
+     （`sh -c "claude --version"` 是一个将要启动 claude 的 shell，不是宿主本身）；第一个非包装祖先
+     若是**已注册宿主**（可执行名 `dsh / claude / codex / agy / antigravity`，或 DSH 桌面版 App 路径），
+     它就是当前宿主。**env 只在两种情况下被采信**：给祖先链认出的宿主补会话 id（该宿主的
+     `sessionEnv`）；或祖先链里**完全没有**宿主信息（launchd 直启、测试）时只看 env——恰一个宿主
+     命中就取它的会话 id，多个宿主同时命中判 `ambiguous-harness`。祖先链认出的宿主在 env 里没有命中时，
+     返回该宿主、会话 id 为空——**外层泄漏的宿主标记不会被使用**（真实形态：DSH 的 MCP client 不把
+     任何 `DSH_*` 传给 server，Codex 没有任何 env 标记；在 Claude Code 的 Bash 里起 DSH / Codex 时，
+     内层 server 的 env 里只有外层 Claude 的两个标记）。
+     **判为 `ambiguous-harness`（不登记、不捕获，fail-closed）的两种情形**：第一个非包装祖先是
+     **未知启动器**（MCP 代理 / 聚合器、`node something.js`）而链上更远处有宿主——分不清是哪一层；
+     或祖先链没有任何宿主信息而 env 里多个宿主同时命中。**局限如实声明**：经代理 / 聚合器启动且
+     env 带宿主标记时不自动捕获，可用 `memo session bind` 显式绑定。
   2. **cwd 兜底只做「一次性、最近」，且管全部没有会话 id 的路径**：候选转录的 mtime 必须落在
      `[now − cwdFallbackMaxAgeMs, now + 1 小时]` 之内（`session.ledger.autoCapture.cwdFallbackMaxAgeMs`
      默认 90000，即 90 秒；上界防时钟回拨 / 未来 mtime 被当「新鲜」）。挂车捕获、周期扫描、收官捕获
-     一视同仁；按 id（显式参数 / 宿主 env / 绑定）定位的路径**不受**此时限（绑定的会话停笔几小时后
+     一视同仁；按 id（宿主 env / 绑定）定位的路径**不受**此时限（绑定的会话停笔几小时后
      再关库，收官捕获照常工作）。猜出来的会话 id **不写进** `hostSessionIds`，watcher 不会按它续捕。
-  3. **查哪家**：已知宿主（有宿主标记、没有会话 id）只查该宿主自己的转录；没有任何宿主标记的进程
-     （DSH 宿主 spawn 的 server 进程就是这种形态）按 Codex → Claude → Antigravity → DSH cwd slug
-     的顺序解析，四家都找不到就不捕获。env 值为空白串或 `0 / false / no / off` 视为未设置
-     （B10：防止继承来的关闭值把宿主判定带偏）。
+  3. **查哪家**：已知宿主（祖先链 / env 认出了宿主，但没有会话 id）只查**该宿主自己的转录**
+     （B12 起 `harnessKind` 三处共用：挂车 cwd 兜底 / 周期扫描 / 收官捕获，时限与上界一致）；
+     **祖先链与 env 都没有宿主信息时**才按全宿主顺序找——挂车捕获按 Codex → Claude → agy → DSH
+     cwd slug（既有顺序），周期扫描 / 收官捕获的无宿主信息路径按 `resolveSessionSource` 的
+     DSH → Codex → Claude → agy；四家都找不到就不捕获。env 值为空白串或 `0 / false / no / off`
+     视为未设置（B10：防止继承来的关闭值把宿主判定带偏）。
   4. CLI 手工 `memo session capture` **不经过** `maybeAutoCapture`（直接走 `captureTask`，
      `src/cli/session.js`），不受上面的 cwd 兜底时限约束——它是人工触发动作，按显式文件 / 会话 id
      或 cwd 兜底解析。
+  测试与排障可设 `MEMO_HOST_ANCESTRY`（JSON 数组）直接覆盖 `hostAncestry()` 的返回值（解析失败按空
+  链处理）——它与宿主会话 env 是同一信任级别（谁能给 server 设 env，谁就能设它），正常使用不需要设。
+  **未验证的宿主事实**（如实声明，判定对它们按上述兜底规则工作）：agy 的进程名与 1.5.25 的库格式
+  （`exeNames` 两个名字取自文档与猜测；链上认不出时按「祖先链没有宿主信息 → 只看 env」兜底，不影响
+  该形态）；DSH 命令行版进程的命令行形态（桌面版 App 路径已在本机验证）；Codex 桌面版 spawn MCP
+  server 的进程与环境；`ps` 不可用的平台（祖先链为空 → 退回只看 env）。
   守卫链全部是 stat 级检查（不解压 zstd、
   零 token）：转录 mtime/size 与 `sessions/<taskId>/autocapture.json` 记录一致 → 跳过；增长折算 token
   （`growth / bytesPerToken`）< `captureTokens` → 跳过；达阈值才真正
@@ -849,10 +866,12 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   B10 起失效旧段在下次捕获时打墓碑（reason `transcript-rewritten`），简报 / 段列表 / index 不再把被撤回的
   内容当现行事实，原行保留为历史（见 §24.1）。
 - **close 捕获**（兑现 v1.2 声明过的 `captureOnClose`）：`memory_session_close` 成功关闭后执行一次
-  rules 模式捕获（best-effort，失败不阻塞 close）。B10 起收官捕获与挂车走**同一套宿主判定**
-  （`detectHarnessEnv`，含祖先链消歧）：env 二义时不捕获（`autoCapture` 返回
-  `ran:false, reason:'ambiguous-harness'`），不再只认 `DSH_SESSION_ID`——嵌套宿主关库不会把外层
-  转录写进内层账本；没有会话 id 时同样受上面第 2 条的 cwd 兜底时限约束。
+  捕获（best-effort，失败不阻塞 close）；捕获模式按 `session.ledger.llmMode`（仓库策略默认 `llm`，
+  LLM 未就绪自动回落 rules 并带 `fallbackReason`，不是固定 rules 模式）。B10 起收官捕获与挂车走
+  **同一套宿主判定**（`detectHarnessEnv`，B12 规则见挂车捕获第 1 条）：判为 `ambiguous-harness`
+  时不捕获（`autoCapture` 返回 `ran:false, reason:'ambiguous-harness'`）——嵌套宿主关库不会把外层
+  转录写进内层账本；无歧义时把宿主传下去，没有会话 id 的 cwd 兜底只在该宿主的转录里找，
+  并受上面第 2 条的时限约束。
 
 fail-closed：捕获任何失败只记 `ran:false + reason`（如转录不存在 `no-transcript`、策略关闭 `disabled`），
 绝不影响主工具调用的返回。策略键（`session.ledger.autoCapture`）：`enabled`（默认 true）、`captureTokens`
