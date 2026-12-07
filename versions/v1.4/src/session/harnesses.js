@@ -10,6 +10,19 @@ import os from 'node:os';
 import path from 'node:path';
 
 /**
+ * claude 的转录配置根（B8）：与 transcript-claude.js 的 claudeConfigRoot() 同口径——
+ * CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，再 NFC 规范化（宿主二进制行为）。
+ * 叶子模块不得 import 同目录其它模块（避免环），故就地展开；两处必须同步改。
+ */
+function claudeConfigRootInline(env = process.env) {
+  const configured = env && typeof env === 'object' ? env.CLAUDE_CONFIG_DIR : undefined;
+  return (typeof configured === 'string' && configured !== ''
+    ? configured
+    : path.join(os.homedir(), '.claude')
+  ).normalize('NFC');
+}
+
+/**
  * 宿主注册表（冻结）。
  * - sessionEnv：能精确给出宿主会话 id 的环境变量（按序探测，命中即返回 {kind, sessionId}）。
  * - envMark：没有会话 id、但能标记「当前宿主」的环境变量（命中返回 {kind, sessionId: null}）。
@@ -22,7 +35,7 @@ export const HARNESSES = Object.freeze([
     kind: 'claude',
     label: 'Claude Code',
     sessionEnv: ['CLAUDE_CODE_SESSION_ID'],
-    root: () => path.join(os.homedir(), '.claude', 'projects'),
+    root: () => path.join(claudeConfigRootInline(), 'projects'),
     envMark: 'CLAUDECODE',
   },
   {

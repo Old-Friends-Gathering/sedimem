@@ -18,7 +18,7 @@ import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
 import { appendSegment, coveredSeqs, SEGMENT_LIMITS } from './ledger.js';
 import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
-import { readClaudeSession } from './transcript-claude.js';
+import { claudeConfigRoot, readClaudeSession } from './transcript-claude.js';
 import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
@@ -477,7 +477,7 @@ export async function captureTask({
   } else if (sourceKind === 'claude') {
     const root = typeof claudeProjectsRoot === 'string' && claudeProjectsRoot !== ''
       ? claudeProjectsRoot
-      : path.join(process.env.HOME ?? '', '.claude', 'projects');
+      : path.join(claudeConfigRoot(), 'projects'); // B8：<CLAUDE_CONFIG_DIR ?? ~/.claude>/projects
     tx = readClaudeSession({ projectsRoot: root, file: claudeFile, sessionId, cwd });
   } else if (sourceKind === 'agy') {
     let agyPath = agyFile;

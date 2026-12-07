@@ -22,7 +22,7 @@ import { defaultPolicy } from '../config/policy.js';
 import { systemClock } from '../core/clock.js';
 import { cwdToSessionSlug, findCodexRolloutById, findLatestCodexRollout } from './transcript.js';
 import { readBoundSessionIds, rememberSession } from './ledger.js';
-import { findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
+import { claudeConfigRoot, findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
 import {
   findAgyConversationById, findLatestAgyConversation,
   agyConversationsRoot as defaultAgyConversationsRoot,
@@ -159,9 +159,9 @@ export function codexIdFromPath(file) {
   return m ? m[1] : path.basename(String(file)).replace(/^rollout-/, '').replace(/\.jsonl$/, '');
 }
 
-/** Claude Code 转录根（~/.claude/projects；测试可注入）。 */
+/** Claude Code 转录根（<CLAUDE_CONFIG_DIR ?? ~/.claude>/projects，B8 与宿主同口径；测试可注入）。 */
 function claudeProjectsRoot() {
-  return path.join(process.env.HOME ?? os.homedir(), '.claude', 'projects');
+  return path.join(claudeConfigRoot(), 'projects');
 }
 
 /** 探测 Claude Code 转录的 stat（不存在返回 null）。 */

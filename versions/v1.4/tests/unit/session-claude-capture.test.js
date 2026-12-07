@@ -2,6 +2,7 @@
 // 夹具全部合成（tests/fixtures/claude/）：假 session id、假 cwd、编造对话，不含任何真实会话内容。
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,9 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { captureTask } from '../../src/session/capture.js';
 import { cwdToSessionSlug } from '../../src/session/transcript.js';
 import {
-  cwdToClaudeSlug, claudeRecordToTurn, findClaudeTranscriptById,
-  findLatestClaudeTranscript, readClaudeSession,
+  CLAUDE_HOST_INJECTED_RE, claudeConfigRoot, cwdToClaudeSlug, claudeRecordToTurn,
+  findClaudeTranscriptById, findLatestClaudeTranscript, readClaudeSession,
 } from '../../src/session/transcript-claude.js';
+import { harnessByKind } from '../../src/session/harnesses.js';
 import { readSegments } from '../../src/session/ledger.js';
 
 // postToolAutoCapture / rememberSession 用模块常量 MEMO_HOME（import 时固化）：
@@ -47,6 +49,9 @@ test('cwdToClaudeSlug：非 [A-Za-z0-9] 一律换 -，不折叠不去首尾；�
   assert.equal(cwdToClaudeSlug(usersSample), '-Users-x-work-my-project');
   assert.equal(cwdToClaudeSlug('/tmp/demo-project'), '-tmp-demo-project');
   assert.equal(cwdToClaudeSlug('a//b'), 'a--b');
+  // B8：宿主对配置根目录做 NFC，cwd 转 slug 前同样先归一——
+  // NFD 分解形态（cafe + U+0301）归一成 é（非 [A-Za-z0-9] → '-'），不再多拆一个 '-'
+  assert.equal(cwdToClaudeSlug('caféx'), 'caf-x');
   assert.throws(() => cwdToClaudeSlug(''), (e) => e.code === 'E_INVALID_ARG');
   assert.throws(() => cwdToClaudeSlug(undefined), (e) => e.code === 'E_INVALID_ARG');
 });
@@ -132,26 +137,39 @@ test('findClaudeTranscriptById：根下直取 → 子目录扫描 → 都没有�
   }
 });
 
-// ── 5. cwd 最新转录（mtime 降序 + 回看窗口）────────────────────────
-test('findLatestClaudeTranscript：按 mtime 取窗口内最新；窗口外返回 null', () => {
+// ── 5. cwd 最新转录（uuid 命名候选 + mtime 降序 + 回看窗口含上界，B8）──
+test('findLatestClaudeTranscript：候选必须 <uuid>.jsonl 命名；窗口 [now-lookback, now+1h] 内 mtime 最新', () => {
   const home = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-latest-'));
   try {
     const slugDir = path.join(home, cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
-    const oldF = path.join(slugDir, 'old.jsonl');
-    const newF = path.join(slugDir, 'new.jsonl');
+    const oldF = path.join(slugDir, `${SID_B}.jsonl`);
+    const newF = path.join(slugDir, `${SID_C}.jsonl`);
     writeFileSync(oldF, '{}\n');
     writeFileSync(newF, '{}\n');
     const now = Date.parse('2026-12-07T12:00:00.000Z');
     utimesSync(oldF, new Date(now - 3_600_000), new Date(now - 3_600_000));
     utimesSync(newF, new Date(now - 60_000), new Date(now - 60_000));
     assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }), newF, 'mtime 更近者胜');
+    // B8：宿主的 <id>.orphaned-*.jsonl 之类不是候选（必须形如 <uuid>.jsonl），后者更新也不选
+    const orphanF = path.join(slugDir, `${SID_B}.orphaned-20261207.jsonl`);
+    writeFileSync(orphanF, '{}\n');
+    utimesSync(orphanF, new Date(now), new Date(now));
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }), newF, 'orphaned 命名不参选');
+    // B8：窗口加上界——刚写完的文件 mtime 亚毫秒抖动由 +1h 余量覆盖，远未来的文件不选
+    utimesSync(newF, new Date(now + 1_800_000), new Date(now + 1_800_000));
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }), newF, '未来 30 分钟（抖动余量内）仍选');
+    const futureF = path.join(slugDir, `${SID_A}.jsonl`);
+    writeFileSync(futureF, '{}\n');
+    utimesSync(futureF, new Date(now + 400 * 86_400_000), new Date(now + 400 * 86_400_000));
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }), newF, '未来 400 天的文件不选');
     assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, lookbackDays: 2, now: now + 3 * 86_400_000 }), null, '回看窗口外 → null');
+    // 目录不存在 → B8 起触发长路径兜底扫描（同样一无所获 → null）
     assert.equal(findLatestClaudeTranscript({ projectsRoot: path.join(home, 'absent'), cwd: CWD, now }), null, '目录不存在 → null');
     // readClaudeSession 的 cwd 兜底走同一个定位
     const tx = readClaudeSession({ projectsRoot: home, cwd: CWD });
     assert.equal(tx.file, newF);
-    assert.equal(tx.sessionId, 'new');
+    assert.equal(tx.sessionId, SID_C);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -381,9 +399,12 @@ test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，�
   }
 });
 
-// ── 10. wrapper: 宿主注入的伪用户行过滤（B4）───────────────────────
+// ── 10. wrapper: 宿主注入的伪用户行过滤（B4；B8 起对齐宿主自身判据）──
 // 真实 Claude Code 转录里约一半「user 发言」是宿主自己注入的（system-reminder / 命令回显 /
 // 任务通知），不是用户说的话。以下全部现场构造合成记录，不含任何真实会话内容。
+// B8：宿主判据是「正文去首尾空白后以任意小写标签开头（<[a-z][\w-]*[\s>]）或
+// [Request interrupted by user…]」——六标签白名单删除，下列以 <command-name> 等开头的
+// 用例断言不变（新规则同样丢弃）。
 const W_TS = '2026-12-01T10:00:00.000Z';
 const userRec = (content) => ({ type: 'user', timestamp: W_TS, message: { role: 'user', content } });
 
@@ -787,4 +808,228 @@ test('captureTask(sourceKind=agy)：按 sessionId 未命中会话库 → E_TRANS
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+// ── 13. B8：显式会话 id 不许悄悄换一份 ─────────────────────────────
+test('B8 readClaudeSession：显式 sessionId 找不到 → E_TRANSCRIPT_UNAVAILABLE（消息含 id 与根目录），不回落同 cwd 最新转录', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-explicit-'));
+  try {
+    const slugDir = path.join(home, cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const bFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(bFile, `${JSON.stringify({ type: 'user', uuid: 'u-b1', cwd: CWD, timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: 'cwd 兜底候选' } })}\n`);
+    const missing = '99999999-9999-4999-8999-999999999999';
+    assert.throws(
+      () => readClaudeSession({ projectsRoot: home, sessionId: missing, cwd: CWD }),
+      (e) => e.code === 'E_TRANSCRIPT_UNAVAILABLE'
+        && e.message.includes(missing)
+        && e.message.includes(home),
+      '给了 id 却静默换同 cwd 最新转录，会把别的会话灌进账本',
+    );
+    // 只有没传 sessionId 时才允许 cwd 兜底
+    const tx = readClaudeSession({ projectsRoot: home, cwd: CWD });
+    assert.equal(tx.file, bFile);
+    assert.equal(tx.sessionId, SID_B);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ── 14. B8：generation（转录改写检测的锚，本任务只产出值）──────────
+test('B8 generation：首条带 uuid 记录的 uuid；同份读两次相同；uuid 改变则改变；无 uuid → 首行 sha256', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-gen-'));
+  try {
+    const f = path.join(home, `${SID_A}.jsonl`);
+    const line1 = JSON.stringify({ type: 'summary', summary: '无 uuid 的首行（合成）' });
+    const write = (uuid) => writeFileSync(f, `${line1}\n${JSON.stringify({ type: 'user', uuid, timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '第一条发言' } })}\n`);
+    write('u-1');
+    const tx1 = readClaudeSession({ projectsRoot: home, file: f });
+    const tx2 = readClaudeSession({ projectsRoot: home, file: f });
+    assert.equal(tx1.generation, 'u-1', 'generation = 第一条带 uuid 记录的 uuid');
+    assert.equal(tx2.generation, tx1.generation, '同一份读两次 generation 相同');
+    write('u-2');
+    const tx3 = readClaudeSession({ projectsRoot: home, file: f });
+    assert.notEqual(tx3.generation, tx1.generation, '首条 uuid 变了 generation 就变');
+    assert.equal(tx3.generation, 'u-2');
+    // 整份转录没有 uuid → 第一行文本（不含换行）的 sha256
+    const g = path.join(home, `${SID_B}.jsonl`);
+    const rawLine = JSON.stringify({ type: 'user', timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '无 uuid 记录' } });
+    writeFileSync(g, `${rawLine}\n`);
+    const tx4 = readClaudeSession({ projectsRoot: home, file: g });
+    assert.equal(tx4.generation, createHash('sha256').update(rawLine).digest('hex'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ── 15. B8：根目录统一读 CLAUDE_CONFIG_DIR ─────────────────────────
+test('B8 claudeConfigRoot：CLAUDE_CONFIG_DIR 生效 → 缺省 projectsRoot 落在 <配置根>/projects', () => {
+  const cfg = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-configdir-'));
+  const prevCfg = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    assert.equal(claudeConfigRoot(), path.resolve(cfg).normalize('NFC'));
+    // NFC 规范化：NFD 环境值归一输出
+    process.env.CLAUDE_CONFIG_DIR = path.join(cfg, 'áb');
+    assert.equal(claudeConfigRoot(), path.join(cfg, 'áb'));
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+
+    const projects = path.join(claudeConfigRoot(), 'projects');
+    const sub = path.join(projects, 'sub');
+    mkdirSync(sub, { recursive: true });
+    const byIdFile = path.join(sub, `${SID_A}.jsonl`);
+    writeFileSync(byIdFile, `${JSON.stringify({ type: 'user', uuid: 'u-cfg1', timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '配置根下的转录（合成）' } })}\n`);
+    assert.equal(findClaudeTranscriptById(projects, SID_A), byIdFile, 'findClaudeTranscriptById 用 <CLAUDE_CONFIG_DIR>/projects 命中');
+    // 缺省 projectsRoot：readClaudeSession 不传 projectsRoot 也命中同一处
+    const tx = readClaudeSession({ sessionId: SID_A });
+    assert.equal(tx.file, byIdFile);
+    assert.equal(tx.generation, 'u-cfg1');
+    // findLatestClaudeTranscript 同理（slug 目录快速路径）
+    const slugDir = path.join(projects, cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const latestFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(latestFile, '{}\n');
+    const now = Date.now();
+    utimesSync(latestFile, new Date(now), new Date(now));
+    assert.equal(findLatestClaudeTranscript({ cwd: CWD, now }), latestFile, 'findLatestClaudeTranscript 缺省根同理');
+  } finally {
+    if (prevCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevCfg;
+    rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+test('B8 claudeConfigRoot：空串按未设置处理回落 $HOME/.claude（沙箱 HOME，不读真实目录）；harnesses 的 claude root() 同口径', () => {
+  const sandbox = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-emptycfg-'));
+  const prevCfg = process.env.CLAUDE_CONFIG_DIR;
+  const prevHome = process.env.HOME;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = '';
+    process.env.HOME = sandbox;
+    assert.equal(claudeConfigRoot(), path.join(sandbox, '.claude').normalize('NFC'), '空串视为未设置');
+    const projects = path.join(sandbox, '.claude', 'projects');
+    const sub = path.join(projects, 'sub');
+    mkdirSync(sub, { recursive: true });
+    const f = path.join(sub, `${SID_C}.jsonl`);
+    writeFileSync(f, `${JSON.stringify({ type: 'user', uuid: 'u-empty', timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '沙箱 HOME 下的转录（合成）' } })}\n`);
+    const tx = readClaudeSession({ sessionId: SID_C });
+    assert.equal(tx.file, f);
+    assert.equal(tx.generation, 'u-empty');
+    // harnesses.js 叶子模块内联同口径逻辑：root() 尊重 CLAUDE_CONFIG_DIR / 空串回落
+    assert.equal(harnessByKind('claude').root(), path.join(sandbox, '.claude', 'projects').normalize('NFC'));
+    process.env.CLAUDE_CONFIG_DIR = path.join(sandbox, 'cfgdir');
+    assert.equal(harnessByKind('claude').root(), path.join(sandbox, 'cfgdir', 'projects').normalize('NFC'), 'root() 读 CLAUDE_CONFIG_DIR');
+  } finally {
+    process.env.HOME = prevHome;
+    if (prevCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevCfg;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+// ── 16. B8：长路径兜底与快速路径边界 ───────────────────────────────
+test('B8 findLatestClaudeTranscript：slug>200 → 扫描子目录按首行 cwd 命中「前 200 字符 + 哈希」目录；坏文件跳过；cwd 不匹配 → null', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-longslug-'));
+  try {
+    const longCwd = `/tmp/${'x'.repeat(220)}`;
+    const slug = cwdToClaudeSlug(longCwd);
+    assert.ok(slug.length > 200, `夹具 slug 应超 200：${slug.length}`);
+    // 宿主真实目录名形态：前 200 字符 + '-' + 无法复刻的哈希（这里用假后缀 -abc123）
+    const hashedDir = path.join(home, `${slug.slice(0, 200)}-abc123`);
+    mkdirSync(hashedDir, { recursive: true });
+    const now = Date.now();
+    const hit = path.join(hashedDir, `${SID_A}.jsonl`);
+    writeFileSync(hit, `${JSON.stringify({ type: 'user', uuid: 'u-long', cwd: longCwd, timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '长路径会话（合成）' } })}\n`);
+    utimesSync(hit, new Date(now - 60_000), new Date(now - 60_000));
+    // 干扰项（都比 hit 新）：首行非 JSON / 无 cwd 字段 / 非 uuid 命名 —— 全部跳过不抛
+    const junk1 = path.join(home, 'other1', `${SID_B}.jsonl`);
+    mkdirSync(path.dirname(junk1), { recursive: true });
+    writeFileSync(junk1, 'not-json-on-purpose\n');
+    utimesSync(junk1, new Date(now), new Date(now));
+    const junk2 = path.join(home, 'other2', `${SID_C}.jsonl`);
+    mkdirSync(path.dirname(junk2), { recursive: true });
+    writeFileSync(junk2, `${JSON.stringify({ type: 'user', timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: '无 cwd 字段' } })}\n`);
+    utimesSync(junk2, new Date(now), new Date(now));
+    const junk3 = path.join(home, 'other3', `${SID_B}.orphaned-20261207.jsonl`);
+    mkdirSync(path.dirname(junk3), { recursive: true });
+    writeFileSync(junk3, `${JSON.stringify({ type: 'user', cwd: longCwd })}\n`);
+    utimesSync(junk3, new Date(now), new Date(now));
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: longCwd, now }), hit, '扫描首行 cwd 命中哈希目录里的转录');
+    // 兜底未命中：没有任何目录的首行 cwd 匹配 → null（不抛）
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: '/tmp/other-place', now }), null);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B8 findLatestClaudeTranscript：slug≤200 且目录存在 → 走快速路径，不扫描其它目录', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-fastpath-'));
+  try {
+    const slugDir = path.join(home, cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const now = Date.now();
+    const inSlug = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(inSlug, '{}\n');
+    utimesSync(inSlug, new Date(now - 60_000), new Date(now - 60_000));
+    // 其它目录里放一份同 cwd、更新的转录：若发生兜底扫描它必被选中——必须仍选 slug 目录内的
+    const other = path.join(home, 'not-the-slug');
+    mkdirSync(other, { recursive: true });
+    const inOther = path.join(other, `${SID_C}.jsonl`);
+    writeFileSync(inOther, `${JSON.stringify({ type: 'user', uuid: 'u-other', cwd: CWD })}\n`);
+    utimesSync(inOther, new Date(now), new Date(now));
+    assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }), inSlug, '目录存在时不扫描其它目录');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ── 17. B8：宿主注入过滤对齐宿主自身判据（直接调 claudeRecordToTurn）──
+test('B8 claudeRecordToTurn：小写标签 / 中断标记 / isCompactSummary / reminder 成对例外 / assistant 不过滤', () => {
+  // 字符串正文以小写标签开头（不再限于旧六标签白名单）
+  assert.equal(claudeRecordToTurn(userRec('<bash-stdout>ok</bash-stdout>')), null);
+  assert.equal(claudeRecordToTurn(userRec('<ide_selection>file.py</ide_selection>')), null);
+  // 块数组逐块过滤：注入块丢弃、真实块保留
+  assert.deepEqual(
+    claudeRecordToTurn(userRec([
+      { type: 'text', text: '<bash-stdout>ok</bash-stdout>' },
+      { type: 'text', text: '真实发言' },
+    ])),
+    { role: 'user', text: '真实发言', ts: W_TS },
+  );
+  // 宿主中断标记
+  assert.equal(claudeRecordToTurn(userRec('[Request interrupted by user for tool use]')), null);
+  // 宿主压缩摘要：整条不成 turn
+  assert.equal(claudeRecordToTurn({
+    type: 'user', isCompactSummary: true, timestamp: W_TS,
+    message: { role: 'user', content: [{ type: 'text', text: '一大段会话摘要，宿主压缩产物，不是用户说的话（合成）。' }] },
+  }), null);
+  // system-reminder 成对例外：删掉成对片段后保留剩余文本
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('<system-reminder>\na\n</system-reminder>\n把端口改成 8081')),
+    { role: 'user', text: '把端口改成 8081', ts: W_TS },
+  );
+  // 未闭合的 <system-reminder>（开多于闭）→ 宿主按伪用户行整条丢弃
+  assert.equal(claudeRecordToTurn(userRec('<system-reminder>\n未闭合的提醒\n后面的话')), null);
+  // 嵌套成对（开闭各 2）→ 内外层都删干净，保留剩余文本
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('<system-reminder>外层<system-reminder>内层</system-reminder>尾</system-reminder>真实发言')),
+    { role: 'user', text: '真实发言', ts: W_TS },
+  );
+  // assistant 行不过滤（小写标签正文照常成 turn）
+  assert.deepEqual(
+    claudeRecordToTurn({ type: 'assistant', timestamp: W_TS, message: { role: 'assistant', content: '<bash-stdout>ok</bash-stdout>' } }),
+    { role: 'assistant', text: '<bash-stdout>ok</bash-stdout>', ts: W_TS },
+  );
+  // 导出常量 CLAUDE_HOST_INJECTED_RE 与判据一致（供测试/文档引用）
+  assert.equal(CLAUDE_HOST_INJECTED_RE.test('<bash-stdout>ok</bash-stdout>'), true);
+  assert.equal(CLAUDE_HOST_INJECTED_RE.test('  <task-notification>x</task-notification>'), true);
+  assert.equal(CLAUDE_HOST_INJECTED_RE.test('[Request interrupted by user]'), true);
+  assert.equal(CLAUDE_HOST_INJECTED_RE.test('真实发言'), false);
+  assert.equal(CLAUDE_HOST_INJECTED_RE.test('<Big-Tag>大写开头不算</Big-Tag>'), false);
+});
+
+test('lead:claudeRecordToTurn — turn 带记录的 uuid（宿主按 uuid 删消息，账本锚要用它）；记录无 uuid 时不加键', () => {
+  const withUuid = claudeRecordToTurn({ ...userRec('端口是 8080'), uuid: 'aaaa1111-0000-0000-0000-000000000001' });
+  assert.equal(withUuid.uuid, 'aaaa1111-0000-0000-0000-000000000001');
+  assert.equal('uuid' in claudeRecordToTurn(userRec('没有 uuid 的旧记录')), false);
 });
