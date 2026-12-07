@@ -15,8 +15,10 @@ import {
   maybeAutoCapture,
   postToolAutoCapture,
   readAutoCaptureState,
+  startAutoCaptureWatcher,
 } from '../../src/session/auto-capture.js';
 import { cwdToSessionSlug } from '../../src/session/transcript.js';
+import { cwdToClaudeSlug } from '../../src/session/transcript-claude.js';
 
 const BASE_POLICY = {
   session: {
@@ -212,11 +214,15 @@ test('路由：session scope + 候选工具才挂车；其他 scope/工具 → n
   assert.equal(isAutoCaptureCandidateTool('memory_scope'), false);
   assert.equal(AUTO_CAPTURE_TOOLS.has('memory_session_close'), false, 'close 不走挂车层（捕获在其 handler 内部执行）');
 
+  // B12：overrides 未带 env 时宿主判定读 process.env（本文件跑在 node --test 下时祖先链里
+  // 有真实宿主）——统一注入不含宿主的中性祖先链，让结果与运行环境无关（envOnly）。
+  const ancestry = ['/bin/sh scripts/sedimem-run.sh mcp', 'node versions/v1.4/src/mcp/server.js'];
+
   // 路由测试显式注入 sessionId（不读 DSH_SESSION_ID，避免测试环境泄漏）
   const hit = await postToolAutoCapture({
     state: { scope: 'session:20261114-2222-fix' },
     toolName: 'memory_write',
-    overrides: { ...f.base, sessionId: 'sess-1' },
+    overrides: { ...f.base, sessionId: 'sess-1', ancestry },
   });
   assert.equal(hit?.ran, true, 'session scope + memory_write → 触发挂车捕获');
 
@@ -229,7 +235,7 @@ test('路由：session scope + 候选工具才挂车；其他 scope/工具 → n
     state: { scope: 'repo:sedimem' },
     toolName: 'memory_write',
     args: { scope: 'session:20261114-2222-fix' },
-    overrides: { ...f.base, sessionId: 'sess-1', force: true },
+    overrides: { ...f.base, sessionId: 'sess-1', force: true, ancestry },
   });
   assert.equal(viaArgs?.ran, true, '参数 scope=session:* 优先于连接级 scope');
   // memory_session_* 的 --task 参数形态同样生效
@@ -237,7 +243,7 @@ test('路由：session scope + 候选工具才挂车；其他 scope/工具 → n
     state: { scope: 'repo:sedimem' },
     toolName: 'memory_session_status',
     args: { task: '20261114-2222-fix' },
-    overrides: { ...f.base, sessionId: 'sess-1', force: true },
+    overrides: { ...f.base, sessionId: 'sess-1', force: true, ancestry },
   });
   assert.equal(viaTask?.ran, true, '参数 task=<taskId> → session:<task>');
   // 参数给了非 session scope → 回退连接级（repo）→ 不触发
@@ -245,7 +251,7 @@ test('路由：session scope + 候选工具才挂车；其他 scope/工具 → n
     state: { scope: 'repo:sedimem' },
     toolName: 'memory_write',
     args: { scope: 'repo:other' },
-    overrides: f.base,
+    overrides: { ...f.base, ancestry },
   });
   assert.equal(viaBadArgs, null, '非 session 参数 scope 回退连接级判定');
   rmSync(f.memoHome, { recursive: true, force: true });
@@ -500,5 +506,163 @@ test('B10 上界：DSH 转录 mtime 未来 6 小时 → 挂车兜底与周期扫
   rmSync(f.memoHome, { recursive: true, force: true });
   rmSync(f.cwd, { recursive: true, force: true });
   rmSync(empty, { recursive: true, force: true });
+});
+
+// ── B12（终审 R3-7）：cwd 兜底按宿主限定（harnessKind）──
+
+/** b10Fixture 之上再放一份同 cwd、同样新鲜的 Claude 转录（两种候选并存时按 harnessKind 择一）。 */
+function b12FixtureWithClaude(mtimeMs) {
+  const f = b10Fixture(mtimeMs);
+  const claudeRoot = path.join(f.memoHome, 'claude-root');
+  const claudeFile = path.join(claudeRoot, cwdToClaudeSlug(f.cwd), '22222222-2222-4222-8222-222222222222.jsonl');
+  mkdirSync(path.dirname(claudeFile), { recursive: true });
+  writeFileSync(claudeFile, `${JSON.stringify({ type: 'user', uuid: 'u-b12', cwd: f.cwd, timestamp: '2026-12-01T09:00:00.000Z', message: { role: 'user', content: 'Claude 会话的发言（合成）' } })}\n`);
+  const when = new Date(mtimeMs);
+  utimesSync(claudeFile, when, when);
+  return { ...f, claudeRoot, claudeFile };
+}
+
+test('B12 harnessKind 限定 cwd 兜底：harness=claude 时同 cwd 有新鲜 DSH + Claude 转录 → 只捕 Claude（不传则按 DSH 优先的既有顺序）', async () => {
+  const f = b12FixtureWithClaude(B10_NOW - 1000);
+  const r = await maybeAutoCapture({ ...f.base, harnessKind: 'claude', claudeRoot: f.claudeRoot });
+  assert.equal(r.ran, true, `应捕获：${JSON.stringify(r)}`);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].sourceKind, 'claude', 'harnessKind=claude → 只在 Claude 转录里找');
+  assert.equal(f.calls[0].claudeFile, f.claudeFile);
+  // 对照：不传 harnessKind（无宿主信息的既有形态）→ 保持 DSH → Codex → Claude → agy 顺序，捕到 DSH
+  const f2 = b12FixtureWithClaude(B10_NOW - 1000);
+  const r2 = await maybeAutoCapture(f2.base);
+  assert.equal(r2.ran, true);
+  assert.equal(f2.calls[0].sourceKind, 'dsh', '无 harnessKind → 既有顺序 DSH 优先（行为不变）');
+  for (const x of [f, f2]) {
+    rmSync(x.memoHome, { recursive: true, force: true });
+    rmSync(x.cwd, { recursive: true, force: true });
+  }
+});
+
+test('B12 harnessKind 未知 kind → no-transcript fail-closed（终审 R3-11 空落地，不回退全宿主扫描）', async () => {
+  const f = b10Fixture(B10_NOW - 1000);
+  const r = await maybeAutoCapture({ ...f.base, harnessKind: 'nope' });
+  assert.deepEqual([r.ran, r.reason], [false, 'no-transcript'], `实际 ${JSON.stringify(r)}`);
+  assert.equal(f.calls.length, 0, '不得回退到全宿主扫描去捕 DSH');
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('B12 cwdFallbackMaxAgeMs 非法值（-1）回落默认 90s：1 秒前的转录照常捕获（时限两处空落地 R3-11）', async () => {
+  const f = b10Fixture(B10_NOW - 1000);
+  const policy = JSON.parse(JSON.stringify(BASE_POLICY));
+  policy.session.ledger.autoCapture.cwdFallbackMaxAgeMs = -1;
+  const r = await maybeAutoCapture({ ...f.base, policy, harnessKind: 'dsh' });
+  assert.equal(r.ran, true, `非法 maxAge 应回落默认 90s 而不是把窗口收成 0：${JSON.stringify(r)}`);
+  assert.equal(f.calls.length, 1);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+// ── B12（终审 R3-5）：打墓碑失败不静默 ──
+
+test('B12 maybeAutoCapture 成功返回值带 captureTask 的 staleTombstoneErrors（丢弃此字段此用例必红）', async () => {
+  const f = makeFixture();
+  const impl = async () => ({
+    created: 1, skipped: 0,
+    segments: [{ source: { kind: 'dsh', sessionId: 'sess-1' } }],
+    staleTombstoneErrors: [{ id: 'seg_old1', code: 'E_LOCK_TIMEOUT', message: 'withLock: timed out' }],
+  });
+  const r = await maybeAutoCapture({ ...f.base, sessionId: 'sess-1', captureTaskImpl: impl });
+  assert.equal(r.ran, true);
+  assert.deepEqual(r.staleTombstoneErrors, [{ id: 'seg_old1', code: 'E_LOCK_TIMEOUT', message: 'withLock: timed out' }]);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('B12 watcher：无歧义宿主把 harnessKind 传给 maybeAutoCapture；tombstone 失败时 log 收到含段 id 与错误码的记录', async () => {
+  const f = makeFixture();
+  // watcher 按 listOpenTaskIds 找 open 任务（meta.json 的 status 字段）——夹具补一个
+  writeFileSync(path.join(f.memoHome, 'sessions', '20261114-2222-fix', 'meta.json'), `${JSON.stringify({ taskId: '20261114-2222-fix', status: 'open' })}\n`);
+  const prevCode = process.env.CLAUDECODE;
+  const prevAncestry = process.env.MEMO_HOST_ANCESTRY;
+  const watcherCalls = [];
+  const logLines = [];
+  try {
+    // 注入明确的宿主判定输入（与运行环境无关）：env 标记 claude + 祖先链最近宿主 claude
+    process.env.CLAUDECODE = '1';
+    process.env.MEMO_HOST_ANCESTRY = JSON.stringify(['claude --workdir /tmp/demo-project']);
+    const w = startAutoCaptureWatcher({
+      memoHome: f.memoHome,
+      intervalMs: 60_000,
+      policy: BASE_POLICY,
+      clock: f.clock,
+      maybeImpl: async (args) => {
+        watcherCalls.push(args);
+        return {
+          ran: true, reason: 'forced', created: 0, skipped: 1, segments: 0,
+          staleTombstoneErrors: [{ id: 'seg_old1', code: 'E_LOCK_TIMEOUT', message: 'withLock: timed out' }],
+        };
+      },
+      log: (line) => logLines.push(line),
+      pidFile: path.join(f.memoHome, 'autocapture-watch.b12.pid'),
+    });
+    assert.equal(w.started, true);
+    for (let i = 0; i < 200 && watcherCalls.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50)); // tick 的 log 紧跟 maybeImpl 之后落笔
+    w.stop();
+    assert.ok(watcherCalls.length >= 1, 'watcher 至少跑了一轮 tick');
+    assert.equal(watcherCalls[0].harnessKind, 'claude', '无歧义宿主 → harnessKind 透传 maybeAutoCapture');
+    const tombLine = logLines.find((l) => l.includes('seg_old1'));
+    assert.ok(tombLine, `log 应有墓碑失败记录：${JSON.stringify(logLines)}`);
+    assert.ok(tombLine.includes('E_LOCK_TIMEOUT'), 'log 记录含错误码');
+  } finally {
+    if (prevCode === undefined) delete process.env.CLAUDECODE;
+    else process.env.CLAUDECODE = prevCode;
+    if (prevAncestry === undefined) delete process.env.MEMO_HOST_ANCESTRY;
+    else process.env.MEMO_HOST_ANCESTRY = prevAncestry;
+    rmSync(f.memoHome, { recursive: true, force: true });
+    rmSync(f.cwd, { recursive: true, force: true });
+  }
+});
+
+test('B12 watcher：宿主歧义时不传 harnessKind（各任务保持既有全宿主顺序）', async () => {
+  const f = makeFixture();
+  writeFileSync(path.join(f.memoHome, 'sessions', '20261114-2222-fix', 'meta.json'), `${JSON.stringify({ taskId: '20261114-2222-fix', status: 'open' })}\n`);
+  const prevDsh = process.env.DSH_SESSION_ID;
+  const prevClaude = process.env.CLAUDECODE;
+  const prevAncestry = process.env.MEMO_HOST_ANCESTRY;
+  const watcherCalls = [];
+  try {
+    // 自带完整的二义输入（与运行环境无关）：两个宿主的 env 命中 + 无宿主的中性链 → envOnly 多命中 → 歧义
+    process.env.DSH_SESSION_ID = 'dsh-x';
+    process.env.CLAUDECODE = '1';
+    process.env.MEMO_HOST_ANCESTRY = JSON.stringify(['/bin/sh scripts/sedimem-run.sh mcp']);
+    const w = startAutoCaptureWatcher({
+      memoHome: f.memoHome,
+      intervalMs: 60_000,
+      policy: BASE_POLICY,
+      clock: f.clock,
+      maybeImpl: async (args) => {
+        watcherCalls.push(args);
+        return { ran: false };
+      },
+      pidFile: path.join(f.memoHome, 'autocapture-watch.b12b.pid'),
+    });
+    assert.equal(w.started, true);
+    for (let i = 0; i < 200 && watcherCalls.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    w.stop();
+    assert.ok(watcherCalls.length >= 1);
+    assert.equal('harnessKind' in watcherCalls[0], false, '歧义宿主 → 不传 harnessKind');
+  } finally {
+    if (prevDsh === undefined) delete process.env.DSH_SESSION_ID;
+    else process.env.DSH_SESSION_ID = prevDsh;
+    if (prevClaude === undefined) delete process.env.CLAUDECODE;
+    else process.env.CLAUDECODE = prevClaude;
+    if (prevAncestry === undefined) delete process.env.MEMO_HOST_ANCESTRY;
+    else process.env.MEMO_HOST_ANCESTRY = prevAncestry;
+    rmSync(f.memoHome, { recursive: true, force: true });
+    rmSync(f.cwd, { recursive: true, force: true });
+  }
 });
 

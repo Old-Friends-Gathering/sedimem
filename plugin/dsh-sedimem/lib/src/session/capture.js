@@ -457,9 +457,11 @@ export function extractSegment({
  * 可读标记，brief / 段列表 / index 会把被撤回的旧决定与新决定并列成现行事实。复用 deleteSegment
  * 的墓碑机制（append 一行 segment-tombstone，原行不删不改；readSegments 过滤带墓碑的段）。
  * 必须在全部新段追加成功之后调用：追加失败时旧段还在（宁可重复，不可丢失）。
- * 单个墓碑失败不抛出——记进返回的 staleTombstoneErrors，新段照常返回。
+ * 单个墓碑失败不抛出——记进返回的 staleTombstoneErrors（含 id 与错误码），新段照常返回；
+ * 失败清单随 captureTask / maybeAutoCapture 的成功返回值带出（B12，终审 R3-5：失败不得静默）。
+ * 失败后的状态：新段已写入、旧段仍可见（与新段并列）；下次捕获（含零新段）会重试打墓碑。
  * @param {{memoHome: string, taskId: string, staleIds: string[], clock?: object}} args
- * @returns {Array<{id: string, message: string}>} 失败清单（全部成功为空数组）
+ * @returns {Array<{id: string, code: string, message: string}>} 失败清单（全部成功为空数组）
  */
 async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
   const errors = [];
@@ -467,7 +469,11 @@ async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
     try {
       await deleteSegment({ memoHome, taskId, id, reason: 'transcript-rewritten', clock });
     } catch (e) {
-      errors.push({ id, message: e?.message ?? String(e) });
+      errors.push({
+        id,
+        code: typeof e?.code === 'string' && e.code !== '' ? e.code : 'E_TOMBSTONE_FAILED',
+        message: e?.message ?? String(e),
+      });
     }
   }
   return errors;

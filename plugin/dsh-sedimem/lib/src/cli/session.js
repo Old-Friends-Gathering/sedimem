@@ -405,11 +405,22 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
         llmPort,
         dryRun: opts['dry-run'] === true,
       });
+      // B12（终审零散项）：结构化输出里有 staleTombstoneErrors / sourceStats 时文本也带一行
+      //（非空才带）；agy 全部步未完成时不写「已覆盖全部 turn」（按 incompleteSteps 给出步数）。
+      const stats = res.sourceStats;
+      const incomplete = stats && Number.isFinite(stats.incompleteSteps) ? stats.incompleteSteps : 0;
       const tail = res.segments.length === 0
-        ? '没有新的对话可捕获（已覆盖全部 turn）'
+        ? (incomplete > 0
+          ? `没有新的对话可捕获；${incomplete} 步尚未完成`
+          : '没有新的对话可捕获（已覆盖全部 turn）')
         : res.segments.map((g) => `  ${g.fromSeq}–${g.toSeq} · ${g.summary.slice(0, 48)}`).join('\n');
+      const tombs = Array.isArray(res.staleTombstoneErrors) ? res.staleTombstoneErrors : [];
+      const tombLine = tombs.length > 0
+        ? `警告：${tombs.length} 个失效旧段打墓碑失败（旧段暂与新段并列，下次捕获会重试）：`
+          + `${tombs.map((t) => `${String(t.id).slice(-6)}${t.code ? `(${t.code})` : ''}`).join(', ')}\n`
+        : '';
       return emit(
-        `capture ${scope}: created=${res.created} skipped=${res.skipped}${opts['dry-run'] === true ? '（dry-run，未落盘）' : ''}\n${tail}\n`,
+        `${tombLine}capture ${scope}: created=${res.created} skipped=${res.skipped}${opts['dry-run'] === true ? '（dry-run，未落盘）' : ''}\n${tail}\n`,
         { scope, ...res },
       );
     }

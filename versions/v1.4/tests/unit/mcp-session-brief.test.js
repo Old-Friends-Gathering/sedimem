@@ -31,7 +31,15 @@ function hostFreeEnv() {
 /** 极简 MCP stdio 客户端：串行发一行请求，等对应 id 的响应行 */
 function startServer(memoHome, memScope, { envOverrides, cwd } = {}) {
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...hostFreeEnv(), MEMO_HOME: memoHome, MEMO_SCOPE: memScope ?? 'repo:mcp-brief-test', ...(envOverrides ?? {}) },
+    env: {
+      ...hostFreeEnv(),
+      MEMO_HOME: memoHome,
+      MEMO_SCOPE: memScope ?? 'repo:mcp-brief-test',
+      // B12（终审 R3-2）：真实 server 子进程的宿主判定依赖祖先链——统一注入中性链（空），
+      // 不再依赖运行环境的真实祖先链；需要宿主链的用例在 envOverrides 里给明确的链。
+      MEMO_HOST_ANCESTRY: '[]',
+      ...(envOverrides ?? {}),
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
     ...(cwd ? { cwd } : {}),
   });
@@ -96,6 +104,9 @@ async function withServer(fn, { memScope } = {}) {
 // ── B10：memory_session_close 的收官捕获走 detectHarnessEnv（不再只认 DSH_SESSION_ID）──
 // 收官捕获改回只认 DSH_SESSION_ID 的话，嵌套宿主关库会把「外层」DSH 转录写进内层账本——
 // 本用例在真实 stdio server 子进程里钉住「外层 DSH 的段绝不入账」。
+// B12（终审 R3-2）：用例经 MEMO_HOST_ANCESTRY 注入明确的祖先链（正向嵌套：内层 claude 最近、
+// 外层 dsh 更远），不再依赖运行环境的真实祖先链——注入覆盖后，本用例在宿主祖先链（DSH 桌面版、
+// Claude Code、孤儿化中性链）下跑结果都相同。
 test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账（改回只认 DSH_SESSION_ID 此用例必红）', async () => {
   const { cwdToSessionSlug } = await import('../../src/session/transcript.js');
   const { cwdToClaudeSlug } = await import('../../src/session/transcript-claude.js');
@@ -125,6 +136,8 @@ test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账
     envOverrides: {
       HOME: home, MEMO_CAPTURE_CWD: demoCwd,
       DSH_SESSION_ID: 'dsh-outer', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: SID,
+      // 正向嵌套（外层 DSH → 内层 Claude）的链：内层 claude 最近、外层 dsh 更远（从近到远）
+      MEMO_HOST_ANCESTRY: JSON.stringify(['claude --workdir ' + demoCwd, 'dsh mcp serve']),
     },
   });
   try {
@@ -149,6 +162,12 @@ test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账
       : [];
     for (const seg of segs) {
       assert.notEqual(seg.source?.sessionId, 'dsh-outer', `外层 DSH 转录不得入账：${seg.summary}`);
+    }
+    // B12：「在宿主祖先链下跑结果不变」——注入覆盖后结果与运行环境无关：入账的段必须全部
+    // 来自内层 Claude 转录（mutation 把宿主判回外层 claude/dsh 时，来源 kind 会漂移，此断言变红）。
+    for (const seg of segs) {
+      assert.equal(seg.source?.kind, 'claude', `入账段应全部来自内层 Claude：${seg.summary}`);
+      assert.equal(seg.source?.sessionId, SID, `入账段应来自内层会话 ${SID}：${seg.summary}`);
     }
   } finally {
     cli.kill();
@@ -287,4 +306,259 @@ test('memory_session_segments：精简段列表（id/区间/mode/quarantined/sum
     assert.equal(unknown.isError, true);
     assert.match(unknown.text, /未知参数/);
   });
+});
+
+// ── B12（终审 R3-B1 blocker + majors）：宿主判定的真实形态——由最近的非包装祖先决定宿主 ──
+// 终审探针的四个形态 S1 / S2 / S5 / S7 与包装 shell 形态 S6，端到端复现（真实 stdio server +
+// 沙箱 HOME + 经 MEMO_HOST_ANCESTRY 注入的祖先链；不需要假宿主二进制，链上的宿主行按
+// classifyAncestorLine 的可执行名规则被认出）。账本里不得出现外层会话的段、不得登记外层会话 id；
+// 内层宿主（无 env 标记形态）应按同 cwd 的新鲜内层转录捕获。
+const B12_SID_OUTER = '11111111-1111-4111-8111-111111111111';
+const B12_SID_INNER_DSH = 'dsh-inner';
+const B12_SID_INNER_CODEX = '44444444-4444-4444-8444-444444444444';
+const B12_CWD = '/tmp/b12-e2e-demo-project';
+
+/** 沙箱 HOME 里写一份 1 秒前的 Claude 转录（外层 / 干扰用），返回文件路径。 */
+async function b12WriteClaude(home, sid, text, mtime) {
+  const { cwdToClaudeSlug } = await import('../../src/session/transcript-claude.js');
+  const { mkdirSync, writeFileSync, utimesSync } = await import('node:fs');
+  const nodePath = await import('node:path');
+  const f = nodePath.join(home, '.claude', 'projects', cwdToClaudeSlug(B12_CWD), `${sid}.jsonl`);
+  mkdirSync(nodePath.dirname(f), { recursive: true });
+  const line = (uuid, role, t) => JSON.stringify({ type: role, uuid, cwd: B12_CWD, timestamp: '2026-12-01T09:00:00.000Z', message: { role, content: t } });
+  writeFileSync(f, `${line('u-1', 'user', text), ''}` && `${line('u-1', 'user', text)}\n${line('a-1', 'assistant', `决定：${text}的结论`)}\n`);
+  utimesSync(f, new Date(mtime), new Date(mtime));
+  return f;
+}
+
+/** 沙箱 HOME 里写一份 1 秒前的 DSH 转录（zstd 压缩）。 */
+async function b12WriteDsh(home, sid, text, mtime) {
+  const { cwdToSessionSlug } = await import('../../src/session/transcript.js');
+  const { mkdirSync, writeFileSync, utimesSync } = await import('node:fs');
+  const zlib = await import('node:zlib');
+  const nodePath = await import('node:path');
+  const f = nodePath.join(home, '.dsh', 'sessions', cwdToSessionSlug(B12_CWD), sid, 'session.v4.jsonl.zstd');
+  mkdirSync(nodePath.dirname(f), { recursive: true });
+  const events = [
+    { type: 'turn/start', seq: 1, time: 1790000000000, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text }], role: 'user' } },
+    { type: 'assistant/message', seq: 3, time: 1790000000002, data: { message: { content: [{ type: 'text', text: `决定：${text}的结论` }], role: 'assistant' } } },
+  ];
+  writeFileSync(f, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
+  utimesSync(f, new Date(mtime), new Date(mtime));
+  return f;
+}
+
+/** 沙箱 HOME 里写一份 1 秒前的 Codex rollout（session_meta + response_item）。 */
+async function b12WriteCodex(home, sid, text, mtime) {
+  const { mkdirSync, writeFileSync, utimesSync } = await import('node:fs');
+  const nodePath = await import('node:path');
+  const t = new Date(mtime);
+  const y = String(t.getFullYear());
+  const m = String(t.getMonth() + 1).padStart(2, '0');
+  const d = String(t.getDate()).padStart(2, '0');
+  const f = nodePath.join(home, '.codex', 'sessions', y, m, d, `rollout-b12-${sid}.jsonl`);
+  mkdirSync(nodePath.dirname(f), { recursive: true });
+  const iso = new Date(mtime).toISOString();
+  const lines = [
+    JSON.stringify({ timestamp: iso, type: 'session_meta', payload: { session_id: sid, cwd: B12_CWD } }),
+    JSON.stringify({ timestamp: iso, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }),
+    JSON.stringify({ timestamp: iso, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `决定：${text}的结论` }] } }),
+  ];
+  writeFileSync(f, `${lines.join('\n')}\n`);
+  utimesSync(f, new Date(mtime), new Date(mtime));
+  return f;
+}
+
+/**
+ * 一个终审形态的端到端：按注入的祖先链起真实 server → memory_write（挂车捕获）→ close（收官捕获）。
+ * 断言：账本段全部来自 innerKind/innerSid（inner 不给 id 时来源 sid 是内层转录自己的 id）、
+ * hostSessionIds 不含任何外层会话 id。返回 write / close 的 autoCapture 供用例细看。
+ */
+async function b12Scenario(t, { label, chain, env, writeInner, outerIds }) {
+  const { mkdtempSync, readFileSync, existsSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const home = mkdtempSync(join(tmpdir(), 'memo-b12-s-'));
+  const memoHome = join(home, 'memo');
+  const now = Date.now();
+  await writeInner(home, now - 1000);
+  // 外层 / 干扰转录：同 cwd 放满另外三家的新鲜转录——一旦宿主判错或兜底越界就会捕错份。
+  // Codex 干扰份放 1 分钟前：它与内层同宿主同 cwd，cwd 兜底按「mtime 最新」择优，内层必须赢。
+  await b12WriteClaude(home, B12_SID_OUTER, '外层 Claude Code 会话的发言', now - 1000);
+  await b12WriteDsh(home, 'dsh-outer', '外层 DSH 会话的发言', now - 1000);
+  await b12WriteCodex(home, B12_SID_INNER_CODEX, '外层 Codex 会话的发言', now - 60_000);
+  const cli = startServer(memoHome, 'repo:b12-scenario', {
+    envOverrides: {
+      HOME: home, MEMO_CAPTURE_CWD: B12_CWD,
+      ...env,
+      MEMO_HOST_ANCESTRY: JSON.stringify(chain),
+    },
+  });
+  try {
+    await cli.call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'b12', version: '1' } });
+    const started = await cli.tool('memory_session_start', { title: label });
+    const scope = started.structured.scope;
+    const taskId = scope.slice('session:'.length);
+    // 挂车捕获只维护已有账本（ledgerDirExists）：meta.json 在真实流程里由 memo session bind
+    // 建立——这里与终审探针同款预置，让挂车与收官两条路径都可达。
+    const { mkdirSync: mkDir, writeFileSync: wrFile } = await import('node:fs');
+    mkDir(join(memoHome, 'sessions', taskId), { recursive: true });
+    wrFile(join(memoHome, 'sessions', taskId, 'meta.json'), `${JSON.stringify({ taskId, status: 'open' })}\n`);
+    const w = await cli.tool('memory_write', { text: `决定：${label} 的记录`, kind: 'decision', title: label, scope });
+    const closed = await cli.tool('memory_session_close', { scope });
+    assert.equal(closed.isError, false, closed.text);
+    const segFile = join(memoHome, 'sessions', taskId, 'segments.jsonl');
+    const segs = existsSync(segFile)
+      ? readFileSync(segFile, 'utf8').split('\n').filter((l) => l.trim() !== '').map((l) => JSON.parse(l)).filter((r) => r.kind !== 'segment-tombstone')
+      : [];
+    const meta = JSON.parse(readFileSync(join(memoHome, 'sessions', taskId, 'meta.json'), 'utf8'));
+    const bound = Array.isArray(meta.hostSessionIds) ? meta.hostSessionIds : [];
+    return { w, closed, segs, bound };
+  } finally {
+    cli.kill();
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test('B12 S1：内层 codex（无 env 标记）/ 外层 claude → 捕内层 Codex 转录，外层不入账', async () => {
+  const { w, closed, segs, bound } = await b12Scenario(this, {
+    label: 'S1 inner-codex',
+    chain: ['codex exec --sandbox', 'claude --workdir /tmp/x'],
+    env: { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: B12_SID_OUTER },
+    writeInner: (home, mtime) => b12WriteCodex(home, `55555555-5555-4555-8555-555555555555`, '内层 Codex 会话的发言', mtime),
+    outerIds: [B12_SID_OUTER],
+  });
+  assert.ok(segs.length >= 1, `应捕到内层 Codex 转录：write=${JSON.stringify(w.structured?.autoCapture)} close=${JSON.stringify(closed.structured?.autoCapture)}`);
+  for (const seg of segs) {
+    assert.equal(seg.source?.kind, 'codex', `段来源应为 codex：${seg.summary}`);
+    assert.equal(seg.source?.sessionId, '55555555-5555-4555-8555-555555555555', `段应来自内层 Codex 转录：${seg.summary}`);
+  }
+  for (const outer of [B12_SID_OUTER, 'dsh-outer']) {
+    assert.ok(!bound.includes(outer), `外层会话 id ${outer} 不得登记（实际 ${JSON.stringify(bound)}）`);
+    for (const seg of segs) assert.notEqual(seg.source?.sessionId, outer, `外层转录不得入账：${seg.summary}`);
+  }
+});
+
+test('B12 S2：内层 dsh（DSH client 清掉 DSH_*）/ 外层 claude → 捕内层 DSH 转录（单命中不查祖先链的旧实现必红）', async () => {
+  const { w, closed, segs, bound } = await b12Scenario(this, {
+    label: 'S2 inner-dsh',
+    chain: ['dsh mcp serve', 'claude --workdir /tmp/x'],
+    env: { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: B12_SID_OUTER },
+    writeInner: (home, mtime) => b12WriteDsh(home, B12_SID_INNER_DSH, '内层 DSH 会话的发言', mtime),
+    outerIds: [B12_SID_OUTER],
+  });
+  assert.ok(segs.length >= 1, `应捕到内层 DSH 转录：write=${JSON.stringify(w.structured?.autoCapture)} close=${JSON.stringify(closed.structured?.autoCapture)}`);
+  for (const seg of segs) {
+    assert.equal(seg.source?.kind, 'dsh', `段来源应为 dsh：${seg.summary}`);
+    assert.equal(seg.source?.sessionId, B12_SID_INNER_DSH, `段应来自内层 DSH 转录：${seg.summary}`);
+  }
+  assert.ok(!bound.includes(B12_SID_OUTER), `外层 claude 的会话 id 不得登记（实际 ${JSON.stringify(bound)}）`);
+  for (const seg of segs) assert.notEqual(seg.source?.sessionId, B12_SID_OUTER, '外层 claude 转录不得入账');
+});
+
+test('B12 S5：内层 codex / 外层 dsh（env 只有外层 DSH_SESSION_ID）→ 捕内层 Codex，外层 DSH 不入账', async () => {
+  const { segs, bound } = await b12Scenario(this, {
+    label: 'S5 outer-dsh',
+    chain: ['codex exec --sandbox', 'dsh mcp serve'],
+    env: { DSH_SESSION_ID: 'dsh-outer' },
+    writeInner: (home, mtime) => b12WriteCodex(home, '66666666-6666-4666-8666-666666666666', '内层 Codex 会话的发言', mtime),
+    outerIds: ['dsh-outer'],
+  });
+  assert.ok(segs.length >= 1, '应捕到内层 Codex 转录');
+  for (const seg of segs) {
+    assert.equal(seg.source?.kind, 'codex', `段来源应为 codex：${seg.summary}`);
+    assert.equal(seg.source?.sessionId, '66666666-6666-4666-8666-666666666666');
+  }
+  assert.ok(!bound.includes('dsh-outer'), '外层 DSH 会话 id 不得登记');
+  for (const seg of segs) assert.notEqual(seg.source?.sessionId, 'dsh-outer', '外层 DSH 转录不得入账');
+});
+
+test('B12 S7：三标记齐全（外层 dsh + 外层 claude）但最近宿主祖先是 codex → 捕内层 Codex（判给外层 claude 的旧实现必红）', async () => {
+  const { segs, bound } = await b12Scenario(this, {
+    label: 'S7 nearest-codex',
+    chain: ['codex exec --sandbox', 'claude --workdir /tmp/x', 'dsh mcp serve'],
+    env: { DSH_SESSION_ID: 'dsh-outer', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: B12_SID_OUTER },
+    writeInner: (home, mtime) => b12WriteCodex(home, '77777777-7777-4777-8777-777777777777', '内层 Codex 会话的发言', mtime),
+    outerIds: ['dsh-outer', B12_SID_OUTER],
+  });
+  assert.ok(segs.length >= 1, '应捕到内层 Codex 转录');
+  for (const seg of segs) {
+    assert.equal(seg.source?.kind, 'codex', `段来源应为 codex：${seg.summary}`);
+    assert.equal(seg.source?.sessionId, '77777777-7777-4777-8777-777777777777');
+  }
+  for (const outer of ['dsh-outer', B12_SID_OUTER]) {
+    assert.ok(!bound.includes(outer), `外层会话 id ${outer} 不得登记`);
+    for (const seg of segs) assert.notEqual(seg.source?.sessionId, outer, '外层转录不得入账');
+  }
+});
+
+test('B12 S6：包装 shell 命令串里有裸 claude（比 dsh 更近的祖先）→ 不得判给外层 claude（S6 用例）', async () => {
+  const { segs, bound } = await b12Scenario(this, {
+    label: 'S6 wrapper-shell',
+    chain: ['/bin/sh -c claude --version >/dev/null 2>&1; exec "$0" "$@"', 'dsh mcp serve', 'claude --workdir /tmp/x'],
+    env: { DSH_SESSION_ID: B12_SID_INNER_DSH, CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: B12_SID_OUTER },
+    writeInner: (home, mtime) => b12WriteDsh(home, B12_SID_INNER_DSH, '内层 DSH 会话的发言', mtime),
+    outerIds: [B12_SID_OUTER],
+  });
+  assert.ok(segs.length >= 1, '应捕到内层 DSH 转录');
+  for (const seg of segs) {
+    assert.equal(seg.source?.kind, 'dsh', `shell 是包装，宿主应是链上更远的 dsh 而非 claude：${seg.summary}`);
+    assert.equal(seg.source?.sessionId, B12_SID_INNER_DSH);
+  }
+  assert.ok(!bound.includes(B12_SID_OUTER), '外层 claude 会话 id 不得登记');
+});
+
+test('B12 收官捕获按宿主限定 cwd 兜底：harness=claude（仅 CLAUDECODE、无会话 id）时同 cwd 有新鲜 DSH + Claude 转录 → 只捕 Claude（收官捕获不传 harnessKind 此用例必红）', async () => {
+  const { cwdToSessionSlug } = await import('../../src/session/transcript.js');
+  const { cwdToClaudeSlug } = await import('../../src/session/transcript-claude.js');
+  const { mkdirSync, utimesSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync } = await import('node:fs');
+  const zlib = await import('node:zlib');
+  const nodePath = await import('node:path');
+  const demoCwd = '/tmp/b12-close-claude-project';
+  const home = mkdtempSync(join(tmpdir(), 'memo-b12-closecl-'));
+  const memoHome = join(home, 'memo');
+  const now = Date.now();
+  // 同 cwd：1 秒前的 DSH 转录 + 1 秒前的 Claude 转录并存
+  const dshFile = nodePath.join(home, '.dsh', 'sessions', cwdToSessionSlug(demoCwd), 'dsh-x', 'session.v4.jsonl.zstd');
+  mkdirSync(nodePath.dirname(dshFile), { recursive: true });
+  const events = [
+    { type: 'turn/start', seq: 1, time: 1790000000000, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text: 'DSH 会话的发言' }], role: 'user' } },
+    { type: 'assistant/message', seq: 3, time: 1790000000002, data: { message: { content: [{ type: 'text', text: '决定：DSH 会话的结论' }], role: 'assistant' } } },
+  ];
+  writeFileSync(dshFile, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
+  utimesSync(dshFile, new Date(now - 1000), new Date(now - 1000));
+  const claudeFile = nodePath.join(home, '.claude', 'projects', cwdToClaudeSlug(demoCwd), '99999999-9999-4999-8999-999999999999.jsonl');
+  mkdirSync(nodePath.dirname(claudeFile), { recursive: true });
+  const cl = (uuid, role, text) => JSON.stringify({ type: role, uuid, cwd: demoCwd, timestamp: '2026-12-01T09:00:00.000Z', message: { role, content: text } });
+  writeFileSync(claudeFile, `${cl('u-c1', 'user', 'Claude 会话的发言')}\n${cl('a-c1', 'assistant', '决定：Claude 会话的结论')}\n`);
+  utimesSync(claudeFile, new Date(now - 1000), new Date(now - 1000));
+
+  const cli = startServer(memoHome, 'repo:b12-closecl', {
+    envOverrides: {
+      HOME: home, MEMO_CAPTURE_CWD: demoCwd, CLAUDECODE: '1',
+      MEMO_HOST_ANCESTRY: JSON.stringify(['claude --workdir /tmp/x']),
+    },
+  });
+  try {
+    await cli.call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'b12', version: '1' } });
+    const started = await cli.tool('memory_session_start', { title: 'b12 close claude' });
+    const scope = started.structured.scope;
+    const taskId = scope.slice('session:'.length);
+    const closed = await cli.tool('memory_session_close', { scope });
+    assert.equal(closed.isError, false, closed.text);
+    const segFile = nodePath.join(memoHome, 'sessions', taskId, 'segments.jsonl');
+    const segs = existsSync(segFile)
+      ? readFileSync(segFile, 'utf8').split('\n').filter((l) => l.trim() !== '').map((l) => JSON.parse(l)).filter((r) => r.kind !== 'segment-tombstone')
+      : [];
+    assert.ok(segs.length >= 1, `收官捕获应落段：${JSON.stringify(closed.structured?.autoCapture)}`);
+    for (const seg of segs) {
+      assert.equal(seg.source?.kind, 'claude', `harness=claude 只捕 Claude 转录：${seg.summary}`);
+      assert.equal(seg.source?.sessionId, '99999999-9999-4999-8999-999999999999');
+      assert.notEqual(seg.source?.sessionId, 'dsh-x', '不得捕同 cwd 的 DSH 转录');
+    }
+  } finally {
+    cli.kill();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

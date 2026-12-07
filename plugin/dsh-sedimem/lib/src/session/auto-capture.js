@@ -321,15 +321,63 @@ export function decideAutoCapture({ memoHome, taskId, policy = defaultPolicy, cl
 }
 
 /**
+ * cwd 兜底按宿主限定（B12，终审 R3-7）：在 kind 宿主**自己的转录**里找「新鲜」候选。
+ * 三处共用（挂车层 cwd 兜底 / 周期扫描 / 收官捕获的 maybeAutoCapture harnessKind 路径），
+ * 时限与上界一致：候选 mtime 必须落在 [now - maxAgeMs, now + CWD_FALLBACK_FUTURE_SLACK_MS]。
+ * 未知 kind 显式返回 null（终审 R3-11 空落地：将来加宿主时不会误捕 DSH）。
+ * 返回 {kind, probe, sessionId, file?}（dsh 无 file——读转录时按 cwd slug 再定位），没有新鲜候选 → null。
+ */
+function scanHostCwdTranscript(kind, {
+  cwd, now, maxAgeMs, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb,
+} = {}) {
+  if (!cwd || !Number.isFinite(now)) return null;
+  const max = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : DEFAULTS.cwdFallbackMaxAgeMs;
+  const minMtimeMs = now - max;
+  const maxMtimeMs = now + CWD_FALLBACK_FUTURE_SLACK_MS;
+  const fresh = (probe) => (probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= maxMtimeMs ? probe : null);
+  if (kind === 'codex') {
+    const file = findLatestCodexRollout({ sessionsRoot: codexRoot || codexSessionsRoot(), cwd, now });
+    const probe = fresh(probeCodexTranscript({ file }));
+    return probe ? { kind, probe, sessionId: codexIdFromPath(file), file } : null;
+  }
+  if (kind === 'claude') {
+    const file = findLatestClaudeTranscript({ projectsRoot: claudeRoot || claudeProjectsRoot(), cwd, now });
+    const probe = fresh(probeClaudeTranscript({ file }));
+    return probe ? { kind, probe, sessionId: claudeSessionIdFromPath(file), file } : null;
+  }
+  if (kind === 'agy') {
+    const file = findLatestAgyConversation({
+      conversationsRoot: agyRoot || defaultAgyConversationsRoot(),
+      summariesDb: agySummariesDb || defaultAgySummariesDb(),
+      cwd,
+      now,
+    });
+    const probe = fresh(probeAgyConversation({ file }));
+    return probe ? { kind, probe, sessionId: agySessionIdFromPath(file), file } : null;
+  }
+  // dsh：进程 cwd 折算 slug 目录下 mtime 最新的转录（绑定顺序 ③）。只在兜底链末位走到
+  //（注册表里 dsh 没有 envMark，有 DSH_SESSION_ID 时已经拿到 sid）。
+  if (kind !== 'dsh') return null;
+  const probe = fresh(probeTranscript({ cwd, sessionsRoot }));
+  return probe ? { kind, probe, sessionId: probe.sessionId } : null;
+}
+
+/**
  * 挂车自动捕获。返回（成功）：
- *   { ran:true, reason, created, skipped, segments }
+ *   { ran:true, reason, created, skipped, segments, staleTombstoneErrors? }
+ *   staleTombstoneErrors：本次 captureTask 带回的「失效段打墓碑失败清单」（B12，仅非空时带上——
+ *   失败不得静默：读视图里被撤回的旧决定仍与新段并列，调用方要能看见）。
  * （跳过/失败）：
  *   { ran:false, reason, code?, message? }
  * captureOnClose 场景传 force:true + captureOnClose:true —— 额外要求 policy 允许 close 捕获。
+ * B12 新增可选入参 harnessKind：调用方（周期扫描 / 收官捕获）传 detectHarnessEnv(process.env)
+ * 的无歧义 kind——没有会话 id、按 cwd 兜底时只在**该宿主**的转录里找（时限与挂车层一致）；
+ * 歧义时调用方不传（收官捕获歧义时照旧不捕获）。没有任何宿主标记时也不传：按
+ * DSH → Codex → Claude → agy 的既有顺序找，受 cwd 兜底时限约束。
  */
 export async function maybeAutoCapture({
   memoHome, taskId, cwd = CAPTURE_CWD, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
-  captureTaskImpl, probe, force = false, requireLedger = true, captureOnClose = false, llmPort,
+  captureTaskImpl, probe, force = false, requireLedger = true, captureOnClose = false, llmPort, harnessKind,
   sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now,
 } = {}) {
   try {
@@ -341,9 +389,26 @@ export async function maybeAutoCapture({
     // 绑定优先级：显式参数/env（MCP 层注入）→ meta.json.hostSessionId（memo session bind，agent shell
     // 里有 DSH_SESSION_ID 而宿主 spawn 的 server 进程没有——issue #225 后续）。都不在才退 cwd slug。
     const sid = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
-    let resolved = sourceKind
-      ? { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : sourceKind === 'agy' ? agyFile : codexFile }
-      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: resolvedNow });
+    // 来源解析优先级：
+    //   ① 显式 sourceKind（挂车层按宿主 env 会话 id 注入的形态）
+    //   ② B12：没有会话 id 且给了 harnessKind（周期扫描 / 收官捕获传 detectHarnessEnv 的无歧义
+    //      kind）→ cwd 兜底只在**该宿主**的转录里找（时限与挂车层一致；未知 kind → null，
+    //      fail-closed 不回退全宿主扫描）；找不到新鲜候选按 no-transcript 返回。
+    //   ③ 其余（显式/env/绑定的会话 id，或无宿主信息的 cwd 兜底）→ 按 DSH → Codex → Claude → agy
+    //      解析（docs/06 绑定顺序；无宿主标记时保持既有顺序，受 cwd 兜底时限约束）。
+    let resolved;
+    if (sourceKind) {
+      resolved = { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : sourceKind === 'agy' ? agyFile : codexFile };
+    } else if (!sid && harnessKind) {
+      const found = scanHostCwdTranscript(harnessKind, {
+        cwd, now: resolvedNow, maxAgeMs: autoCapturePolicy(policy).cwdFallbackMaxAgeMs,
+        sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb,
+      });
+      if (!found) return { ran: false, reason: 'no-transcript' };
+      resolved = found;
+    } else {
+      resolved = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: resolvedNow });
+    }
     // 显式 sourceKind 但没带转录文件（挂车层只注入 env 会话 id 的形态）：仍按同源把文件解析出来
     if (sourceKind && !resolved.file) {
       const found = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: resolvedNow });
@@ -405,7 +470,17 @@ export async function maybeAutoCapture({
       lastSuccessAt: resolvedNow,
       lastAttemptAt: resolvedNow,
     }, sid);
-    return { ran: true, reason: d.reason, created: res?.created ?? 0, skipped: res?.skipped ?? 0, segments: res?.segments?.length ?? 0 };
+    return {
+      ran: true,
+      reason: d.reason,
+      created: res?.created ?? 0,
+      skipped: res?.skipped ?? 0,
+      segments: res?.segments?.length ?? 0,
+      // B12（终审 R3-5）：失效段打墓碑失败不静默——非空时随成功返回值带出（watcher 据此打日志）
+      ...(Array.isArray(res?.staleTombstoneErrors) && res.staleTombstoneErrors.length > 0
+        ? { staleTombstoneErrors: res.staleTombstoneErrors }
+        : {}),
+    };
   } catch (e) {
     try {
       const sid2 = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
@@ -500,59 +575,28 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
       // 就是这种形态）按 Codex→Claude→agy→DSH cwd slug（docs/06 绑定顺序 ③，v1.4.x 起就有），
       // 但候选 mtime 必须落在 now - cwdFallbackMaxAgeMs（默认 90s）之内——防止把同 cwd 里陈旧的
       // 其他会话转录误当「当前会话」捕获。四家都找不到就返回。
+      // B12：fresh + scanHost 抽成模块级 scanHostCwdTranscript，供三处共用（时限与上界一致）。
       // 与下面 maybeAutoCapture 的 cwd 取值保持同一口径（overrides.cwd 可注入，测试用）
       const fallbackCwd = (typeof state?.cwd === 'string' && state.cwd) || (typeof overrides.cwd === 'string' && overrides.cwd) || CAPTURE_CWD;
       const pol = autoCapturePolicy(overrides.policy);
-      const maxAgeMs = Number.isFinite(pol.cwdFallbackMaxAgeMs) && pol.cwdFallbackMaxAgeMs >= 0
-        ? pol.cwdFallbackMaxAgeMs
-        : DEFAULTS.cwdFallbackMaxAgeMs;
       const fallbackNow = Number.isFinite(overrides.now) ? overrides.now : nowMs(overrides.clock);
-      const minMtimeMs = fallbackNow - maxAgeMs;
-      const fresh = (kind, file) => {
-        if (!file) return null;
-        const probe = kind === 'codex'
-          ? probeCodexTranscript({ file })
-          : kind === 'claude'
-            ? probeClaudeTranscript({ file })
-            : probeAgyConversation({ file });
-        // B10：加未来上界——mtime 在 now + 1h 之外（时钟回拨 / 异常文件）不算新鲜
-        return probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= fallbackNow + CWD_FALLBACK_FUTURE_SLACK_MS
-          ? probe
-          : null;
-      };
       const scanHost = (kind) => {
-        if (kind === 'codex') {
-          const file = findLatestCodexRollout({ sessionsRoot: overrides.codexRoot || codexSessionsRoot(), cwd: fallbackCwd, now: fallbackNow });
-          return fresh('codex', file)
-            ? { sid: codexIdFromPath(file), source: { sourceKind: 'codex', codexFile: file } }
-            : null;
-        }
-        if (kind === 'claude') {
-          const file = findLatestClaudeTranscript({ projectsRoot: overrides.claudeRoot || claudeProjectsRoot(), cwd: fallbackCwd, now: fallbackNow });
-          return fresh('claude', file)
-            ? { sid: claudeSessionIdFromPath(file), source: { sourceKind: 'claude', claudeFile: file } }
-            : null;
-        }
-        if (kind === 'agy') {
-          const file = findLatestAgyConversation({
-            conversationsRoot: overrides.agyRoot || defaultAgyConversationsRoot(),
-            summariesDb: overrides.agySummariesDb || defaultAgySummariesDb(),
-            cwd: fallbackCwd,
-            now: fallbackNow,
-          });
-          return fresh('agy', file)
-            ? { sid: agySessionIdFromPath(file), source: { sourceKind: 'agy', agyFile: file } }
-            : null;
-        }
-        // dsh：进程 cwd 折算 slug 目录下 mtime 最新的转录（绑定顺序 ③）。只在未知宿主的兜底链
-        // 末位走到（注册表里 dsh 没有 envMark，有 DSH_SESSION_ID 时上面已经拿到 sid）。
-        // B10：未知 kind 显式返回 null，不再落到 DSH slug 分支（ambiguous-harness 的 kind
-        // 不会到这里——上面已 fail-closed——但显式分支保证将来加宿主时不会误捕 DSH）。
-        if (kind !== 'dsh') return null;
-        const probe = probeTranscript({ cwd: fallbackCwd, sessionsRoot: overrides.sessionsRoot });
-        return probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= fallbackNow + CWD_FALLBACK_FUTURE_SLACK_MS
-          ? { sid: probe.sessionId, source: { sourceKind: 'dsh' } }
-          : null;
+        const found = scanHostCwdTranscript(kind, {
+          cwd: fallbackCwd, now: fallbackNow, maxAgeMs: pol.cwdFallbackMaxAgeMs,
+          sessionsRoot: overrides.sessionsRoot,
+          codexRoot: overrides.codexRoot, claudeRoot: overrides.claudeRoot,
+          agyRoot: overrides.agyRoot, agySummariesDb: overrides.agySummariesDb,
+        });
+        if (!found) return null;
+        return {
+          sid: found.sessionId,
+          source: {
+            sourceKind: kind,
+            ...(kind === 'codex' ? { codexFile: found.file } : {}),
+            ...(kind === 'claude' ? { claudeFile: found.file } : {}),
+            ...(kind === 'agy' ? { agyFile: found.file } : {}),
+          },
+        };
       };
       const order = harness ? [harness.kind] : ['codex', 'claude', 'agy', 'dsh'];
       let found = null;
@@ -673,12 +717,26 @@ export function startAutoCaptureWatcher({
     if (running || stopped) return;
     running = true;
     try {
+      // B12：tick 先做宿主判定——无歧义时把 harnessKind 传给 maybeAutoCapture，cwd 兜底只在
+      // 该宿主的转录里找（终审 R3-7）；歧义时不传（各任务无绑定 id 时保持既有全宿主顺序）。
+      const harness = detectHarnessEnv(process.env);
+      const harnessKind = harness && harness.kind !== AMBIGUOUS_HARNESS ? harness.kind : undefined;
       for (const taskId of listOpenTaskIds(memoHome)) {
         const ids = readBoundSessionIds(memoHome, taskId);
         const targets = ids.length > 0 ? ids : [undefined];
         for (const sid of targets) {
-          const r = await maybeImpl({ memoHome, taskId, policy, clock, ...(sid ? { sessionId: sid } : {}) });
+          const r = await maybeImpl({
+            memoHome, taskId, policy, clock,
+            ...(sid ? { sessionId: sid } : {}),
+            ...(harnessKind ? { harnessKind } : {}),
+          });
           if (r?.ran) log(`[autocapture] ${taskId}${sid ? ` (${sid.slice(-6)})` : ''}: ${r.reason} created=${r.created ?? 0}`);
+          // B12（终审 R3-5）：失效段打墓碑失败不静默——日志带段 id 与错误码
+          if (r?.ran && Array.isArray(r.staleTombstoneErrors)) {
+            for (const t of r.staleTombstoneErrors) {
+              log(`[autocapture] ${taskId}: 失效段打墓碑失败 id=${t.id} code=${t.code ?? 'E_TOMBSTONE_FAILED'} ${t.message ?? ''}`);
+            }
+          }
         }
       }
     } catch (e) {

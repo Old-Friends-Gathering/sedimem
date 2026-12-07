@@ -300,9 +300,11 @@ async function closeSessionTool(a, state) {
 
     // 收官捕获（issue #223，兑现 policy.session.ledger.captureOnClose）：关库前账本可能
     // 落后于转录——force 一次自动捕获（绕过冷却/阈值，仍 rules 模式、仍 fail-closed）。
-    // B10：与挂车同一套宿主判定（detectHarnessEnv，祖先链消歧在内）——env 二义（嵌套宿主
-    // 继承了外层标记）时 fail-closed 不捕获；无歧义时取该宿主 sessionEnv 的会话 id（可为
-    // undefined → 无 id 路径受 cwd 兜底时限约束，绑定的会话不受影响）。不再只认 DSH_SESSION_ID。
+    // B12：与挂车同一套宿主判定（detectHarnessEnv）——宿主由最近的非包装祖先决定。歧义时
+    // fail-closed 不捕获；无歧义时把 harnessKind 传下去（没有会话 id、按 cwd 兜底时只在该
+    // 宿主的转录里找，终审 R3-7），会话 id 取该宿主 sessionEnv（内层 DSH / Codex 无标记时为
+    // undefined → 走限定后的 cwd 兜底）。不再只认 DSH_SESSION_ID，也不会把外层泄漏的 env
+    // 标记当成内层宿主（B12 blocker：外层转录不得写进内层账本）。
     let closeCapture = null;
     try {
       const harness = detectHarnessEnv(process.env);
@@ -311,6 +313,7 @@ async function closeSessionTool(a, state) {
         : await maybeAutoCapture({
           memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
           sessionId: harness?.sessionId || undefined,
+          ...(harness ? { harnessKind: harness.kind } : {}),
         });
     } catch {
       closeCapture = null; // 绝不影响 close 本身

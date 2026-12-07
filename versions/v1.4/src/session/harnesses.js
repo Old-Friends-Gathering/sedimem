@@ -28,9 +28,9 @@ function claudeConfigRootInline(env = process.env) {
  * - sessionEnv：能精确给出宿主会话 id 的环境变量（按序探测，命中即返回 {kind, sessionId}）。
  * - envMark：没有会话 id、但能标记「当前宿主」的环境变量（命中返回 {kind, sessionId: null}）。
  * - root()：该宿主的会话转录根目录（函数，保持惰性，测试可不打真实 FS）。
- * - exeNames（B10，主控收紧）：宿主进程的可执行名（小写）——env 二义时沿进程祖先链消歧用。
- *   只看可执行名与命令串里的裸宿主名，**不**在整条命令行里找子串：包装进程的命令行里常带
- *   `.claude/shell-snapshots/…` 这类路径片段，按子串匹配会把它误判成宿主（匹配规则见 harnessMatchesProcess）。
+ * - exeNames（B10，主控收紧）：宿主进程的可执行名（小写）——祖先链消歧用。
+ *   只看可执行名（B12：命令串里的裸宿主名不算，包装 shell 的命令串里常出现宿主名），匹配规则见
+ *   harnessMatchesProcess / classifyAncestorLine。
  */
 export const HARNESSES = Object.freeze([
   {
@@ -58,6 +58,8 @@ export const HARNESSES = Object.freeze([
     root: () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations'),
     format: 'agy-steps-sqlite+protobuf@1.5',
     // 实测口径：格式逆向自单机 agy 1.5.23（样本有限）；宿主已升到 1.5.25、其格式未验证（见 transcript-agy.js 文件头）。
+    // exeNames 的两个名字来自文档与猜测——本机 agy 的真实进程名未验证（B12 判定表第 14 行按
+    // 「链上没有已知宿主 → envOnly」兜底，宿主认不出也不影响该形态）。
     validatedWith: 'agy 1.5.23（单机、样本有限；1.5.25 未验证）',
     exeNames: ['agy', 'antigravity'],
   },
@@ -72,60 +74,115 @@ export const SOURCE_KINDS = Object.freeze(HARNESSES.map((h) => h.kind));
  */
 export const AMBIGUOUS_HARNESS = 'ambiguous-harness';
 
-// ── B10：进程祖先链（env 二义时的消歧依据）────────────────────────────
+// ── 进程祖先链（B10 引入；B12 起宿主判定以「最近的非包装祖先」为准）────────────
 
 /** 祖先链最多向上走几层（防超长链 / 环）；到 ppid 0/1 为止。 */
 const ANCESTRY_MAX_DEPTH = 12;
 
-/** hostAncestry() 的模块级缓存：每个进程只跑一次 ps。 */
+/** hostAncestry() 的模块级缓存：每个进程只在成功后跑一次 ps。 */
 let ancestryCache = null;
 
 /**
- * 本进程的祖先链命令行（B10）：从近到远的字符串数组。
- * 经 `ps -axo pid=,ppid=,args=` 一次性取全表，从 process.pid 沿 ppid 向上走
- * （祖先链含 run.sh（sh）与宿主进程；本项目的 server 经 /bin/sh scripts/sedimem-run.sh mcp
- * 启动，所以必须沿链向上找，不能只看直接父进程）。最多 12 层，到 ppid 0/1 为止；
- * 结果模块级缓存。ps 不存在或失败 → []（于是 env 二义 → ambiguous-harness，fail-closed）。
- * 本项目的 run.sh 与 server 的命令行里没有 dsh/claude/codex/agy 字样（有测试断言把关），
- * 所以自己的祖先链不会把二义判给任何一个宿主。
+ * 本进程的祖先链命令行（从近到远，**不含本进程**）。
+ *
+ * 真实形态（B12 更正注释）：`scripts/sedimem-run.sh` 用 `exec` 启动 server，所以本项目 server
+ * 的真实链是 `node ← 宿主`（DSH 桌面版多一层 Helper：`node ← DeepSeek Harness Helper ← DeepSeek
+ * Harness`）；启动器 shell 属于 wrapper，宿主判定时被跳过。
+ *
+ * 实现：经 `ps -axo pid=,ppid=,args=` 一次性取全表，从 process.ppid 沿 ppid 向上走，
+ * 最多 12 层，到 ppid ≤ 1 为止；成功才写模块级缓存，ps 失败 / 输出为空不写缓存（下次再试）。
+ *
+ * 测试与排障覆盖：环境变量 `MEMO_HOST_ANCESTRY` 存在时直接返回它的 JSON 数组（解析失败按空数组
+ * 处理），不调用 ps、不写缓存。仅用于测试与排障——它与宿主会话 env 是同一信任级别：
+ * 谁能给 server 设 env，谁就能设它。
+ *
+ * 隐私：ps 全表的命令行只在内存里用于祖先链匹配，绝不进日志、账本、工具返回值或错误消息
+ * （其它进程的命令行可能含令牌）；MEMO_HOST_ANCESTRY 的值同样只在内存里使用。
  * @returns {string[]}
  */
 export function hostAncestry() {
+  const override = process.env.MEMO_HOST_ANCESTRY;
+  if (typeof override === 'string') {
+    try {
+      const parsed = JSON.parse(override);
+      return Array.isArray(parsed) ? parsed.map((x) => String(x)) : [];
+    } catch {
+      return [];
+    }
+  }
   if (ancestryCache) return ancestryCache;
   const out = [];
+  let ok = false;
   try {
-    const res = spawnSync('ps', ['-axo', 'pid=,ppid=,args='], { encoding: 'utf8' });
+    const res = spawnSync('ps', ['-axo', 'pid=,ppid=,args='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     if (res.status === 0 && typeof res.stdout === 'string' && res.stdout !== '') {
+      ok = true;
       const byPid = new Map();
       for (const line of res.stdout.split('\n')) {
         const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
         if (m) byPid.set(Number(m[1]), { ppid: Number(m[2]), args: m[3] });
       }
       const seen = new Set();
-      let pid = process.pid;
-      for (let depth = 0; depth < ANCESTRY_MAX_DEPTH && byPid.has(pid) && !seen.has(pid); depth++) {
+      let pid = process.ppid; // 从最近祖先开始（不含本进程）
+      for (
+        let depth = 0;
+        depth < ANCESTRY_MAX_DEPTH && Number.isInteger(pid) && pid > 1 && byPid.has(pid) && !seen.has(pid);
+        depth++
+      ) {
         seen.add(pid);
         const { ppid, args } = byPid.get(pid);
         if (typeof args === 'string' && args !== '') out.push(args);
-        if (!Number.isInteger(ppid) || ppid <= 1) break;
         pid = ppid;
       }
     }
   } catch {
-    /* ps 不存在或失败 → 空链：env 二义时消不了歧，fail-closed */
+    /* ps 不存在或失败 → 本轮空链且不写缓存，下次调用再试 */
   }
-  ancestryCache = out;
+  if (ok) ancestryCache = out;
   return out;
 }
 
-/** 命令行的可执行名之外还可能包着解释器 / 包装器：此时第二个 token 才是真正的程序。 */
-const WRAPPER_EXES = new Set(['node', 'sh', 'bash', 'zsh', 'dash', 'env', 'exec', 'command', 'sudo', 'nohup', 'open']);
+/**
+ * 包装进程的可执行名（B12 1.2）：首个 token 的可执行名是这些的行一律是 wrapper（跳过）。
+ * shell 一律是包装——即使命令串里出现宿主名（`sh -c "claude --version"` 是一个将要启动
+ * claude 的 shell，不是宿主本身；真正的宿主进程会在链上更远一层）。
+ */
+const WRAP_EXES = new Set(['sh', 'bash', 'zsh', 'dash', 'env', 'exec', 'command', 'sudo', 'nohup', 'open']);
+
+/** token 的可执行名：取 basename 并小写。 */
+function exeBase(token) {
+  const t = String(token ?? '');
+  return (t.includes('/') ? t.slice(t.lastIndexOf('/') + 1) : t).toLowerCase();
+}
 
 /**
- * 祖先进程的一条命令行是否是某宿主的进程（B10；主控收紧为只认可执行名与裸宿主名）。
- * - 可执行名：首个 token 的 basename；首 token 是解释器 / 包装器时再加第二个 token 的 basename；
- * - 裸宿主名：前 6 个 token 里不含 `/` 且与宿主可执行名**完全相等**的（`sh -c dsh mcp`）；
- * - DSH 桌面版的 App 路径（`DeepSeek Harness.app/…`，可执行名含空格）单独认。
+ * 祖先进程的一条命令行归入三类（B12 1.2，宿主判定的新依据）：
+ * - `wrapper`：首个 token 的可执行名是 WRAP_EXES 之一（sh/bash/zsh/dash/env/exec/command/sudo/
+ *   nohup/open）。shell 一律是包装，跳过。
+ * - `host`：可执行名（首个 token 的 basename；首 token 是 `node` 时取第二个 token 的 basename）
+ *   等于某宿主的 exeNames，或整行匹配 DSH 桌面版 App 路径 / 以 DeepSeek Harness 开头的 Helper。
+ * - `other`：其余（`node --test …`、`node /x/mcp-proxy`、`/usr/local/bin/my-harness` 等）。
+ * @param {string} line 祖先进程命令行
+ * @returns {'wrapper'|'host'|'other'}
+ */
+export function classifyAncestorLine(line) {
+  if (typeof line !== 'string' || line.trim() === '') return 'other';
+  const tokens = line.trim().split(/\s+/);
+  if (WRAP_EXES.has(exeBase(tokens[0]))) return 'wrapper';
+  const exe = tokens[0] !== undefined && exeBase(tokens[0]) === 'node' ? exeBase(tokens[1]) : exeBase(tokens[0]);
+  for (const h of HARNESSES) {
+    if (Array.isArray(h.exeNames) && h.exeNames.includes(exe)) return 'host';
+  }
+  if (harnessMatchesProcess(harnessByKind('dsh'), line)) return 'host';
+  return 'other';
+}
+
+/**
+ * 祖先进程的一条命令行是否是**特定宿主**的进程（B12 修订）：
+ * - wrapper 行一律 false（shell 不是宿主；「前 6 个 token 里的裸宿主名」规则已删除——终审指出它
+ *   会把 `sh -c "claude --version"` 这类包装 shell 判成宿主）；
+ * - 可执行名：首个 token 的 basename；首 token 是 `node` 时取第二个 token 的 basename；
+ * - DSH 桌面版的 App 路径（`DeepSeek Harness.app/…`）与以 `DeepSeek Harness` 开头的 Helper 单独认。
  * 路径片段（`.claude/shell-snapshots/…`）、带前后缀的名字（`claudecode-helper`）都不算。
  * @param {object} h 注册表里的宿主
  * @param {string} line 祖先进程命令行
@@ -134,13 +191,11 @@ const WRAPPER_EXES = new Set(['node', 'sh', 'bash', 'zsh', 'dash', 'env', 'exec'
 export function harnessMatchesProcess(h, line) {
   if (!h || !Array.isArray(h.exeNames) || typeof line !== 'string' || line.trim() === '') return false;
   const tokens = line.trim().split(/\s+/);
-  const base = (t) => (t.includes('/') ? t.slice(t.lastIndexOf('/') + 1) : t).toLowerCase();
-  const names = h.exeNames;
-  const first = base(tokens[0] ?? '');
-  if (names.includes(first)) return true;
-  if (WRAPPER_EXES.has(first) && names.includes(base(tokens[1] ?? ''))) return true;
-  const bare = tokens.slice(0, 6).filter((t) => !t.includes('/')).map((t) => t.toLowerCase());
-  if (bare.some((n) => names.includes(n))) return true;
+  // wrapper 行一律 false（shell 不是宿主；与 classifyAncestorLine 的 wrapper 判据同一张表）
+  if (WRAP_EXES.has(exeBase(tokens[0]))) return false;
+  const first = exeBase(tokens[0]);
+  const exe = first === 'node' ? exeBase(tokens[1]) : first;
+  if (h.exeNames.includes(exe)) return true;
   return h.kind === 'dsh' && /(?:^|[\s/])DeepSeek Harness(?:[\s/]|$|\.app)/.test(line);
 }
 
@@ -163,17 +218,28 @@ function sessionEnvValue(h, e) {
 }
 
 /**
- * 从环境变量判断当前宿主（v1.4.4；B10 起 env 二义时用进程祖先链消歧，消不了就 fail-closed）。
- * 1) 收集 env 命中：envMark 命中的宿主集合 M、各宿主 sessionEnv 命中的集合 S。
- *    - M ∪ S 恰好一个宿主 → 照常返回 {kind, sessionId}（sessionId 取它的 sessionEnv，没有则 null）；
- *      都没有 → null。
- * 2) 多个宿主命中（M 里有宿主、S 里还有别的宿主；或 M 多于一个；或 S 多于一个）→ 用 ancestry 消歧：
- *    ancestry 是从近到远的祖先进程命令行数组；未传时由 hostAncestry() 惰性计算。
- *    从最近的祖先往远处找，第一个由 `harnessMatchesProcess` 判为「命中宿主」的祖先决定结果——返回该宿主的
- *    {kind, sessionId}（sessionId 取它的 sessionEnv，没有则 null）。正向嵌套（外层 DSH → 内层
- *    Claude）与反向嵌套（外层 Claude 的 Bash 里跑内层 DSH）的 env 签名完全相同
- *    （{CLAUDECODE, CLAUDE_CODE_SESSION_ID, DSH_SESSION_ID}），只有祖先链能区分方向。
- *    找不到任何命中宿主的祖先 → {kind: AMBIGUOUS_HARNESS, sessionId: null}（fail-closed）。
+ * 从环境变量 + 进程祖先链判断当前宿主（B12：由最近的非包装祖先进程决定宿主）。
+ *
+ * 背景（终审 R3-B1 blocker）：真实的 DSH 宿主进程不把 DSH_* 传给 MCP server（dsh 的 MCP client
+ * 会清掉），Codex 没有任何 env 标记；Claude Code 会把 CLAUDECODE / CLAUDE_CODE_SESSION_ID 都传。
+ * 于是「外层 Claude 的 Bash 里起内层 DSH」时，内层 server 的 env 只有外层 Claude 的两个标记——
+ * 单命中。env 里的宿主标记可能来自外层（泄漏）也可能根本没有，所以 env 只在两种情况下被采信：
+ * 祖先链里**完全没有**宿主信息；或用来给「祖先链认出的那个宿主」补会话 id。
+ *
+ * 算法：
+ * 1) hits = env 里命中的宿主集合（envMark 命中 ∪ sessionEnv 命中；空白串与 0/false/no/off 视为未设置）。
+ *    hits 为空 → null。
+ * 2) lines = 祖先链里所有非 wrapper 的行（从近到远；ancestry 未传时由 hostAncestry() 惰性计算）。
+ *    - lines 为空 → envOnly（祖先链没有任何信息：测试、launchd 直启等）。
+ *    - 最近的非包装祖先（lines[0]）是宿主 H：
+ *        H.kind ∈ hits → { kind: H.kind, sessionId: H 的 sessionEnv 值（没有则 null） }；
+ *        H.kind ∉ hits → { kind: H.kind, sessionId: null }（认得出内层宿主，但它没给 env 标记；
+ *          外层泄漏的标记不得使用）。
+ *    - lines[0] 是 other（未知启动器 / 代理）：链上任何一层还有宿主 → AMBIGUOUS_HARNESS
+ *      （分不清是哪一层，fail-closed）；链上完全没有宿主 → envOnly。
+ * 3) envOnly：恰一个命中 → { kind, sessionId }（sessionId 取它的 sessionEnv，没有则 null）；
+ *    多个命中 → AMBIGUOUS_HARNESS。
+ *
  * env / ancestry 参数可注入（测试），env 缺省读 process.env。
  * @param {object} [env]
  * @param {{ancestry?: string[]}} [opts]
@@ -189,20 +255,27 @@ export function detectHarnessEnv(env = process.env, { ancestry } = {}) {
   }
   const hitKinds = new Set([...marked.map((h) => h.kind), ...sessionHits.map((h) => h.kind)]);
   if (hitKinds.size === 0) return null;
-  if (hitKinds.size === 1) {
-    // 单宿主命中：envMark 优先给「有标记无 id」的形态兜底（{CLAUDECODE:'1'} → claude + null）
-    const h = marked.length === 1 ? marked[0] : sessionHits[0];
-    return { kind: h.kind, sessionId: sessionEnvValue(h, e) };
-  }
-  // 多宿主命中：祖先链消歧（从近到远，第一个命中宿主胜出）；消不了 → fail-closed
-  const chain = Array.isArray(ancestry) ? ancestry : hostAncestry();
   const hitList = HARNESSES.filter((h) => hitKinds.has(h.kind));
-  for (const line of chain) {
-    if (typeof line !== 'string' || line === '') continue;
-    const winner = hitList.find((h) => harnessMatchesProcess(h, line));
-    if (winner) return { kind: winner.kind, sessionId: sessionEnvValue(winner, e) };
+  const envOnly = () => (hitList.length === 1
+    ? { kind: hitList[0].kind, sessionId: sessionEnvValue(hitList[0], e) }
+    : { kind: AMBIGUOUS_HARNESS, sessionId: null });
+  const chain = Array.isArray(ancestry) ? ancestry : hostAncestry();
+  const lines = (Array.isArray(chain) ? chain : [])
+    .filter((line) => typeof line === 'string' && line.trim() !== '' && classifyAncestorLine(line) !== 'wrapper');
+  if (lines.length === 0) return envOnly();
+  const first = lines[0];
+  const nearest = HARNESSES.find((h) => harnessMatchesProcess(h, first));
+  if (nearest) {
+    // 最内层宿主 = 离 server 最近的宿主进程；env 只用来补会话 id
+    return hitKinds.has(nearest.kind)
+      ? { kind: nearest.kind, sessionId: sessionEnvValue(nearest, e) }
+      : { kind: nearest.kind, sessionId: null };
   }
-  return { kind: AMBIGUOUS_HARNESS, sessionId: null };
+  // 最近非包装祖先不是宿主：链上任何一层还有宿主 → 分不清是哪一层（fail-closed）
+  if (lines.some((line) => HARNESSES.some((h) => harnessMatchesProcess(h, line)))) {
+    return { kind: AMBIGUOUS_HARNESS, sessionId: null };
+  }
+  return envOnly();
 }
 
 /**

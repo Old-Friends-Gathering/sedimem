@@ -746,6 +746,9 @@ test('postToolAutoCapture：ANTIGRAVITY_CONVERSATION_ID 命中 → sourceKind=ag
       agyRoot, agySummariesDb: path.join(home, 'conversation_summaries.db'),
       policy: BASE_POLICY, clock: { nowMs: () => 1_000_000 }, captureTaskImpl,
       env: { ANTIGRAVITY_CONVERSATION_ID: SID },
+      // B12：宿主判定不再对单命中走 env 快路径（真实祖先链里可能有别的宿主）——注入无宿主的
+      // 中性链 → envOnly → {agy, SID}，与运行环境的真实祖先链无关。
+      ancestry: ['/bin/sh scripts/sedimem-run.sh mcp'],
     },
   });
   assert.equal(r?.ran, true);

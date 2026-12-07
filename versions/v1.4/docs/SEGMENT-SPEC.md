@@ -61,7 +61,10 @@ Claude 来源的段锚多记三个可选字段：
 对每个失效段调 `deleteSegment`（reason `transcript-rewritten`）：`segments.jsonl` 只追加一行
 `segment-tombstone`，原行字节级保留为历史；`readSegments` 过滤带墓碑的段，brief / 段列表 / `index.json`
 自动不再把它们当现行事实。打墓碑前（改写后、下次捕获前）按 id 直接展开失效段报 `E_TRANSCRIPT_REWRITTEN`；
-打墓碑后该 id 从读视图消失，再按 id 展开得到 `E_NOT_FOUND`。已知局限：`anchorStillValid` 只核对段首、
+打墓碑后该 id 从读视图消失，再按 id 展开得到 `E_NOT_FOUND`。墓碑失败后的状态：新段已写入、
+旧段仍可见（与新段并列），下次捕获（含零新段）会重试打墓碑；失败清单（段 id 与错误码）随
+`captureTask` / `maybeAutoCapture` 的成功返回值（`staleTombstoneErrors`）带出，周期扫描会对
+每次失败打一条含段 id 与错误码的日志。已知局限：`anchorStillValid` 只核对段首、
 段末 turn 的 uuid——**中间**被改写而首、末 turn 的 uuid 都不变时判有效（漏检，如实声明）。
 
 **`source.kind` 枚举（v1.4.4）**：`dsh | codex | claude | agy`。`kind` 决定 `source` 的附加字段：

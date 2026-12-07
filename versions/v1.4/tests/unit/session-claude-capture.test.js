@@ -307,6 +307,9 @@ test('postToolAutoCapture：overrides.sessionId 优先；CLAUDE_CODE_SESSION_ID 
     const base = {
       memoHome: home, taskId: 'task-claude', cwd: CWD,
       sessionsRoot, codexRoot, claudeRoot, policy: BASE_POLICY, clock, captureTaskImpl,
+      // B12：宿主判定不再对单命中走 env 快路径——注入「最近宿主是 claude」的祖先链，
+      // 让 env={CLAUDECODE, CLAUDE_CODE_SESSION_ID} 稳定判给 claude（与运行环境的真实链无关）
+      ancestry: ['claude --workdir /tmp/demo-project'],
     };
 
     // ① overrides.sessionId 优先：env 里同时有 CLAUDE_CODE_SESSION_ID 也不盖过显式注入
@@ -736,6 +739,9 @@ test('B7⑤ 已知宿主（仅 CLAUDECODE）没有会话 id → 只查该宿主�
       overrides: {
         ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
         env: { CLAUDECODE: '1' },
+        // B12：注入「最近宿主是 claude」的祖先链——已知宿主（仅 CLAUDECODE）没有会话 id 时
+        // 稳定判给 claude 并只查 Claude 转录，与运行环境的真实祖先链无关
+        ancestry: ['claude --workdir /tmp/demo-project'],
       },
     });
     assert.equal(r?.ran, true);
