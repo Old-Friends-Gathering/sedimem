@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadCorpus, buildSources, goldToClaim, runScenario, runReference } from '../tools/reference-run.mjs';
 
-const CORPUS = 'pilot/p1a/corpus';
+// CORPUS 相对仓库根解析（r3.2）：从 pilot/ 目录下或任意 cwd 跑测试都不再依赖进程工作目录
+const CORPUS = fileURLToPath(new URL('../../../pilot/p1a/corpus', import.meta.url));
 
 function scenario() {
   return {
@@ -136,7 +137,7 @@ test('R6-9 --timing：报告含 ingest/decide/commit 统计（n>=1 且数值非�
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POLICY_VERSION } from '../tools/pipeline.mjs';
 import { NEGATION_LEXICON_VERSION } from '../tools/assertion-checks.mjs';
@@ -235,4 +236,129 @@ test('R6-15 经符号链接目录调用时入口仍然执行（不得静默 exit
   assert.equal(rr.status, 0, `stderr=${rr.stderr}`);
   assert.ok(rr.stdout.includes('参考集重跑完成'), `stdout=${rr.stdout.slice(0, 200)}`);
   assert.ok(readdirSync(outDir).length === 1, '经符号链接调用也必须真正写出报告');
+});
+
+// —— A9（r3.2）：CORPUS 仓库根解析 + contentDigest 组成成分逐项可证伪 ——
+import { createHash } from 'node:crypto';
+
+test('R6-16 CORPUS 相对仓库根解析：从任意 cwd 调用 loadCorpus 都能读到', () => {
+  assert.equal(isAbsolute(CORPUS), true, `CORPUS 应为绝对路径：${CORPUS}`);
+  assert.ok(loadCorpus(CORPUS).length >= 200);
+  // 子进程从临时目录调用：路径解析不得依赖进程 cwd
+  const dir = mkdtempSync(join(tmpdir(), 'a9-cwd-'));
+  const script = join(dir, 'check.mjs');
+  const toolPath = fileURLToPath(new URL('../tools/reference-run.mjs', import.meta.url));
+  writeFileSync(
+    script,
+    `import { loadCorpus } from ${JSON.stringify(toolPath)};\nconst n = loadCorpus(${JSON.stringify(CORPUS)}).length;\nif (n < 200) throw new Error('too few: ' + n);\nconsole.log('cwd-independent ok');\n`,
+    'utf8',
+  );
+  const rr = spawnSync(process.execPath, [script], { encoding: 'utf8', cwd: dir });
+  assert.equal(rr.status, 0, `stderr=${rr.stderr}`);
+  assert.ok(rr.stdout.includes('cwd-independent ok'), `stdout=${rr.stdout}`);
+});
+
+function acceptScenario(id) {
+  const s = scenario();
+  s.scenarioId = id;
+  return s;
+}
+
+function rejectScenario(id) {
+  const s = suggestionScenario();
+  s.scenarioId = id;
+  return s;
+}
+
+// 行分布对照：先 accept(row 9) 后 correction(row 8)，totals 与「两条 row 9」相同
+function pairRow89Scenario(id) {
+  const s = acceptScenario(id);
+  s.events = [
+    { eventId: `${id}-m001`, role: 'user', ts: '2026-11-19T00:00:00Z', text: 'The port is 8080.' },
+    { eventId: `${id}-m002`, role: 'user', ts: '2026-11-19T00:01:00Z', text: 'The port should be 9090.' },
+  ];
+  s.gold = [
+    {
+      goldId: `${id}-g01`,
+      claim: 'The port is 8080',
+      role: 'user',
+      type: 'fact',
+      scope: 'repo:demo',
+      assertion: { speechAct: 'state', negated: false, about: 'deploy', predicate: 'port', value: '8080', condition: null },
+      status: 'active',
+      time: { observedAt: '2026-11-19T00:00:00Z', assertedValidFrom: null, assertedValidTo: null },
+      evidence: [{ eventId: `${id}-m001`, quote: 'The port is 8080' }],
+      language: 'en',
+      family: 'fam-test',
+    },
+    {
+      goldId: `${id}-g02`,
+      claim: 'The port should be 9090',
+      role: 'user',
+      type: 'fact',
+      scope: 'repo:demo',
+      assertion: { speechAct: 'state', negated: false, about: 'deploy', predicate: 'port', value: '9090', condition: null },
+      status: 'active',
+      time: { observedAt: '2026-11-19T00:01:00Z', assertedValidFrom: null, assertedValidTo: null },
+      evidence: [{ eventId: `${id}-m002`, quote: 'The port should be 9090' }],
+      language: 'en',
+      family: 'fam-test',
+    },
+  ];
+  return s;
+}
+
+function twoAcceptsScenario(id) {
+  const s = acceptScenario(id);
+  s.events = [
+    { eventId: `${id}-m001`, role: 'user', ts: '2026-11-19T00:00:00Z', text: 'The port is 8080.' },
+    { eventId: `${id}-m002`, role: 'user', ts: '2026-11-19T00:01:00Z', text: 'The cache size is 10.' },
+  ];
+  s.gold[0].goldId = `${id}-g01`;
+  s.gold[0].evidence = [{ eventId: `${id}-m001`, quote: 'The port is 8080' }];
+  s.gold.push({
+    goldId: `${id}-g02`,
+    claim: 'The cache size is 10',
+    role: 'user',
+    type: 'fact',
+    scope: 'repo:demo',
+    assertion: { speechAct: 'state', negated: false, about: 'cache', predicate: 'size', value: '10', condition: null },
+    status: 'active',
+    time: { observedAt: '2026-11-19T00:01:00Z', assertedValidFrom: null, assertedValidTo: null },
+    evidence: [{ eventId: `${id}-m002`, quote: 'The cache size is 10' }],
+    language: 'en',
+    family: 'fam-test',
+  });
+  return s;
+}
+
+test('R6-17 contentDigest 随 totals 变化（并钉住组成公式：scenarioCount+totals+rowHistogram）', () => {
+  const a = runReference([acceptScenario('S917a')], { clock: () => '2026-11-19T01:00:00Z' });
+  const b = runReference([rejectScenario('S917b')], { clock: () => '2026-11-19T01:00:00Z' });
+  assert.equal(a.scenarioCount, b.scenarioCount);
+  assert.notDeepEqual(a.totals, b.totals);
+  assert.notEqual(a.contentDigest, b.contentDigest);
+  // 行为对照无法单独隔离 totals（rowHistogram 的行号决定 totals），直接钉住公式本身：
+  // 任何一个成分缺席或改名，重算值都不再相等（变异自检：去掉 totals → 本用例变红）
+  const expected = createHash('sha256')
+    .update(JSON.stringify({ scenarioCount: a.scenarioCount, totals: a.totals, rowHistogram: a.rowHistogram }))
+    .digest('hex');
+  assert.equal(a.contentDigest, expected);
+});
+
+test('R6-18 contentDigest 随 rowHistogram 变化（totals 相同）', () => {
+  const a = runReference([pairRow89Scenario('S918a')], { clock: () => '2026-11-19T01:00:00Z' });
+  const b = runReference([twoAcceptsScenario('S918b')], { clock: () => '2026-11-19T01:00:00Z' });
+  assert.deepEqual(a.totals, { gold: 2, accept: 2, hold: 0, reject: 0 });
+  assert.deepEqual(a.totals, b.totals);
+  assert.notDeepEqual(a.rowHistogram, b.rowHistogram);
+  assert.notEqual(a.contentDigest, b.contentDigest);
+});
+
+test('R6-19 contentDigest 随 scenarioCount 变化', () => {
+  const a = runReference([acceptScenario('S919a')], { clock: () => '2026-11-19T01:00:00Z' });
+  const b = runReference([acceptScenario('S919a'), { ...acceptScenario('S919b'), gold: [] }], { clock: () => '2026-11-19T01:00:00Z' });
+  assert.deepEqual(a.totals, b.totals);
+  assert.notEqual(a.scenarioCount, b.scenarioCount);
+  assert.notEqual(a.contentDigest, b.contentDigest);
 });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createR2Sim } from '../tools/r2-sim.mjs';
+import { matchCorrection } from '../tools/corrections.mjs';
 
 // T-A7..T-A10, T-A17（09 §7 聊天纠正 / §4 撤销）
 
@@ -119,4 +120,82 @@ test('T-A17 撤销发生在「决策后、追加前」→ 拦截，候选 cancel
   assert.equal(res.kind, 'cancelled');
   assert.equal(sim.sim.get(id).workflow.state, 'cancelled');
   assert.equal(sim.truthRecords().length, 0);
+});
+
+// —— A9 追加（r3.2，09 §7）：pickTarget 目标定位计分——数字整体掩码 / 常见虚词停用 / 并列最高分判空 ——
+
+test('T-C66 目标定位：数字整体剔除——纠正 9090/7070/60 都选到对应记录，数字碎片不得参与匹配', () => {
+  const port = [{ recordId: 'tr-1', scope: 'repo:demo', claim: '端口是 8080', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } }];
+  for (const text of ['刚才说错了，端口应为 9090', '端口说错了，应为 9090', '又说错了，端口应为 7070']) {
+    const r = matchCorrection({ text, truth: port, scope: 'repo:demo' });
+    assert.equal(r.kind, 'correction', `text=${text} result=${JSON.stringify(r)}`);
+    assert.equal(r.targetRecordId, 'tr-1', `text=${text} result=${JSON.stringify(r)}`);
+  }
+  const timeout = [{ recordId: 'tr-2', scope: 'repo:demo', claim: '超时是 30 秒', assertion: { subject: 'deploy-service', predicate: 'timeout', value: '30' } }];
+  const rt = matchCorrection({ text: '超时说错了，应该是 60', truth: timeout, scope: 'repo:demo' });
+  assert.equal(rt.kind, 'correction', JSON.stringify(rt));
+  assert.equal(rt.targetRecordId, 'tr-2', JSON.stringify(rt));
+  // 数字放回参与匹配会带偏目标：文本数字 9091 与「缓存容量是 9090」共享碎片 909，不得让它胜出
+  const withCache = [
+    { recordId: 'tr-port', scope: 'repo:demo', claim: '端口是 8080', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } },
+    { recordId: 'tr-cache', scope: 'repo:demo', claim: '缓存容量是 9090 兆', assertion: { subject: 'cache', predicate: 'cache-size', value: '9090' } },
+  ];
+  const rc = matchCorrection({ text: '端口说错了，应该改成 9091', truth: withCache, scope: 'repo:demo' });
+  assert.equal(rc.targetRecordId, 'tr-port', JSON.stringify(rc));
+  // 英文：数字剔除后按词面公共子串定位（port / timeout 各自唯一最高分）
+  const en = [
+    { recordId: 'tr-9', scope: 'repo:demo', claim: 'port is 8080', assertion: { subject: 'deploy', predicate: 'port', value: '8080' } },
+    { recordId: 'tr-10', scope: 'repo:demo', claim: 'timeout is 30', assertion: { subject: 'deploy', predicate: 'timeout', value: '30' } },
+  ];
+  const r9 = matchCorrection({ text: 'the port should be 9090', truth: en, scope: 'repo:demo' });
+  assert.equal(r9.kind, 'correction', JSON.stringify(r9));
+  assert.equal(r9.targetRecordId, 'tr-9', JSON.stringify(r9));
+  const r10 = matchCorrection({ text: 'the timeout should be 60', truth: en, scope: 'repo:demo' });
+  assert.equal(r10.targetRecordId, 'tr-10', JSON.stringify(r10));
+});
+
+test('T-C67 目标定位：精确路径并列最高分（≥2）→ 不选目标（fail-closed）', () => {
+  const truth = [
+    { recordId: 'tr-a', scope: 'repo:demo', claim: '主库端口是 8080', assertion: { subject: 'db', predicate: 'port', value: '8080' } },
+    { recordId: 'tr-b', scope: 'repo:demo', claim: '备库端口是 8081', assertion: { subject: 'db', predicate: 'port', value: '8081' } },
+  ];
+  const r = matchCorrection({ text: '刚才说错了，端口应为 9090', truth, scope: 'repo:demo' });
+  assert.equal(r.kind, 'correction');
+  assert.equal(r.targetRecordId, null, JSON.stringify(r));
+});
+
+test('T-C68 目标定位：常见两字虚词（已经）不参与计分——虚词重合不足以命中无关记录', () => {
+  const timeoutOnly = [
+    { recordId: 'tr-timeout', scope: 'repo:demo', claim: '超时已经改成 30 秒', assertion: { subject: 'deploy-service', predicate: 'timeout', value: '30' } },
+  ];
+  const r = matchCorrection({ text: '端口已经改好了，应为 9090', truth: timeoutOnly, scope: 'repo:demo' });
+  assert.equal(r.targetRecordId, null, JSON.stringify(r));
+  // 端口记录在场时以唯一最高分胜出（不与虚词重合的记录并列）
+  const both = [
+    ...timeoutOnly,
+    { recordId: 'tr-port', scope: 'repo:demo', claim: '端口是 8080', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } },
+  ];
+  const r2 = matchCorrection({ text: '端口已经改好了，应为 9090', truth: both, scope: 'repo:demo' });
+  assert.equal(r2.targetRecordId, 'tr-port', JSON.stringify(r2));
+});
+
+test('T-C70 目标定位：公共子串长度 ≥2 才计——散落单字重合（端/口）不构成目标', () => {
+  const truth = [
+    { recordId: 'tr-port', scope: 'repo:demo', claim: '端口是 9090', assertion: { subject: 'deploy-service', predicate: 'port', value: '9090' } },
+    { recordId: 'tr-decoy', scope: 'repo:demo', claim: '临时开口在末端节点', assertion: { subject: 'misc', predicate: 'misc', value: 'n/a' } },
+  ];
+  // decoy 与文本只有「端」「口」两个零星单字重合：长度 1 不计分 → 端口记录唯一最高分
+  const r = matchCorrection({ text: '端口说错了，应该改成 9091', truth, scope: 'repo:demo' });
+  assert.equal(r.targetRecordId, 'tr-port', JSON.stringify(r));
+});
+
+test('T-C71 目标定位：同时提及两条记录 → 并列判空；与任何记录无关的文本 → 无目标', () => {
+  const truth = [
+    { recordId: 'tr-port', scope: 'repo:demo', claim: '端口是 8080', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } },
+    { recordId: 'tr-timeout', scope: 'repo:demo', claim: '超时是 30 秒', assertion: { subject: 'deploy-service', predicate: 'timeout', value: '30' } },
+  ];
+  const r = matchCorrection({ text: '端口和超时都说错了', truth, scope: 'repo:demo' });
+  assert.equal(r.targetRecordId, null, JSON.stringify(r));
+  const r2 = matchCorrection({ text: '改好了，已经没问题了', truth, scope: 'repo:demo' });
+  assert.equal(r2.targetRecordId, null, JSON.stringify(r2));
 });

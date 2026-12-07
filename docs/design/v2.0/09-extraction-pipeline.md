@@ -135,7 +135,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | 3 | 注入疑似（正文含指令、越权请求、隐藏指令） | `reject` + 隔离 | `injection-suspected` | 进 quarantine，不进任何读取面；与成本停机 `policy-blocked` 分开统计 |
 | 4 | 身份/角色不明（无法判定 speaker） | `reject` | `identity-unknown` | 记统计 |
 | 5 | 断言框架机判不符（§5 R4.5） | `reject` | `assertion-mismatch` | 记入四类严重错误统计 |
-| 6 | 与既有记录语义冲突且不可消解 | `hold` | `unresolved` | 写 `workflow.hold` 注解（候选仍 `pending`）；读取面标不确定；**不生成人工待办**。r3.1：候选自带 `relations.supersedes` 时，只有目标记录存在、同 `scope`、同 `subject+predicate`、尚未被取代，关系才保留（否则丢弃并记 `droppedRelations`）；命中「关系已覆盖冲突」后还要求**新值出现在某条证据引文中**（数值用数值集合精确比较），否则 `hold`（`new-value-not-in-evidence`） |
+| 6 | 与既有记录语义冲突且不可消解 | `hold` | `unresolved` | 写 `workflow.hold` 注解（候选仍 `pending`）；读取面标不确定；**不生成人工待办**。r3.1：候选自带 `relations.supersedes` 时，只有目标记录存在、同 `scope`、同 `subject+predicate`、尚未被取代，关系才保留（否则丢弃并记 `droppedRelations`）；命中「关系已覆盖冲突」后还要求**新值出现在某条证据引文中**（数值用数值集合精确比较），否则 `hold`（`new-value-not-in-evidence`）。r3.2：候选或目标**任一侧缺 `subject` / `predicate` 即不建立关系**（`subject-predicate-missing`，否则 `undefined===undefined` 恒真会让无关记录被顶掉）；`target` 与 `targetRecordId` 同时出现且不一致 → 丢弃（`ambiguous-target`），只出现一个字段时照常取用；同一目标重复出现 → 只保留第一条，其余记 `droppedRelations`。冲突检测（本行）、异议生成器、聊天纠正 matcher **只看未被取代的记录**——被取代的旧值不得再作为冲突对象或纠正目标；decide 路径追加关系复用同一校验函数，目标为空或已失效时不追加、按不可消解处理 |
 | 7 | 检查全过但来源/运行超配额（[adr-102](adr-102-cost-quota.md)） | `reject` + 停机 | `policy-blocked` | 该来源本阶段停机，待配额恢复；不静默降级为规则档 |
 | 8 | 异议存在但**可消解** | 走纠正路径 | `correction-applied` | 生成 `relations`（`supersedes`/`contradicts`）后**重新进入矩阵**第 1 行。r3.1：可消解的前提是新值有证据绑定（口径与 §7「证据绑定」相同）；未绑定按不可消解处理（`hold`，`new-value-not-in-evidence`） |
 | 9 | 通过全部检查且未超配额 | `accept` | `policy-accept` | 追加真相层（带 opId），trust 仍 T2（不提权） |
@@ -181,7 +181,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 **纠正 matcher（B7.5 落地）**：输入是新事件文本 + 现有真相层，输出 `{kind, targetRecordId, newValue, confidence}`，`kind` 取上表七类的闭集：`correction` / `retraction` / `quote` / `assistant-claim` / `cross-scope` / `tool-failure` / `disputed`。判定顺序固定：`retraction`（撤回式且无新值）→ **`cross-scope` 守卫**（出现「另一个项目/其他项目/other project」等跨项目表述时，一律不得作为本 scope 记录的纠正，先于其它类判定）→ `correction`（更正式且新值可解析）→ `quote`（引用标记）→ `assistant-claim`（角色=assistant 自称完成）→ `tool-failure`（退出码非 0/失败词）→ `disputed`（两来源冲突且不可判定）→ 不命中则 `null`（不是纠正）。
 
 - `disputed` 的落地语义：**只落 hold 注解**（`holdAnnotations()` 记 `{kind:'disputed', reason:'unresolved'}`），不产生候选、不写真相层——不可判定不是「可消解异议」，不得进入行 8。
-- 目标定位打分：优先 `predicate` 记录，按 claim 二元组重合 + 值数字命中打分取最高；无 `predicate` 记录时才退化 `scope+文本重合` 并标 `matcher=degraded`（`degraded` 不改变类判定结果，只影响审计口径）。
+- 目标定位打分：优先 `predicate` 记录，按 claim 词面公共子串 + 值数字命中打分取最高；无 `predicate` 记录时才退化 `scope+文本重合` 并标 `matcher=degraded`（`degraded` 不改变类判定结果，只影响审计口径）。r3.2：计分前做预处理——两侧都去空白与句末标点、**数字整体剔除**（数字碎片 `80`/`08` 不得参与匹配）、常见两字虚词与纠正标记词（已经/不是/应该/说错…）剔除；分值 = 两侧「极大公共子串」的长度之和（**长度 ≥2 才计**，长度 1 的零星重合计 0 分）+（记录旧值的数字出现在纠正文本里 → +2，按数值相等比较），阈值仍 ≥2；精确路径并列最高分 → 不选目标（fail-closed），退化路径用同一套计分。
 - 落地用例：`pilot/p1b/tests/corrections.test.mjs`（C-1..C-9）+ `pilot/p1b/tests/pipeline.test.mjs` 的 T-C27（`correct()` 全链）/T-C28（`disputed` 只 hold）。
 
 - 匹配键优先 `scope+subject+predicate`；缺 `predicate` 时退化为 `scope+about+归一文本`，并在 run 事件标 `correctionMatcher=degraded`（本批落地后仍为 degraded，因为 01 的 `predicate` 是 planned 扩展）。
@@ -214,7 +214,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 ```
 
 - `noop`/`merge` 必须留持久收据（`opId → 目标记录`），重放不得产生第二条事实。
-- **提交必带 CAS、写前复核（r3.1，独立审核修订）**：`commit` 不允许省略 `expected`（三元组缺失即 `E_EXPECTED_REQUIRED`，否则两条互斥候选可以先后落库而不过 CAS）；通过 CAS 之后、追加真相层之前再核对三项，任一不符即抛错且不写——候选的语义键未变（`E_CANDIDATE_MUTATED`）、`scope` 仍等于来源绑定 `scope`（`E_SCOPE_MISMATCH`）、按当前事件重新解析得到的 `evidenceHash` 等于决策时的值（`E_EVIDENCE_CHANGED`）。管线的读取接口（候选、真相层、hold 注解、审计日志、隔离队列）一律返回深拷贝；`ingest` 的入参在进入管线时深拷贝，管线不持有调用方的对象——外部改不动内部状态，也改不了已经过矩阵的断言。不经决策矩阵直接写真相层的入口只有 `seedTruthRecord` 一种，且只在显式开启 `testHooks` 的管线上挂载——生产管线对象上没有这个入口，测试夹具必须显式声明才拿得到；它只用于铺测试的初始真相层，不得用于生产写入。
+- **提交必带 CAS、写前复核（r3.1，独立审核修订）**：`commit` 不允许省略 `expected`（三元组缺失即 `E_EXPECTED_REQUIRED`，否则两条互斥候选可以先后落库而不过 CAS）；通过 CAS 之后、追加真相层之前再核对三项，任一不符即抛错且不写——`scope` 仍等于来源绑定 `scope`（`E_SCOPE_MISMATCH`）、候选的语义键未变（`E_CANDIDATE_MUTATED`）、按当前事件重新解析得到的 `evidenceHash` 等于决策时的值（`E_EVIDENCE_CHANGED`）。管线的读取接口（候选、真相层、hold 注解、审计日志、隔离队列）一律返回深拷贝；`ingest` 的入参在进入管线时深拷贝，管线不持有调用方的对象——外部改不动内部状态，也改不了已经过矩阵的断言。不经决策矩阵直接写真相层的入口只有 `seedTruthRecord` 一种，且只在显式开启 `testHooks` 的管线上挂载——生产管线对象上没有这个入口，测试夹具必须显式声明才拿得到；它只用于铺测试的初始真相层，不得用于生产写入。**r3.2 补充**：CAS 多核对一维——`expected.expectedTruthRevision` 必须**同时等于**当前真相版本与**决策时刻**的版本（`lastDecision.expectedTruthRevision`，随 `decide()` 返回值携带），只对「提交时刻」拼接的 expected 视为冲突，走刷新重评（重评后仍对不上 → `hold/cas-conflict`）——否则两条互斥候选用「提交时刻」的版本拼 CAS 会先后落库；候选带的关系目标在锁内**再查一次**，决策后已被取代 → 不写，返回 `hold/unresolved/relation-target-superseded` 并把候选置回 `pending`；`events` 进入管线即**深拷贝**（调用方后续改动自己的事件表不影响已决策的结论），快照仓是带方法的对象、**按引用持有**——它是证据防篡改比对的依据，调用方后续 `put` 只会让写前复核抛 `E_EVIDENCE_CHANGED`，不会放行；故障注入与测试接口（`failAuditOnOp` / `clearAuditPending` / `forceReceiptDrift` / `mutateCandidate` / `seedTruthRecord`）只在 `testHooks` 下挂载，生产管线对象上不存在（`reconcile`、`revokeEpoch` 是生产接口）；`ingest` 入参**整批先深拷贝**，任一条不可克隆 → `E_INVALID_ARG`（消息写明第几条、哪个字段）且不留半批。
 
 ## 9. R8：事件、用量与降级（接 [07](07-benefits-observability.md)）
 
@@ -272,6 +272,24 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | T-A17 | 撤销发生在「决策后、追加前」→ 拦截，候选 `cancelled(source-revoked)`，真相层无新增 | §8 |
 | T-A18 | 两个并发 accept（不同 opId）同一候选 → 第二条 CAS 冲突；真相层仅 1 条 | §8 |
 | T-A19 | 构造四类反例（角色错归 / 否定反转：引文含否定而 claim 丢弃，或 `negated=true` 而正文无否定 / 建议变批准 / 助手自称完成且 `status=active`）→ `rejected(assertion-mismatch)`，逐类各 1 例 | §5 R4.5 |
+
+**r3.2 新增（管线层，独立审核 R2 修订；载体 `pilot/p1b/tests/pipeline.test.mjs` / `pilot/p1b/tests/reference-run.test.mjs`）**：
+
+| ID | 断言（一句话） |
+|---|---|
+| T-C48..T-C54 | 关系校验逐丢弃理由各 1 例：`kind-unsupported`、`no-target`、`subject-predicate-missing`、`ambiguous-target`（一致时照常取用、只有 `target` 字段照常取用）、`target-already-superseded`（链上候选改指向当前有效记录）、重复目标只保留第一条（`duplicate-target`） |
+| T-C55 / T-C56 | 写前复核可达性：`mutateCandidate` 改 `meta.scope` → `E_SCOPE_MISMATCH`；改语义键成分 → `E_CANDIDATE_MUTATED` |
+| T-C57 | 新值证据绑定的数值口径钉住现状：`9090.0` ≡ `9090` 通过；千分位 `8,080` 与空值不通过（`new-value-not-in-evidence`） |
+| T-C58 | `holdAnnotations()` / `quarantine()` 返回深拷贝，改返回值不影响内部状态 |
+| T-C59 | CAS 同时核对决策时刻的真相版本：两条互斥候选用「提交时刻」版本拼 expected → 第二条刷新重评 → `hold/unresolved`，有效记录只有先提交者 |
+| T-C60 | 关系目标锁内复查：决策后目标被另一提交取代 → `hold/unresolved/relation-target-superseded`，候选置回 `pending`，真相层不变 |
+| T-C61 | `decide()` 返回值在求值后组装：首次调用即带决策时刻 `evidenceHash` / `candidateVersion` / `expectedTruthRevision`，可直拼 expected 提交；`get().lastDecision` 携带同三字段 |
+| T-C62 | 故障注入与测试接口只在 `testHooks` 下挂载：生产管线对象无 `failAuditOnOp` / `clearAuditPending` / `forceReceiptDrift` / `mutateCandidate` / `seedTruthRecord` |
+| T-C63 | `events` 进入管线即深拷贝：decide 前改调用方事件 role 不改变判定、创建后新增事件管线不可见、决策后改 role 提交仍用决策时 role |
+| T-C64 | `ingest` 入参整批深拷贝：任一条不可克隆 → `E_INVALID_ARG`（消息含第几条与字段名）且不留半批 |
+| T-C65..T-C71 | 聊天纠正：matcher 生成的取代关系不做 subject/predicate 校验（抽取器自带的照旧丢弃）；目标定位计分——数字整体剔除（数字碎片不参与匹配）、虚词与纠正标记词剔除、极大公共子串长度和（≥2 才计）、精确路径并列最高分 → 不选目标、中英文纠正各自选到对应记录；链式纠正逐条取代当前有效记录 |
+| R6-16 | CORPUS 相对仓库根解析（绝对路径），从任意 cwd 调用 `loadCorpus(CORPUS)` 都能读到（子进程验证） |
+| R6-17..R6-19 | `runReference` 的 `contentDigest` 分别随 `totals`、`rowHistogram`、`scenarioCount` 变化而变化 |
 
 ### 10.1 桩通过 ≠ 放行（反「桩绿灯」）
 

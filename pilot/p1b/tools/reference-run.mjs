@@ -135,11 +135,12 @@ export function runScenario(s, src, { clock = () => new Date().toISOString(), ti
     });
     if (r.decision === 'accept') {
       opSeq += 1;
-      const c = p.get(item.candidateId);
+      // r3.2（09 §6 / §8）：expected 的三个字段取自 decide() 返回值（决策时刻），
+      // 不再读 get() + 提交时刻的 truthRevision——后者会让互斥候选用「提交时刻」版本先后落库
       if (timing) t0 = performance.now();
       const commit = p.commit(item.candidateId, {
         opId: `ref-${s.scenarioId}-op${opSeq}`,
-        expected: { candidateVersion: c.meta.version, evidenceHash: c.meta.evidenceHash, expectedTruthRevision: p.truthRevision() },
+        expected: { candidateVersion: r.candidateVersion, evidenceHash: r.evidenceHash, expectedTruthRevision: r.expectedTruthRevision },
       });
       if (timing) timings.commit.push(performance.now() - t0);
       accepted.push({ goldId: g.goldId, claim: g.claim, commitKind: commit.kind, recordId: commit.recordId ?? null });

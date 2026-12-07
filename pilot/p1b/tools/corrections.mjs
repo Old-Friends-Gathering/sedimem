@@ -27,61 +27,83 @@ function numbersIn(text) {
   return [...String(text ?? '').match(DIGITS_RE) ?? []];
 }
 
-function normalize(text) {
-  return String(text ?? '').replace(/\s+/gu, '').replace(/[。；;！!?？]+$/u, '');
+// r3.2（09 §7）：常见两字虚词与纠正标记词不参与目标定位计分——否则「端口已经改好了，应为 9090」会
+// 靠「已经」重合命中「超时已经改成 30 秒」这类无关记录；说错/应为等标记词本身也会稀释计分。
+const TARGET_STOPWORDS = ['已经', '一直', '可以', '我们', '你们', '他们', '她们', '不是', '就是', '还是', '这个', '那个', '这些', '那些', '没有', '如果', '但是', '所以', '因为', '然后', '现在', '时候', '应该', '改为', '改成', '应为', '说错', '错了', '更正', '一下', '的话', '那么', '其实', '之前', '之后'];
+
+// 目标定位的预处理（09 §7 r3.2）：去空白与句末标点 → 数字整体剔除（不换占位符——
+// 80/08 这类数字碎片不得参与匹配）→ 剔除虚词与纠正标记词（以空位替代，避免跨词粘连出偶然公共子串）。
+function cleanForTarget(text) {
+  let t = String(text ?? '')
+    .replace(/\s+/gu, '')
+    .replace(/[。；;！!?？,，、]+$/u, '')
+    .replace(/\d+(?:\.\d+)?/gu, '');
+  for (const w of TARGET_STOPWORDS) t = t.split(w).join(' ');
+  return t;
 }
+
+// 所有「极大公共子串」的长度之和：长度 ≥2 的公共子串才计入（长度 1 的零星重合计 0 分）；
+// 一段匹配右侧不再延续、左侧也不能延长时才是极大段，避免重复累加。
+function sumOfMaximalCommonRuns(a, b) {
+  let total = 0;
+  const prev = new Array(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i += 1) {
+    const row = new Array(b.length + 1).fill(0);
+    for (let j = 1; j <= b.length; j += 1) {
+      if (a[i - 1] === b[j - 1]) row[j] = prev[j - 1] + 1;
+    }
+    for (let j = 1; j <= b.length; j += 1) {
+      const v = row[j];
+      if (v >= 2 && (i === a.length || j === b.length || a[i] !== b[j])) {
+        const leftExtends = i - v - 1 >= 0 && j - v - 1 >= 0 && a[i - v - 1] === b[j - v - 1];
+        if (!leftExtends) total += v;
+      }
+    }
+    for (let j = 0; j <= b.length; j += 1) prev[j] = row[j];
+  }
+  return total;
+}
+
+const digitsOf = (x) => [...String(x ?? '').match(/\d+(?:\.\d+)?/gu) ?? []].map(Number);
 
 function subjectOf(record) {
   return record.assertion?.subject ?? record.about ?? null;
 }
 
-function bigrams(text) {
-  const t = normalize(text);
-  const out = new Set();
-  for (let i = 0; i + 1 < t.length; i += 1) out.add(t.slice(i, i + 2));
-  return out;
-}
-
-function overlapScore(a, b) {
-  let n = 0;
-  for (const g of a) if (b.has(g)) n += 1;
-  return n;
-}
-
 export const TARGET_MIN_SCORE = 2;
 
+// 单条记录的定位分（09 §7 r3.2）：预处理后两侧「极大公共子串」长度之和（≥2 才计）
+// +（记录旧值的数字出现在纠正文本里 → +2，按数值相等比较，9090.0 ≡ 9090）
+function targetScore(record, { cleanedText, textDigits }) {
+  const overlap = sumOfMaximalCommonRuns(cleanedText, cleanForTarget(record.claim ?? ''));
+  const valueHit = record.assertion?.value != null && digitsOf(record.assertion.value).some((n) => textDigits.includes(n));
+  return overlap + (valueHit ? 2 : 0);
+}
+
+// 在候选池里取唯一最高分（≥ TARGET_MIN_SCORE）；并列最高分 → 不选目标（fail-closed）。
+// 返回 { hit, blocked }：blocked=true 表示池内并列最高且达到阈值——上层应 fail-closed，不再退化到别的池。
+function pickBest(records, ctx) {
+  const scored = records.map((t) => ({ t, score: targetScore(t, ctx) }));
+  const bestScore = scored.reduce((m, { score }) => Math.max(m, score), 0);
+  if (bestScore < TARGET_MIN_SCORE) return { hit: null, blocked: false };
+  const top = scored.filter(({ score }) => score === bestScore);
+  if (top.length !== 1) return { hit: null, blocked: true };
+  return { hit: { target: top[0].t, matcher: ctx.matcher }, blocked: false };
+}
+
 function pickTarget(truth, { text, scope }) {
-  const tb = bigrams(text);
-  const nums = numbersIn(text);
+  const cleanedText = cleanForTarget(text);
+  const textDigits = digitsOf(text);
   const sameScope = (truth ?? []).filter((t) => t.scope === scope);
 
-  // 精确：有 predicate 的记录按 claim 二元组重合 + 值数字命中打分
-  let best = null;
-  let bestScore = 0;
-  for (const t of sameScope) {
-    if (!t.assertion?.predicate) continue;
-    const score =
-      overlapScore(tb, bigrams(t.claim ?? '')) +
-      (numbersIn(t.assertion?.value).some((n) => nums.includes(n)) ? 2 : 0);
-    if (score > bestScore) {
-      best = t;
-      bestScore = score;
-    }
-  }
-  // 阈值 ≥2：单一 bigram 偶然重合不足以决定覆盖目标
-  if (best && bestScore >= TARGET_MIN_SCORE) return { target: best, matcher: 'exact' };
+  // 精确：有 predicate 的记录按极大公共子串 + 值数字命中打分
+  const exact = pickBest(sameScope.filter((t) => t.assertion?.predicate), { cleanedText, textDigits, matcher: 'exact' });
+  if (exact.hit) return exact.hit;
+  if (exact.blocked) return { target: null, matcher: 'exact' };
 
-  // 退化：缺 predicate 时按 scope + 文本重合
-  let degradedHit = null;
-  let degradedScore = 0;
-  for (const t of sameScope) {
-    const score = overlapScore(tb, bigrams(t.claim ?? ''));
-    if (score > degradedScore) {
-      degradedHit = t;
-      degradedScore = score;
-    }
-  }
-  if (degradedHit && degradedScore >= TARGET_MIN_SCORE) return { target: degradedHit, matcher: 'degraded' };
+  // 退化：缺 predicate 时用同一套计分（r3.2），标 matcher=degraded
+  const degraded = pickBest(sameScope.filter((t) => !t.assertion?.predicate), { cleanedText, textDigits, matcher: 'degraded' });
+  if (degraded.hit) return degraded.hit;
   return { target: null, matcher: 'exact' };
 }
 

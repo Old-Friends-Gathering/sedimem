@@ -3,7 +3,7 @@
 // 红线：不写真相层文件、不联网、不读 corpus/gold；候选恒 pending，直到 decide 给出自动决策。
 import { createHash } from 'node:crypto';
 import { createSim, makeCandidateId } from '../../p1a/tools/protocol-sim.mjs';
-// 否定与完成判断复用真实现（negation@v2 / complete@r3 的单一实现），不得自造第二套（09 §5）
+// 否定与完成判断复用真实现（词表版本以 assertion-checks.mjs 导出的 NEGATION_LEXICON_VERSION 为准，单一实现），不得自造第二套（09 §5）
 import { negationViolations, completeEvidenceViolation } from './assertion-checks.mjs';
 // A6：策略版本与注入 / 建议词表改用真管线共享实现（单一来源，防模拟器漂移）
 import { POLICY_VERSION } from './pipeline.mjs';
@@ -38,7 +38,7 @@ function resolveEvidence(evidence, events) {
 }
 
 // R4.5 断言框架机判五项：证据角色 / 否定 / 建议 / 完成 / 撤回
-// 否定三判据与完成式证据判据复用 assertion-checks.mjs 单一实现（negation@v2 / complete@r3）
+// 否定三判据与完成式证据判据复用 assertion-checks.mjs 单一实现（词表版本以 NEGATION_LEXICON_VERSION 为准 / complete@r3）
 function assertionMismatch(claim, evidence) {
   const a = claim.assertion ?? {};
   const ev = evidence.find((e) => e.resolvable);
@@ -55,7 +55,7 @@ function assertionMismatch(claim, evidence) {
   }
   if (speaker === 'tool' && ev.role !== 'tool') return 'speaker-vs-role';
 
-  // 否定（negation@v2 三判据，只抓真反转）：复用单一实现，任一违规 → 反转
+  // 否定（三判据，只抓真反转；词表版本以 NEGATION_LEXICON_VERSION 为准）：复用单一实现，任一违规 → 反转
   // A6：否定判断的引文以**证据引文**为准（解析通过的第一条证据），assertion.quote 只作兜底
   const negs = negationViolations({ negated: a.negated, claimText: claim.claim ?? '', quote: ev.quote ?? a.quote ?? '', eventId: ev.eventId });
   if (negs.length > 0) return 'negation-flip';
@@ -64,8 +64,9 @@ function assertionMismatch(claim, evidence) {
 
   // 完成（complete@r3）：复用单一实现（工具输出通过；用户陈述句通过、疑问句不算；
   // 助手仅当 status=not-done 通过）。type!=='task-state' 无 type 信息，保持模拟器现状（不查）。
+  // r3.2：与真管线（assertion-checks.checkComplete）同参——补传 claimText（计划词表在 claim 侧也核对）
   if (a.speechAct === 'complete') {
-    const v = completeEvidenceViolation({ role: ev.role, quote: ev.quote ?? '', status: claim.status, eventId: ev.eventId });
+    const v = completeEvidenceViolation({ role: ev.role, quote: ev.quote ?? '', status: claim.status, eventId: ev.eventId, claimText: claim.claim ?? '' });
     if (v) {
       if (v.code === 'assistant-self-claimed') return 'assistant-self-claimed-complete';
       return 'complete-without-tool-evidence'; // user-question / role-unsupported
