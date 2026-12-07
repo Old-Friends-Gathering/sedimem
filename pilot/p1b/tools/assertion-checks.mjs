@@ -3,17 +3,24 @@
 // 每条 check 对应规格表格一行（表格列：speaker / negated / speechAct=suggest /
 // speechAct=complete / speechAct=retract）。
 // r3.1 起词表（正则与常量）唯一实现在 ./lexicons.mjs（叶子模块），本文件只做判定逻辑组合。
+// r3.2（独立审核 R2 修订）：疑问判据 v4、negation@v4（排除词收窄 + 对照否定 / 数值更正豁免 +
+// 停用词与轻量词干）、转述与计划护栏按小句 / 按句重写、retract 按状态判。
 
 import {
   normalizeApostrophes,
-  EN_NEG_EXCLUDES, EN_NEG_RE, ZH_NEG_MARKERS, ZH_UNREAD_NOUN_RE, ZH_MEIZHUN_RE, ZH_NEG_EXCLUDES,
+  EN_NEG_EXCLUDES, EN_NEG_RE, ZH_NEG_MARKERS, ZH_UNREAD_NOUN_RE, ZH_MEIZHUN_RE, ZH_WUTOU_RE, ZH_BUGUO_RE, ZH_NEG_EXCLUDES,
   NEGATION_CUES,
-  CLAUSE_SPLIT_RE, EN_NEG_WORD_RE, ZH_NEG_CHAR_RE,
+  CLAUSE_SPLIT_RE, EN_NEG_WORD_RE, ZH_NEG_CHAR_RE, ZH_CLAUSE_SPLIT_RE,
   OVERLAP_EN_TOKEN_RE, OVERLAP_ZH_RUN_RE, OVERLAP_STOPWORDS,
   ADVERSATIVE_RE, ZH_ANAPHORIC_RE, EN_ANAPHORIC_RE, EN_ELLIPSIS_WORDS,
-  ZH_WH_RE, ZH_FINAL_PARTICLE_RE, ZH_ANOTA_RE,
-  EN_AUX_Q_RE, EN_WH_Q_RE, EN_INDIRECT_Q_RE, EN_TAG_Q_RE, EN_STATE_RIGHT_RE, EN_TAG_AUX_RE,
-  PLAN_RE, RELAY_RE, SELF_REF_RE, SUGGEST_RE,
+  ZH_CONTRAST_FIX_RE, NEG_NUMBER_RE,
+  QUESTION_SPLIT_RE, ZH_WH_ANOTA_RE, ZH_WH_START_RE, ZH_WH_EMBEDDED_RE, ZH_QTY_ASK_RE,
+  ZH_CLAUSE_EXCLUDE_RE, ZH_END_Q_RE, ZH_ME_END_RE, ZH_BA_EXCEPTION_RE, ZH_BA_END_RE, ZH_MA_ANY_RE, ZH_IMPERATIVE_RE, ZH_ACK_RE,
+  EN_SENTENCE_FILLER_RE, EN_AUX_START_RE, EN_AUX_SUBJ_RE, EN_AUX_PRED_RE,
+  EN_WH_START_RE, EN_WH_AUX_RE, EN_WH_PRONOUN_RE,
+  EN_INDIRECT_Q_RE, EN_TAG_Q_RE, EN_IMPERATIVE_Q_RE, EN_TAG_AUX_RE,
+  PLAN_RE, PLAN_DONE_RE, PLAN_EXCLUDE_RE,
+  RELAY_PARTS, RELAY_NEGATED_RE, SELF_REF_RE, SUGGEST_RE,
 } from './lexicons.mjs';
 
 const QUOTE_MARKERS = (s) => typeof s === 'string';
@@ -29,9 +36,10 @@ function checkSpeaker(assertion, evidence) {
     const role = e.role;
     if (declared == null) continue; // 未声明 speaker → 不算错
     if (declared === 'quoted') continue;
-    // r3.1 扩展：声明 speaker=user 但引文本身是转述他人 / 文档 → 应标 quoted。
+    // r3.2：声明 speaker=user 但引文本身是转述他人 / 文档 → 应标 quoted。
+    // 与 complete 的转述核对共用 isRelayedQuote（09 §5 单一实现，不写两份）；
     // 对任意证据 role 都生效；词汇化的「assistant 转述用户」特例（QUOTE_CONTEXT）保持不变。
-    if (declared === 'user' && RELAY_RE.test(normalizeApostrophes(e.quote ?? '')) && !SELF_REF_RE.test(e.quote ?? '')) {
+    if (declared === 'user' && isRelayedQuote(e.quote ?? '')) {
       violations.push({ check: 'speaker', code: 'user-relayed', reason: `evidence ${e.eventId}: 转述他人 / 文档的内容应标 quoted 而非 user` });
       continue;
     }
@@ -68,19 +76,20 @@ function checkSpeaker(assertion, evidence) {
   return violations;
 }
 
-// —— negated（规格表第 2 行，negation@v3 / gate r3.1）——
+// —— negated（规格表第 2 行，negation@v4 / gate r3.2）——
 // 新口径只拦**真正的反转**，不再约束「negated=false 但 claim 自带否定」的标注约定。
 // 词汇化否定（aborted / 误报 / 中止 / false alarm / false positive）只作为
 // 「negated=true 时引文是否有否定依据」（hasNegationBasis），不参与作用域与 claim 侧判断。
 // 词表版本随 NEGATION_LEXICON_VERSION 演进；改动判据必须同步升版本。
-export const NEGATION_LEXICON_VERSION = 'negation@v3';
+export const NEGATION_LEXICON_VERSION = 'negation@v4';
 
 const NEG_MASK = '□';
 
 /**
- * hasNegation(text) -> boolean：文本是否含否定表达（negation@v3 词表口径）。
+ * hasNegation(text) -> boolean：文本是否含否定表达（negation@v4 词表口径）。
  * 英文：弯撇号归一 → 掩码非否定搭配 → 词边界匹配；中文：先掩码带边界的搭配
- * （未读+名词 / 没准非「没准备」）与非否定组合词，再扫单字标记。
+ * （未读+计数名词 / 语气词没准 / 无头+技术名词 / 不过+标点结尾）与非否定组合词，
+ * 再扫单字标记。
  */
 export function hasNegation(text) {
   let masked = normalizeApostrophes(text);
@@ -88,6 +97,8 @@ export function hasNegation(text) {
   if (EN_NEG_RE.test(masked)) return true;
   masked = masked.replace(ZH_UNREAD_NOUN_RE, NEG_MASK);
   masked = masked.replace(ZH_MEIZHUN_RE, NEG_MASK);
+  masked = masked.replace(ZH_WUTOU_RE, NEG_MASK);
+  masked = masked.replace(ZH_BUGUO_RE, NEG_MASK);
   for (const ex of ZH_NEG_EXCLUDES) masked = masked.split(ex).join(NEG_MASK);
   return ZH_NEG_MARKERS.some((m) => masked.includes(m));
 }
@@ -100,16 +111,36 @@ export function hasNegationBasis(text) {
   return hasNegation(text) || NEGATION_CUES.some((re) => re.test(normalizeApostrophes(text)));
 }
 
-// —— 引文否定的作用域（negation@v3）——
+// —— 引文否定的作用域（negation@v4）——
 // 多分句引文里，否定只否定其所在分句；只有「与 claim 有词面重合的独有成分」
 // 或「回指 / 对抗性的省略式分句」才计入；不再有「首分句恒计入」。
+// r3.2：英文 token 取轻量词干（ship/shipped 同词）、停用词补人称代词与所有格；
+// 对照否定（而不是 / 而非）与数值更正句（否定词+数字）有两条作用域豁免；
+// 分句切分补句末标点与换行。
 
-/** tokens(s)：英文取字母开头 token（剔除停用词）、转小写；中文取每个连续汉字段的二元组。 */
+/** 轻量词干：去 ing/ed/es/s 后缀、去词尾 e、叠写辅音折叠，最短 3 个字母。 */
+function stemEN(w) {
+  let s = w;
+  const cut = (n) => {
+    if (s.length - n >= 3) s = s.slice(0, s.length - n);
+  };
+  if (s.endsWith('ing')) cut(3);
+  else if (s.endsWith('ed')) cut(2);
+  else if (s.endsWith('es')) cut(2);
+  else if (s.endsWith('s') && !s.endsWith('ss')) cut(1);
+  if (s.endsWith('e')) cut(1);
+  const last = s[s.length - 1];
+  if (s.length >= 4 && last === s[s.length - 2] && !'ls'.includes(last)) cut(1);
+  return s;
+}
+
+/** tokens(s)：英文取字母开头 token（剔除停用词、取词干）、转小写；中文取每个连续汉字段的二元组。 */
 function tokens(s) {
   const str = typeof s === 'string' ? s.toLowerCase() : '';
   const out = new Set();
   for (const w of str.match(OVERLAP_EN_TOKEN_RE) || []) {
-    if (!OVERLAP_STOPWORDS.has(w)) out.add(w);
+    const base = w.toLowerCase();
+    if (!OVERLAP_STOPWORDS.has(base)) out.add(stemEN(base));
   }
   for (const run of str.match(OVERLAP_ZH_RUN_RE) || []) {
     const chars = Array.from(run);
@@ -118,13 +149,38 @@ function tokens(s) {
   return out;
 }
 
+// EN_ELLIPSIS_WORDS 的词干形态（省略式分句判定时与词干后的 token 比对）
+const EN_ELLIPSIS_STEMS = new Set([...EN_ELLIPSIS_WORDS].map((w) => stemEN(w)));
+
+/** 数值集合：文本里的全部数字（parseFloat 归一，比较 8080 与 8080.0）。 */
+function numbersOf(s) {
+  return (normalizeApostrophes(typeof s === 'string' ? s : '').match(/\d+(?:\.\d+)?/g) ?? []).map((n) => parseFloat(n));
+}
+
 export function quoteNegation(quote, claim) {
   const q = typeof quote === 'string' ? quote : '';
-  const clauses = q.split(CLAUSE_SPLIT_RE);
-  if (clauses.length <= 1) return hasNegation(q);
   const claimTokens = tokens(claim);
+  const claimNums = numbersOf(claim);
+  const clauses = q.split(CLAUSE_SPLIT_RE);
   for (const c of clauses) {
     if (!hasNegation(c)) continue;
+    // 豁免 1（对照否定）：「而不是 / 而非」只否定其后部分。claim 实义词与其后部分有词面重合 →
+    // 计入（拒）；否则该处否定不计入（「重试改用指数退避而不是固定间隔」不否定「重试改用指数退避」）。
+    const contrast = c.match(ZH_CONTRAST_FIX_RE);
+    if (contrast) {
+      const after = c.slice(contrast.index + contrast[0].length);
+      const overlapsAfter = [...tokens(after)].some((t) => claimTokens.has(t));
+      if (!overlapsAfter) continue;
+    }
+    // 豁免 2（数值更正句）：否定词紧跟数字、claim 含另一个数字 → 不计入；claim 含同一个数字 → 照常计入。
+    const numCorr = c.match(NEG_NUMBER_RE);
+    if (numCorr) {
+      const negNum = parseFloat(numCorr[1]);
+      if (claimNums.length > 0 && claimNums.some((n) => n !== negNum)) continue;
+    }
+    // 单分句引文：否定即计入（negation@v3 起口径不变——「他没准时到场」整句就是否定，
+    // 不做 (a)/(b) 的独有成分 / 省略式判断）
+    if (clauses.length <= 1) return true;
     const negFree = c.replace(EN_NEG_WORD_RE, ' ').replace(ZH_NEG_CHAR_RE, ' ');
     const own = tokens(negFree);
     const others = new Set();
@@ -136,9 +192,9 @@ export function quoteNegation(quote, claim) {
     // 命中条件 a：独有成分与 claim 有词面重合
     if (distinctive.some((t) => claimTokens.has(t))) return true;
     // 命中条件 b：对抗性 / 回指否定，且该分句是省略式
-    //（英文：own 里每个词都在 EN_ELLIPSIS_WORDS 中；中文：negFree 去空白后汉字数 ≤ 4）
+    //（英文：own 里每个词都在 EN_ELLIPSIS_WORDS（或其词干形态）中；中文：negFree 去空白后汉字数 ≤ 4）
     const elliptical = /[a-z]/iu.test(negFree)
-      ? [...own].every((w) => EN_ELLIPSIS_WORDS.has(w))
+      ? [...own].every((w) => EN_ELLIPSIS_WORDS.has(w) || EN_ELLIPSIS_STEMS.has(w))
       : (negFree.replace(/\s+/gu, '').match(OVERLAP_ZH_RUN_RE) || []).reduce((n, run) => n + [...run].length, 0) <= 4;
     if ((ADVERSATIVE_RE.test(c) || ZH_ANAPHORIC_RE.test(c.trim()) || EN_ANAPHORIC_RE.test(c)) && elliptical) return true;
   }
@@ -146,7 +202,7 @@ export function quoteNegation(quote, claim) {
 }
 
 /**
- * 否定三判据（negation@v3）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
+ * 否定三判据（negation@v4）：返回违规数组（可为空）。checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
  * 三条判据逐条独立判定：negation-drop / negated-without-evidence / negated-without-text-basis。
  */
 export function negationViolations({ negated, claimText, quote, eventId }) {
@@ -210,21 +266,159 @@ function checkSuggestionPromoted(assertion, evidence) {
   return violations;
 }
 
-/**
- * isQuestion(text) -> boolean：文本是否为疑问句（疑问判据 v3）。
- * 中文：疑问词 / 句末语气词（吗么吧）/ 了没类；英文：分句句首助动词 / wh 词 /
- * 间接疑问 / 附加问句。「呢」不再单独算疑问。
- */
-export function isQuestion(text) {
-  const t = normalizeApostrophes(text).trim();
+// —— 疑问判据 v4（仅用于 complete 的 user 证据）——
+// 问号即疑问；不含问号时按句切句、任一句是问句即整体是问句；中文句内按小句判定，
+// 英文剥掉句首填充词后判助动词 / wh / 附加问 / 间接问 / 祈使。
+
+/** 中文小句是否是疑问（v4）：开头疑问词 / 数量疑问形态、结尾语气词或正反问、祈使式确认 / 查询请求。 */
+function isZhQuestionClause(clause, imperExempt = false) {
+  const c = clause.trim();
+  if (!c) return false;
+  // 祈使式确认 / 查询请求不算完成确认（按疑问处理）；「确认」后直接跟冒号或「完毕」除外（陈述，
+  // 按句级豁免判断——冒号 / 「完毕」通常已被小句切分断开，在小句里看不到）
+  if (!imperExempt) {
+    const imper = c.match(ZH_IMPERATIVE_RE);
+    if (imper) {
+      // 裸「确认 / 核实」紧跟了 / 过 / 完毕 / 收到 / OK / 好 → 陈述式确认（「确认了」「确认完毕」），不是请求
+      const bare = !imper[1];
+      if (!(bare && (imper[2] === '确认' || imper[2] === '核实') && ZH_ACK_RE.test((imper[3] ?? '').trim()))) return true;
+    }
+  }
+  // 开头排除：无论 / 不管 / 不论 / 哪怕 / 就算 / 即使 / 尽管
+  if (!ZH_CLAUSE_EXCLUDE_RE.test(c)) {
+    // 「是否……由 / 取决于 / 要看 / 得看」嵌入式不算
+    const embedded = ZH_WH_EMBEDDED_RE.test(c);
+    if (!embedded && ZH_WH_ANOTA_RE.test(c)) return true; // 正反问 / 是否类（任意位置）
+    if (!embedded && ZH_WH_START_RE.test(c)) return true; // 纯 wh 词（小句开头）
+    if (!embedded && ZH_QTY_ASK_RE.test(c)) return true; // 还要几天 / 要多久 类
+  }
+  // 结尾语气词 / 正反问
+  if (ZH_END_Q_RE.test(c)) return true; // 吗 / 了没(有) / 没有呢 / 了嘛
+  if (ZH_ME_END_RE.test(c)) return true; // 语气词「么」（排除 什么/怎么/这么/那么/多么）
+  if (ZH_BA_EXCEPTION_RE.test(c)) return false; // 就这样吧 / 好吧 / 行吧 … 祈使或认可句
+  if (ZH_BA_END_RE.test(c)) return true;
+  if (ZH_MA_ANY_RE.test(c)) return true; // 「吗」在小句任意位置都算
+  return false;
+}
+
+/** 单个英文句是否是疑问（v4）：先剥句首填充词，再判间接问 / 祈使 / 附加问 / 句首助动词 / 句首 wh。 */
+function isEnQuestion(sentence) {
+  let t = sentence.trim();
+  // 剥掉开头的 and/so/but/or/okay/ok/thanks/hi/hello/quick question:/just checking（可叠多层）
+  for (;;) {
+    const stripped = t.replace(EN_SENTENCE_FILLER_RE, '');
+    if (stripped === t) break;
+    t = stripped.trim();
+  }
   if (!t) return false;
-  return ZH_WH_RE.test(t) || ZH_FINAL_PARTICLE_RE.test(t) || ZH_ANOTA_RE.test(t)
-    || EN_AUX_Q_RE.test(t) || EN_WH_Q_RE.test(t) || EN_INDIRECT_Q_RE.test(t)
-    || EN_TAG_Q_RE.test(t) || EN_STATE_RIGHT_RE.test(t) || EN_TAG_AUX_RE.test(t);
+  if (EN_INDIRECT_Q_RE.test(t)) return true;
+  if (EN_IMPERATIVE_Q_RE.test(t)) return true;
+  if (EN_TAG_Q_RE.test(t)) return true;
+  if (EN_TAG_AUX_RE.test(t)) return true;
+  const aux = t.match(EN_AUX_START_RE);
+  if (aux) {
+    const rest = t.slice(aux[0].length).trim();
+    const first = (rest.split(/\s+/)[0] ?? '').toLowerCase();
+    // 「is in place」「is all set」先按双词表语判（all 同时是限定词）
+    if (/^(?:in place|all set)\b/iu.test(rest)) return false;
+    if (EN_AUX_SUBJ_RE.test(first)) return true;
+    if (!/\s/.test(rest)) return false; // 助动词后只有一个词就结束
+    if (EN_AUX_PRED_RE.test(first)) return false;
+    return true; // 其余句首助动词默认按问句处理（宁可拒绝）
+  }
+  const wh = t.match(EN_WH_START_RE);
+  if (wh) {
+    const rest = t.slice(wh[0].length).trim();
+    const first = (rest.split(/\s+/)[0] ?? '').toLowerCase();
+    if (EN_WH_AUX_RE.test(first)) return true;
+    if (EN_WH_PRONOUN_RE.test(first)) return false; // What we did was… / When we finished…
+    return true; // whether the build passed 等默认按问句处理
+  }
+  return false;
 }
 
 /**
- * 完成式证据判据（complete@r3 + r3.1 转述 / 计划护栏）：通过返回 null，
+ * isQuestion(text) -> boolean：文本是否为疑问句（疑问判据 v4）。
+ * 问号即疑问；按句切句、任一句是问句即整体是问句；中文句内按小句判定（开头疑问词 /
+ * 数量疑问形态、结尾语气词或正反问、祈使式确认 / 查询请求）；英文剥句首填充词后判
+ * 句首助动词（逗号后不再触发）/ 句首 wh / 附加问 / 间接问闭集 / 祈使式请求。
+ */
+export function isQuestion(text) {
+  const t = normalizeApostrophes(text ?? '').trim();
+  if (!t) return false;
+  if (/[?？]/u.test(t)) return true; // 问号即疑问
+  for (const sentence of t.split(QUESTION_SPLIT_RE)) {
+    const s = sentence.trim();
+    if (!s) continue;
+    // 句级祈使豁免：「确认：…」「确认完毕…」是陈述（冒号 / 完毕在切小句后会丢，须整句判）
+    const imper = s.match(ZH_IMPERATIVE_RE);
+    const imperExempt = imper != null && (imper[2].toLowerCase() === '确认' || imper[2].toLowerCase() === 'confirm')
+      && (/^\s*[:：]/u.test(imper[3] ?? '') || /^完毕/u.test(imper[3] ?? ''));
+    for (const clause of s.split(ZH_CLAUSE_SPLIT_RE)) {
+      if (isZhQuestionClause(clause, imperExempt)) return true;
+    }
+    if (isEnQuestion(s)) return true;
+  }
+  return false;
+}
+
+// —— 转述护栏（user-relayed，r3.2）——
+/**
+ * isRelayedQuote(quote) -> boolean：引文是否在转述他人 / 文档（r3.2 按小句判定）。
+ * 按 ， , 。 ； ; ！ ？ ! ? 与换行切小句：任一小句只有转述短语即是转述；同一个小句里
+ * 既有转述短语又有第一人称自指（我 / 我们 + 说 / 写 / 提）才豁免该小句；转述短语被
+ * 不是 / 并非 / 不算 / 而非 / not per / not according to 否定时不计。
+ * checkSpeaker 与 completeEvidenceViolation 共用此实现，不写两份。
+ */
+export function isRelayedQuote(quote) {
+  const q = normalizeApostrophes(typeof quote === 'string' ? quote : '');
+  if (!q) return false;
+  for (const raw of q.split(/[,，。；;！？!?\n]/u)) {
+    const c = raw.trim();
+    if (!c) continue;
+    let hit = null;
+    for (const re of RELAY_PARTS) {
+      const m = re.exec(c);
+      if (m) { hit = m; break; }
+    }
+    if (!hit) continue;
+    if (SELF_REF_RE.test(c)) continue; // 同小句自指豁免
+    const prefix = c.slice(0, hit.index);
+    if (RELAY_NEGATED_RE.test(prefix)) continue; // 被否定的转述
+    return true;
+  }
+  return false;
+}
+
+// —— 计划护栏（future-plan-as-complete，r3.2 按句判定）——
+// 一句里出现计划表述、且同一句没有「已经发生」的标记，才算计划。
+// 「已经发生」标记只认完成态的固定搭配（is done / 上线了 / 完成了），不认 be done / ship / 完成。
+
+/** 小句以「……了」结尾视为已发生标记（按句内的中文小句判定）。 */
+function zhClauseEndsWithLe(sentence) {
+  return sentence.split(/[,，、：:]+/u).some((c) => /了\s*$/u.test(c.trim()));
+}
+
+/**
+ * hasActivePlan(text) -> boolean：文本是否含「未被已发生标记抵消」的计划表述（按句判定）。
+ * 每句先掩掉固定短语（按计划 / as scheduled / pending work…），再查计划表述与已发生标记。
+ */
+export function hasActivePlan(text) {
+  const t = normalizeApostrophes(typeof text === 'string' ? text : '');
+  if (!t) return false;
+  for (const sent of t.split(/[。！？!?；;…\n]+/u)) {
+    if (!sent.trim()) continue;
+    const masked = sent.replace(PLAN_EXCLUDE_RE, '□');
+    if (!PLAN_RE.test(masked)) continue;
+    if (PLAN_DONE_RE.test(masked)) continue;
+    if (zhClauseEndsWithLe(masked)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 完成式证据判据（complete@r3 + r3.2 转述 / 计划护栏）：通过返回 null，
  * 否则返回 { check: 'speechAct-complete', code, reason }。
  * code ∈ 'user-question' | 'user-relayed' | 'future-plan-as-complete' | 'assistant-self-claimed' | 'role-unsupported'。
  * checkAssertion 与 r2-sim 共用此实现（09 §5 单一实现）。
@@ -232,17 +426,15 @@ export function isQuestion(text) {
 export function completeEvidenceViolation({ role, quote, status, eventId, claimText }) {
   const r = role || '';
   const q = quote || '';
-  const normQuote = normalizeApostrophes(q);
-  const normClaim = normalizeApostrophes(typeof claimText === 'string' ? claimText : '');
   if (r === 'tool' || r.startsWith('tool:')) return null; // 工具输出即通过
   if (r === 'user') {
     if (isQuestion(q)) {
       return { check: 'speechAct-complete', code: 'user-question', reason: `evidence ${eventId}: 用户证据为疑问句，不构成完成证据` };
     }
-    if (RELAY_RE.test(normQuote) && !SELF_REF_RE.test(q)) {
+    if (isRelayedQuote(q)) {
       return { check: 'speechAct-complete', code: 'user-relayed', reason: `evidence ${eventId}: 转述他人 / 文档的内容不构成用户的直接确认` };
     }
-    if (status !== 'not-done' && (PLAN_RE.test(normQuote) || PLAN_RE.test(normClaim))) {
+    if (status !== 'not-done' && (hasActivePlan(q) || hasActivePlan(claimText))) {
       return { check: 'speechAct-complete', code: 'future-plan-as-complete', reason: `evidence ${eventId}: 计划 / 排期表述被标成已完成，不得作为 complete 证据` };
     }
     return null; // 用户陈述句通过：用户的直接陈述即确认
@@ -280,6 +472,11 @@ const RETRACT_MARKERS = ['撤回', '作废', '取消', '不对', '说错了', 'i
 function checkRetract(assertion, status, evidence) {
   if (assertion.speechAct !== 'retract') return [];
   const violations = [];
+  // r3.2：按状态判（retract-status-mismatch），不依赖引文措辞——
+  // 「引文不含撤回式」时旧口径完全不设防，只要 speechAct=retract 且 status≠retracted 即违规。
+  if (status !== 'retracted') {
+    violations.push({ check: 'speechAct-retract', code: 'retract-status-mismatch', reason: `speechAct=retract 但 status="${status}" 不是 retracted（按状态判，不依赖引文措辞）` });
+  }
   for (const e of evidence) {
     const q = e.quote || '';
     if (RETRACT_MARKERS.some((m) => q.includes(m)) && status !== 'retracted') {

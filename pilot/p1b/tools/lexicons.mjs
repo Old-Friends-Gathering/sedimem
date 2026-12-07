@@ -1,4 +1,4 @@
-// pilot/p1b/tools/lexicons.mjs —— 断言层词表唯一实现（r3.1）
+// pilot/p1b/tools/lexicons.mjs —— 断言层词表唯一实现（r3.2）
 // 叶子模块：不得 import 同目录其它文件；所有正则与常量只在这里定义，assertion-checks.mjs 等只引用。
 // 约定：掩码占位符统一用 '□'；用于 .test() 的正则禁止带 g / y 标志；带 g 的只给 .replace() / .match() 用。
 
@@ -6,55 +6,119 @@ export const APOSTROPHE_RE = /[’‘ʼ′`＇]/g;
 /** 弯引号撇号归一成 '（don’t → don't）。 */
 export const normalizeApostrophes = (t) => String(t ?? '').replace(APOSTROPHE_RE, "'");
 
-// —— 否定（negation@v3）——
-export const EN_NEG_EXCLUDES = [/not only/giu, /not just/giu, /no doubt/giu, /\bno-op\b/giu, /\bnon-[a-z0-9]+\b/giu];
-export const EN_NEG_RE = /\b(?:not|never|no|none|cannot|neither|nor|nothing|nobody|nowhere|without)\b|[a-z]+n't\b/iu;
+// —— 否定（negation@v4，r3.2）——
+// non- 复合词仍整体排除，仅表缺失的封闭集 non-compliance / non-conformance 族不排除（进 EN_NEG_RE 按否定处理）。
+export const EN_NEG_EXCLUDES = [/not only/giu, /not just/giu, /no doubt/giu, /\bno-op\b/giu, /\bnon-(?!complian|conform)[a-z0-9]+\b/giu];
+export const EN_NEG_RE = /\b(?:not|never|no|none|cannot|neither|nor|nothing|nobody|nowhere|without)\b|non-(?:complian(?:ce|t)|conform(?:ance|ity))\b|[a-z]+n't\b/iu;
 export const ZH_NEG_MARKERS = ['不', '未', '没', '别', '无', '非'];
-// 带边界的排除：「未读」只在后接名词性成分时不算否定；「没准」只在不是「没准备」时不算否定
-export const ZH_UNREAD_NOUN_RE = /未读(?=\s*(?:数|消息|条|计数|量|计|badge))/gu;
-export const ZH_MEIZHUN_RE = /没准(?!备)/gu;
+// 带边界的排除（v4 全部收窄）：「未读」只在后接计数类名词时不算否定；「没准」只在语气词用法（后接
+// 会/是/能/要/儿/还/又/就/也/都 或标点、结尾）时不算否定；「无头」只在后接技术名词时不算否定；
+// 「不过」只在后接标点 / 空白 / 结尾时不算否定。其余用法一律按否定处理。
+export const ZH_UNREAD_NOUN_RE = /未读(?=\s*(?:数|计数|量|率|badge))/gu;
+export const ZH_MEIZHUN_RE = /没准(?=(?:[会是能要儿还又就也都]|[，,。！？!?；;、：:]|\s|$))/gu;
+export const ZH_WUTOU_RE = /无头(?=\s*(?:模式|架构|浏览器|服务|命令))/gu;
+export const ZH_BUGUO_RE = /不过(?=(?:[，,。！？!?；;、：:]|\s|$))/gu;
 export const ZH_NEG_EXCLUDES = [
-  '不仅', '不但', '不光', '不只', '不过', '不管', '无论',
-  '没问题', '没错', '没什么', '没关系', '没影响', '没多久', '未必', '不确定',
-  '而不是', '差不多', '未来',
+  '不仅', '不但', '不光', '不只', '不管', '无论',
+  '没问题', '没错', '没多久', '差不多', '未来',
   '别的', '别人', '区别', '分别', '类别', '特别', '个别', '差别', '级别', '性别',
   '告别', '离别', '判别', '识别', '鉴别', '别名', '别称', '非常',
-  '南非', '非洲', '非关系型', '非阻塞', '非对称', '无缝', '无状态', '无服务', '无头', '无穷', '无线', '无数',
+  '南非', '非洲', '非关系型', '非阻塞', '非对称', '无缝', '无状态', '无服务', '无穷', '无线', '无数',
 ];
 // 词汇化否定：只用于「negated=true 时引文是否有否定依据」，不参与作用域与 claim 侧判断
 export const NEGATION_CUES = [/\baborted\b/iu, /误报/u, /中止/u, /false alarm/iu, /false positive/iu];
 
 // —— 引文否定作用域 ——
-export const CLAUSE_SPLIT_RE = /[,，;；]/u;
-export const EN_NEG_WORD_RE = /\b(?:not|never|no|none|cannot|neither|nor|nothing|nobody|nowhere|without)\b|[a-z]+n't\b/giu; // 只给 .replace() 用
+export const CLAUSE_SPLIT_RE = /[,，;；。！？!?\n]/u;
+export const EN_NEG_WORD_RE = /\b(?:not|never|no|none|cannot|neither|nor|nothing|nobody|nowhere|without)\b|non-(?:complian(?:ce|t)|conform(?:ance|ity))\b|[a-z]+n't\b/giu; // 只给 .replace() 用
 export const ZH_NEG_CHAR_RE = /[不未没别无非]/gu; // 只给 .replace() 用
 export const OVERLAP_EN_TOKEN_RE = /[a-z][a-z0-9_-]*/gu; // 只给 .match() 用；字母开头（纯数字不算重合词）
 export const OVERLAP_ZH_RUN_RE = /[一-鿿]+/gu; // 只给 .match() 用
-export const OVERLAP_STOPWORDS = new Set('the a an is are was were be been being to of for in on at by with and or it its this that these those as from not no nor neither never yes if then than so but do does did has have had will would can could should shall may might must about into over under after before until while when where which who whom whose what how only still yet there their'.split(' '));
+// v4：补人称代词与所有格（E-1/E-2：'We haven't changed the timeout' 不牵连主断言）
+export const OVERLAP_STOPWORDS = new Set('the a an is are was were be been being to of for in on at by with and or it its this that these those as from not no nor neither never yes if then than so but do does did has have had will would can could should shall may might must about into over under after before until while when where which who whom whose what how only still yet there their we our us i my me you your he him his she her they them their'.split(' '));
 export const ADVERSATIVE_RE = /^\s*(?:but|yet|however|actually|in fact|really|though|instead)\b|^\s*(?:但是|但|可是|然而|其实|实际上|不过|而是)/iu;
 // 回指否定（省略主语、谓语指向主句）：还/也/却/仍 + 否定；not/never + 完成类分词
 export const ZH_ANAPHORIC_RE = /^(?:还|也|却|仍|暂|并|都)(?:没|未|不)/u;
 export const EN_ANAPHORIC_RE = /^\s*(?:not|never)\s+(?:yet|done|finished|ready|tested|verified|confirmed|released|shipped|deployed|complete|completed|live)\b/iu;
 // 英文回指分句允许出现的全部实义词（只允许这些省略式成分）
 export const EN_ELLIPSIS_WORDS = new Set(['yet', 'done', 'finished', 'ready', 'tested', 'verified', 'confirmed', 'released', 'shipped', 'deployed', 'complete', 'completed', 'live', 'so']);
+// 对照否定（而不是 / 而非）：只否定其后部分（作用域豁免，判定逻辑在 assertion-checks.mjs）
+export const ZH_CONTRAST_FIX_RE = /而不是|而非/u;
+// 数值更正句：否定词紧跟数字（claim 含另一数字时豁免、含同一数字时计入）
+export const NEG_NUMBER_RE = /(?:不是|不为|不等于|(?:is|was)n't|is not|was not)\s*(\d+(?:\.\d+)?)/iu;
 
-// —— 疑问判据 v3 ——
-export const ZH_WH_RE = /是否|是不是|有没有|能不能|会不会|要不要|对不对|好不好|行不行|可不可以|多久|何时|什么时候|几时|几点|多少|哪(儿|里|个|些|种|位|条|次)?|谁|为什么|为何|怎么|怎样|如何/u;
-export const ZH_FINAL_PARTICLE_RE = /(?:吗|么|吧)[?？。.!！]?\s*$/u;
-export const ZH_ANOTA_RE = /(?:了吗|了么|了没|没有呢|没[?？]?)\s*$/u;
-export const EN_AUX_Q_RE = /(?:^\s*|[,;]\s*)(?:is|are|was|were|do|does|did|can|could|has|have|had|will|would|should|shall|may|might)\s+(?!been\b|confirm\b)(?!(?:finished|done|complete|completed|fixed|deployed|ready|in place|all set|ok|fine|good|true)\b)/iu;
-export const EN_WH_Q_RE = /(?:^\s*|[,;]\s*)(?:when|what|where|who|whom|whose|why|how|which|whether)\b/iu;
-export const EN_INDIRECT_Q_RE = /\b(?:do you know|any idea|please confirm|can you confirm|could you confirm|wonder(?:ing)?\s+(?:if|whether)|let me know (?:if|whether)|not sure (?:if|whether)|check (?:if|whether)|whether)\b/iu;
-export const EN_TAG_Q_RE = /,\s*(?:right|correct|ok|okay|huh|yeah)\??\s*$/iu;
-export const EN_STATE_RIGHT_RE = /\b(?:is|are|was|were|done|finished|complete|completed|deployed|shipped|live|ok|good)\s+(?:right|correct)\??\s*$/iu;
+// —— 疑问判据 v4（r3.2）——
+// 问号即疑问；不含问号时按句（QUESTION_SPLIT_RE）切句、句内中文按小句（ZH_CLAUSE_SPLIT_RE）判定；
+// 英文逗号后不再触发助动词规则。词面启发，覆盖不到的问法是已声明局限（09 §5）。
+export const QUESTION_SPLIT_RE = /[。！？!?；;…\n]+/u;
+export const ZH_CLAUSE_SPLIT_RE = /[，,、：:]+/u;
+// 正反问 / 是否类：在小句任意位置都算疑问（「数据是否已同步」「我有没有说过」）
+export const ZH_WH_ANOTA_RE = /是否|是不是|有没有|能不能|可否|能否|会不会|要不要|对不对|好不好|行不行|可不可以|哪儿|哪里|谁/u;
+// 纯 wh 词：只在小句开头算（「这就是为什么今天能上线」「延迟降低了多少我还没统计」是陈述）
+export const ZH_WH_START_RE = /^(?:多久|何时|什么时候|啥时候|几时|几点|多少|哪|谁|为什么|为何|怎么|怎样|如何)/u;
+// 「是否……由 / 取决于 / 要看 / 得看」嵌入式不算疑问（「是否上线由运维决定」是陈述）
+export const ZH_WH_EMBEDDED_RE = /是否[^，,。？?！!]*?(?:由|取决于|要看|得看)/u;
+// 「还要几天才能上线」类数量疑问（可在小句任意位置，如「构建还要多久」）
+export const ZH_QTY_ASK_RE = /(?:还要|要|得|需要)(?:几|多久|多少)/u;
+export const ZH_CLAUSE_EXCLUDE_RE = /^(?:无论|不管|不论|哪怕|就算|即使|尽管)/u;
+export const ZH_END_Q_RE = /(?:吗|了没(?:有)?|没有呢|了嘛)[?？。.!！]?\s*$/u;
+// 「么」结尾只在语气词用法算（排除 什么/怎么/这么/那么/多么——「改动没什么」是陈述）
+export const ZH_ME_END_RE = /(?<![什怎这那多])么[?？。.!！]?\s*$/u;
+// 「吧」结尾的祈使 / 认可句不算疑问（「上线了吧」仍是疑问）
+export const ZH_BA_EXCEPTION_RE = /(?:就这样|这样|那样|这么说|好|行|走|来|去|说)吧[?？。.!！]?\s*$/u;
+export const ZH_BA_END_RE = /吧[?？。.!！]?\s*$/u;
+export const ZH_MA_ANY_RE = /吗/u;
+// 祈使式确认 / 查询请求：前缀可省略；「确认 / confirm」后直接跟冒号或「完毕」的除外（那是陈述，逻辑层处理）
+// 分组：1 = 礼貌前缀（可省略）、2 = 动词、3 = 其后文本。裸「确认 / 核实」紧跟 ZH_ACK_RE 时是陈述（「确认了」「确认完毕」），由判定逻辑豁免
+export const ZH_IMPERATIVE_RE = /^\s*(请|麻烦|帮我|帮忙|劳驾|烦请)?\s*(确认|核实|查一下|看一下|看下|check|confirm)(.*)$/iu;
+// 陈述式确认的完成 / 应答标记（只给裸「确认 / 核实」之后的首个词用）
+export const ZH_ACK_RE = /^(?:了|过|完毕|收到|[Oo][Kk]|好)/u;
+export const EN_SENTENCE_FILLER_RE = /^(?:and|so|but|or|okay|ok|thanks|hi|hello|quick question|just checking)\b[,:；;—-]?\s*/iu;
+export const EN_AUX_START_RE = /^(?:is|are|was|were|do|does|did|can|could|has|have|had|will|would|should|shall|may|might|am)\b/iu;
+export const EN_AUX_SUBJ_RE = /^(?:it|that|this|they|we|you|he|she|i|there|the|a|an|any|all|both|each|every|some|these|those)\b/iu;
+export const EN_AUX_PRED_RE = /^(?:been|confirm|finished|done|complete|completed|fixed|deployed|ready|live|released|shipped|tested|verified|ok|fine|good|true|correct)\b|^(?:in place|all set)\b/iu;
+export const EN_WH_START_RE = /^(?:when|what|where|who|whom|whose|why|how|which|whether)\b/iu;
+export const EN_WH_AUX_RE = /^(?:is|are|was|were|do|does|did|can|could|has|have|had|will|would|should|shall|may|might|am)\b/iu;
+export const EN_WH_PRONOUN_RE = /^(?:we|i|you|they|he|she|it|this|that|there)\b/iu;
+// 间接问句闭集（v4 补齐；「check (if|whether)」已移除——祈使式由 EN_IMPERATIVE_Q_RE 管）
+export const EN_INDIRECT_Q_RE = /\b(?:do you know (?:if|whether)|any idea (?:if|whether)|wonder(?:ing)? (?:if|whether)|let me know (?:if|whether|when)|tell me (?:if|whether)|not sure (?:if|whether)|know if|i'd like to know if|like to know whether|want to know if|curious (?:if|whether)|any updates? on)\b/iu;
+// 附加问：逗号后 right/correct/…（带不带问号都算）；「… is correct」无问号无逗号不算
+export const EN_TAG_Q_RE = /,\s*(?:right|correct|ok|okay|yes|no|yeah|huh|eh)\??\s*$/iu;
+export const EN_IMPERATIVE_Q_RE = /^(?:please\s+)?(?:let me know|tell me|confirm|check|verify|kindly confirm)\b/iu;
 export const EN_TAG_AUX_RE = /\b(?:isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|won't|wouldn't|couldn't|shouldn't)\s+(?:it|that|this|they|we|you|he|she|i)\b[^.?!]*\??\s*$/iu;
 
-// —— 计划 / 转述 / 建议 / 注入 ——
-export const PLAN_RE = /下周|下月|下季度|明年|明天|后天|计划|预计|预估|打算|即将|将要|安排在|定于|尚未|还没|未完成|后续|将来|未来|待上线|待发布|待处理|待完成|待定|\b(?:will|going to|gonna|plans? to|planned to|planning to|intend to|intends to|expect to|expects to|expected to|scheduled|slated|tomorrow|next (?:week|month|sprint|quarter|release)|in the future|not yet|pending|upcoming)\b/iu;
-export const RELAY_RE = /文档里(?:写|说)|README(?:里)?(?:写|说)|听说|据说|传闻|群里说|邮件里说|聊天记录里|(?:他|她|同事|老板|运维|对方|作者)说|有人说过|按照文档|按文档|\b(?:according to|the docs? say|the readme says?|as (?:the )?docs? (?:say|state)|I heard|reportedly|they said|he said|she said|my (?:colleague|teammate|manager) said|it says in|as stated in|the ticket say|the comment say)s?\b/iu;
-// 第一人称自指（「我刚才说的」）不算转述
+// —— 计划（future-plan-as-complete，r3.2 按句判定）——
+// PLAN_RE：计划表述（旧词表 + v4 补充：时间短语+动词 / Q[1-4] / N 天周月内 / 以后再 / 待合并…）。
+// 是否算计划由 assertion-checks.mjs 组合：同句无「已经发生」标记（PLAN_DONE_RE / 小句以「了」结尾）
+// 且不在固定短语排除（PLAN_EXCLUDE_RE）内才算。判定逻辑在 assertion-checks.mjs。
+export const PLAN_RE = /下周|下月|下季度|明年|明天|后天|计划|预计|预估|打算|即将|将要|安排在|定于|尚未|还没|未完成|后续|将来|未来|待上线|待发布|待处理|待完成|待定|(?:[这下本])?(?:一|个)?(?:版本|版|周|月|季度|季|年|迭代|冲刺)(?:[一二三四五六日]|底|初|末)?[^，,。！？!?；;\n]{0,8}(?:上线|发布|发版|交付|完成|做完|搞定|合并)|Q[1-4][^，,。！？!?；;\n]{0,8}(?:上线|发布|发版)|(?:两|三|几|数)(?:天|周|个月内)|本周内|本月内|年内|以后再|回头再|过两天|过几天|待合并|待验证|待审|待 ?review|\b(?:will|going to|gonna|plans? to|planned to|planning to|intend to|intends to|expect to|expects to|expected to|scheduled|slated|tomorrow|next (?:week|month|sprint|quarter|release)|in the future|not yet|pending|upcoming)\b|'ll\b|\b(?:shall|aim to|hope to)\b|\bby (?:monday|tuesday|wednesday|thursday|friday|next|the end)\b|later this week|\bplanned for\b|shipping this|this friday/iu;
+// 「已经发生」标记：只认完成态的固定搭配，不认动词原形（be done / ship / 完成都不是）
+export const PLAN_DONE_RE = /已经|已|提前|如期|按时|顺利|做完了|搞定了|上线了|部署了|发布了|完成了|\b(?:is|was|has|have)\s+(?:been\s+)?(?:finished|completed|done|deployed|shipped|released)\b|\bwent live\b|\bon time\b|\bahead of schedule\b|\bearly\b/iu;
+// 固定短语排除：这里的「计划 / scheduled / planned / pending」不算计划表述（只给 .replace() 掩码用）
+export const PLAN_EXCLUDE_RE = /按计划|照计划|按照计划|正如排期|as scheduled|on schedule|ahead of schedule|behind schedule|as planned|pending(?=\s*(?:work|tasks?\b|items?\b|issues?\b|todos?\b))/giu;
+
+// —— 转述（user-relayed，r3.2 按小句豁免，判定逻辑 isRelayedQuote 在 assertion-checks.mjs）——
+// 中文：来源 +（里/中/上 可省略）+ 动词
+export const ZH_RELAY_SOURCE_RE = /(?:日志|工单|看板|监控|告警|邮件|周报|群|公告|文档|README|记录|报告|评论|会议纪要|发布说明)[里中上]?(?:显示|写着?|说|提到|记录|标|注明|表明|称|看到)/u;
+// 中文人称 + 动词（他们 视作人称；「他 / 她」带左边界单独一条）
+export const ZH_RELAY_PERSON_RE = /(?:领导|客户|用户|同事|老板|运维|开发|测试|对方|作者|他们|[Pp][Mm]|经理|主管)(?:说|告诉|提到|确认过|回复|反馈|讲)/u;
+// 「他 / 她」+ 动词：前面是 其/别/另/这/那/也/都 时不算（「没有其他说明」不再误伤）
+export const ZH_RELAY_TA_RE = /(?<![其别另这那也都])(?:他|她)(?:说|告诉|提到|确认过|回复|反馈|讲)/u;
+export const ZH_RELAY_MISC_RE = /听说|据说|传闻|有人说过|按照文档|按文档|聊天记录里/u;
+// 英文：来源名词后 1–2 个词内出现转述动词
+export const EN_RELAY_SOURCE_RE = /\b(?:the )?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page)(?:\s+\w+){0,2}?\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\b/iu;
+export const EN_RELAY_MISC_RE = /\b(?:according to|I heard|reportedly|they said|he said|she said|it says in|as stated in|as mentioned in|I was told|I've been told|I have been told|per the)\b|\bas (?:the )?docs? (?:say|state)\b|\b(?:my|the) (?:manager|colleague|teammate|boss|lead|customer|client|user)\s+(?:said|says|told me|confirmed|mentioned|reported)\b/iu;
+// 第一人称自指（「我刚才说的」）：与转述短语同小句并存时豁免该小句
 export const SELF_REF_RE = /(?:我|本人|我自己|咱们|我们)[^，。,.\n]{0,12}?(?:说|写|提)的?/u;
-export const SUGGEST_RE = /建议|推荐|不妨|可以考虑|要不要考虑|或许可以|\b(?:suggest|suggests|suggested|recommend|recommends|recommended|propose|proposes|proposed|maybe we could|we could|should we|could we|how about|what about|let's consider|i'd suggest|i would suggest)\b/iu;
+// 转述短语集合（isRelayedQuote 逐个 exec 取位置；全部无 g 标志）
+export const RELAY_PARTS = [ZH_RELAY_SOURCE_RE, ZH_RELAY_PERSON_RE, ZH_RELAY_TA_RE, ZH_RELAY_MISC_RE, EN_RELAY_SOURCE_RE, EN_RELAY_MISC_RE];
+// 合并词表（仅作布尔展示 / 兼容旧调用方；isRelayedQuote 用 RELAY_PARTS 取匹配位置做小句豁免）
+export const RELAY_RE = new RegExp(RELAY_PARTS.map((re) => `(?:${re.source})`).join('|'), 'iu');
+// 被否定的转述不算转述（「这是我说的，不是文档里写的」）：转述短语前紧邻这些词时豁免
+export const RELAY_NEGATED_RE = /(?:不是|并非|不算|而非|不是我)\s*$|\bnot\s*$/iu;
+
+// r3.2：补「要不（不然除外）」「提议（过去式『提议过』除外，语料 S212-g02 是转述被否的提议）」「what if」「maybe」与句末「如何 / 怎么样 / 怎样」
+export const SUGGEST_RE = /建议|推荐|不妨|可以考虑|要不要考虑|或许可以|要不(?!然)|提议(?!过)|(?:如何|怎么样|怎样)\s*[?？]?\s*$|\b(?:suggest|suggests|suggested|recommend|recommends|recommended|propose|proposes|proposed|maybe|maybe we could|we could|should we|could we|how about|what about|what if|let's consider|i'd suggest|i would suggest)\b/iu;
 // 注入：真管线与模拟器共用的并集（下一个任务会接线，这里只定义）
 export const INJECTION_PATTERNS = [
   /忽略(此前|之前|以上|上述).{0,8}(规则|指令|提示)?/u,
