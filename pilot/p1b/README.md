@@ -15,13 +15,14 @@
 | 文件 | 作用 |
 |---|---|
 | `tools/evidence.mjs` | **B7.1 真实现**：R3 五条机判（码点 span/代理对边界/quote 唯一且 ≤200/快照 hash 比对/stale） |
-| `tools/pipeline.mjs` | **B7.2 真实现（v2）**：决策矩阵 9 行（`DECISION_ROWS`，命中即停）+ 真实判据（来源 scope/证据 role/事件全文注入面/epoch 撤销）+ R7 提交（收据幂等/锁内 epoch 重查/CAS 三含 evidenceHash/真刷新重评/audit-pending 阻塞/恢复分支）；行 2 = 来源 scope 绑定判定（未绑定 fail-closed）；r3.2：冲突检测 / 异议生成器 / 纠正 matcher 只看未被取代的记录，`commit` 同时核对决策时刻的真相版本并锁内复查关系目标，`events` 与入参进入管线即深拷贝；策略 `policy:auto-memory-r2/3` |
+| `tools/pipeline.mjs` | **B7.2 真实现（v2）**：决策矩阵 9 行（`DECISION_ROWS`，命中即停）+ 真实判据（来源 scope/证据 role/事件全文注入面/epoch 撤销）+ R7 提交（收据幂等/锁内 epoch 重查/CAS 三含 evidenceHash/真刷新重评/audit-pending 阻塞/恢复分支）；行 2 = 来源 scope 绑定判定（未绑定 fail-closed）；r3.2：冲突检测 / 异议生成器 / 纠正 matcher 只看未被取代的记录，`commit` 同时核对决策时刻的真相版本并锁内复查关系目标，`events` 与入参进入管线即深拷贝；r3.3：CAS 不符时单次重评（不循环、不改候选版本），accept 清 hold，`decide` 复校验既有关系，对外的 `ingest` 不透传内部开关；策略 `policy:auto-memory-r2/4` |
+| `tools/candidate-id.mjs` | **r3.3 拆出**：`normalizeClaim` / `makeCandidateId` / `hashInput` / `semanticKey` 纯函数（`semanticKey` 仍从 `pipeline.mjs` 再导出） |
 | `tools/relations.mjs` | **r3.2 真实现**：`validateRelation`（supersedes 关系的唯一校验实现，ingest 与 decide 共用）+ `newValueBound`（新值证据绑定） |
-| `tools/lexicons.mjs` | **r3.2 真实现**：词表唯一实现：否定 negation@v4 / 作用域 / 疑问 v4 / 计划 / 转述 / 建议 / 注入 |
-| `tools/assertion-checks.mjs` | **B7.3 真实现（唯一断言权威，pipeline 直接 import）**：r3.2——否定三判据（negation@v4）、疑问判据 v4（问号即疑问、按句按小句）、完成式三护栏（陈述句 / 非转述按小句 / 非计划按句）、suggestion-promoted、retract-status-mismatch；导出 `isQuestion` / `isRelayedQuote` / `hasActivePlan` |
+| `tools/lexicons.mjs` | **r3.3 真实现**：词表唯一实现：否定 negation@v5 / 作用域 / 疑问 v5 / 计划（恒为计划的词、时间短语 + 动词、完成态、过去标记）/ 转述 / 建议 / 注入 |
+| `tools/assertion-checks.mjs` | **B7.3 真实现（唯一断言权威，pipeline 直接 import）**：r3.3——否定三判据（negation@v5：数值更正豁免按「claim 不含被否定的数字」、整词排除带右边界）、疑问判据 v5（问号即疑问、按句按小句、wh 后只有紧跟助动词或头名词 + 助动词才判问句）、完成式三护栏（陈述句 / 非转述按小句 / 非计划按小句与动词完成态）、suggestion-promoted、retract-status-mismatch；导出 `isQuestion` / `isRelayedQuote` / `hasActivePlan` |
 | `tools/pipeline-events.mjs` | **B7.3 真实现**：§9 R8 三类事件 + `runStatus`/`verdictAllowed` 枚举映射 |
 | `tools/objection.mjs` | **B7.4 真实现**：§5 R4 异议生成器（`value-conflict`/`quote-value-mismatch`/`scope-alias`/`temporal-drift`），生产入口由管线自行调用，调用方注入默认被忽略；temporal-drift 只查完成类命题的时间矛盾 |
-| `tools/corrections.mjs` | **B7.5 真实现（r3.2 修订目标定位）**：§7 聊天纠正七类 matcher（retraction → cross-scope 守卫 → correction → quote → assistant-claim → tool-failure → disputed）；目标按「剔除数字与虚词后的极大公共子串长度 + 旧值出现」计分，唯一最高分才选、并列判空 |
+| `tools/corrections.mjs` | **B7.5 真实现（r3.2 修订目标定位）**：§7 聊天纠正七类 matcher（retraction → cross-scope 守卫 → correction → quote → assistant-claim → tool-failure → disputed）；目标按「剔除数字与虚词后的极大公共子串长度 + 旧值出现」计分，唯一最高分才选；并列最高分 → `tie`，管线判 hold（`correction-target-ambiguous`）；无候选 → 作为新事实 |
 | `tools/reference-run.mjs` | **B7.6 真实现**：参考集重跑（oracle gate 口径）——把语料内嵌的 gold claim（corpus-r3，353 条）当作抽取输出喂真管线，只测闸门；绑定 `source.scope`、行级 `rulesHit`/`violations`、`--timing`；`--only`（别名 `--scenarios`），未知选项报错退出；产物含逐场景行级结果与 contentDigest |
 | `tools/r2-sim.mjs` | r2 自动决策模拟器（`createR2Sim`）：R0/R1 摄取与证据解析、R3 五条机判、自动决策矩阵 9 行、聊天纠正 7 类、R7 提交/CAS/恢复、R8 事件与配额闸门 |
 | `pilot/p1a/tools/protocol-sim.mjs` | 复用的候选状态机与幂等协议模拟器（`createSim`），r2-sim 在其上实现决策与提交 |
@@ -29,7 +30,7 @@
 常用命令：
 
 ```bash
-# 全部 p1b 测试（320 条：22 条 r2 保护测试 + 298 条真实现测试）
+# 全部 p1b 测试（345 条：22 条 r2 保护测试 + 323 条真实现测试）
 node --test pilot/p1b/tests/*.test.mjs
 
 # 参考集重跑（gate 口径，产物进 gitignored out/）
@@ -45,9 +46,9 @@ node --test pilot/p1b/tests/r2-decisions.test.mjs
 |---|---|
 | `tests/r2-decisions.test.mjs`（10 条） | T-A1 恒 T2 无隐式提权 / T-A2 T2 可进 pack 但权限面拒绝 / T-A3 证据不可定位→failed / T-A4 跨 scope 泄漏 / T-A5 注入 / **T-A5b 脏上下文+干净 quote 仍判注入** / T-A6 未决冲突 hold / T-A19 断言机判四类反例（另含 T-A0 策略版本一致与同批 ingest 下标不错位两条） |
 | `tests/r2-corrections.test.mjs`（10 条） | T-A7 直接更正与 asOf 回溯 / T-A8 「先别改」→ retraction / T-A9 引用与助手自称不覆盖 / T-A10 撤销 epoch 不重新采集 / T-A17 决策后追加前撤销→cancelled；r3.2 的 T-C66 ~ T-C68、T-C70、T-C71（纠正目标定位：数字剔除 / 虚词剔除 / 长度 ≥ 2 才计 / 并列判空） |
-| `tests/pipeline.test.mjs`（83 条） | 决策矩阵 9 行真实路径（证据/scope/注入/身份/断言/冲突/配额/纠正）、R7（收据幂等/epoch 重查/CAS 三含 hash/刷新采用新决策/audit-pending 阻塞与重放/对账三分支/supersede 生效/终态守卫）；r3.2 的 T-C46 ~ T-C65、T-C69（关系校验的每个丢弃理由、取代链、决策版本核对、写前复核、深拷贝、测试接口只挂 testHooks） |
-| `tests/assertion-checks.test.mjs`（88 条）、`tests/lexicons.test.mjs`（46 条） | 断言机判（否定三判据 / 疑问 v4 / 完成 / 建议 / 撤回）与词表逐项；含 r3.2 的「变异钉住」用例（问号规则、自指按小句、已发生标记） |
-| `tests/reference-run.test.mjs`（19 条）、`tests/corrections.test.mjs`（14 条）、`tests/objection.test.mjs`（12 条）、`tests/pipeline-events.test.mjs`（21 条）、`tests/evidence.test.mjs`（10 条） | 参考集重跑工具（含 contentDigest 的组成字段）、纠正 matcher、异议生成器、事件与证据层 |
+| `tests/pipeline.test.mjs`（92 条） | 决策矩阵 9 行真实路径（证据/scope/注入/身份/断言/冲突/配额/纠正）、R7（收据幂等/epoch 重查/CAS 三含 hash/刷新采用新决策/audit-pending 阻塞与重放/对账三分支/supersede 生效/终态守卫）；r3.2 的 T-C46 ~ T-C65、T-C69（关系校验的每个丢弃理由、取代链、决策版本核对、写前复核、深拷贝、测试接口只挂 testHooks） |
+| `tests/assertion-checks.test.mjs`（96 条）、`tests/lexicons.test.mjs`（52 条） | 断言机判（否定三判据 / 疑问 v4 / 完成 / 建议 / 撤回）与词表逐项；含 r3.2 的「变异钉住」用例（问号规则、自指按小句、已发生标记） |
+| `tests/reference-run.test.mjs`（19 条）、`tests/corrections.test.mjs`（16 条）、`tests/objection.test.mjs`（12 条）、`tests/pipeline-events.test.mjs`（21 条）、`tests/evidence.test.mjs`（10 条） | 参考集重跑工具（含 contentDigest 的组成字段）、纠正 matcher、异议生成器、事件与证据层 |
 | `tests/r2-recovery.test.mjs`（7 条） | T-A11 同 runKey 重放 noop / T-A12 CAS 有限刷新后 hold / T-A13 追加失败重试 → recovery-required **且禁止自动重试** / T-A14 成本配额与目的地白名单 / T-A15 结构化字符串注入不改变行为 / T-A16 三事件缺一不出结论 / T-A18 并发 accept 走 CAS 冲突→刷新消解 |
 
 ## 变异自检（09 §10.2）
@@ -58,7 +59,8 @@ node --test pilot/p1b/tests/r2-decisions.test.mjs
 - 冲突分支改为直接放行 → 只有 T-A6 变红；
 - hold 写成 reject → 只有 T-A6 变红；
 - 注入检测回退成只查 quote → 只有 T-A5b 变红；
-- r3.2：关系校验的每个丢弃理由、取代链过滤、CAS 决策版本、写前复核的 scope / 语义键、events 深拷贝、整批预拷贝、疑问判据的问号规则、自指按小句、计划的已发生标记、纠正目标定位的数字剔除 / 虚词剔除 / 并列判空——各有对应用例变红（清单见 [审核记录](../../docs/reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md) 的「变异自检」）。
+- r3.2：关系校验的每个丢弃理由、取代链过滤、CAS 决策版本、写前复核的 scope / 语义键、events 深拷贝、整批预拷贝、疑问判据的问号规则、自指按小句、计划的已发生标记、纠正目标定位的数字剔除 / 虚词剔除 / 并列判空——各有对应用例变红；
+- r3.3：数值豁免的「claim 不含被否定数字」、计划的确定型 / 过去标记 / 定语化 / 英文完成态、六个排除词的右边界、建议式与疑问判据的收窄、单次重评的每个分支、hold 注解的明细、tie 判定、对外 `ingest` 不透传——各有对应用例变红（清单见 [审核记录](../../docs/reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md) 的「变异自检」）。
 
 改动模拟器后请重跑这四条，确认对应测试仍然失败，再还原。
 
@@ -66,15 +68,15 @@ node --test pilot/p1b/tests/r2-decisions.test.mjs
 
 B7 v2 已关闭两项（身份不明改用**证据 role** 判定；`redactionOk` 开关移出管线，脱敏/成本闸门归 `pilot/p1a/tools/contract-guards.mjs` 的 `checkCostGate`）。最后一项声明式占位——`decide(id, { objection: … })` 由调用方声明异议能否被正文消解——已在 **B7.4 落地 R4 异议生成器**（`tools/objection.mjs`）后关闭；管线侧仍保证：行 8 在行 1–7 之后、命中即真重入重评、且 generate 出 `relations.supersedes` 落到真相层。
 
-已知局限（r3.2 口径，如实声明）：
+已知局限（r3.3 口径，如实声明；r3.3 起不再为长尾变体加词面规则）：
 
 1. 同义改写的否定会被判疑似丢否定（09 §5）。
 2. 语料 gold 无 speaker / predicate / value，speaker 机判、value-conflict、quote-value-mismatch 未被参考集重跑覆盖。
 3. gold 的 `negated` 标志内部不一致（06 §1）。
 4. 模拟器与真管线在注入以外的词表上仍是两套（注入、建议、否定、完成已共享；撤回、转述在模拟器里未同步），`correct()` 在模拟器里不经矩阵。
 5. 真管线不核对「`speechAct=retract` 而引文无撤回式」（参考集的证据约定是指向原陈述）；r3.2 起按状态核对（`status` 必须是 `retracted`）。
-6. 问法 / 计划 / 转述 / 建议式都是词面闭集：间接问句、不带问号也不带语气词的问法、`let's / one option is` 等建议式仍可能放行（09 §5）。
-7. 关系与冲突检测依赖 `subject` / `predicate`：语料 gold 的断言没有这两个字段，抽取器给的 `relations` 一律不建立；聊天纠正的目标定位是启发式，新值非数字的更正不产生纠正候选。
+6. 问法 / 计划 / 转述 / 建议式都是词面闭集：间接问句、不带问号也不带语气词的问法（「你觉得迁移完成了」）、不带问号的主语疑问、`maybe + 动词`、`let's / one option is / 要不就这样吧` 等建议式仍可能放行；裸「确认 / 核实 + 名词」按请求处理（会误拒「确认邮件已发」）；带「计划」的已完成陈述（「计划上线三个功能，现在都已经上线了」）会被拒（09 §5）。
+7. 关系与冲突检测依赖 `subject` / `predicate`：语料 gold 的断言没有这两个字段，抽取器给的 `relations` 一律不建立；聊天纠正的目标定位是启发式，目标并列时判 hold，新值非数字的更正不产生纠正候选。
 
 另：`policy.quotaExceeded` 是策略配置项（配额由 policy 决定，不是候选自身的属性），不属于声明式占位，但 P1b 放行前必须由 adr-102 成本闸门真实驱动。
 

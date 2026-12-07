@@ -1,7 +1,7 @@
 {
-  "manifestVersion": 8,
-  "frozenAt": "2026-12-07T14:32:27Z",
-  "revisionNote": "v8（2026-12-07，B7.7 r3.2）：`thresholds.assertionLexicon` 升 negation@v4；`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（accept 344 / hold 0 / reject 9，policy auto-memory-r2/3，pipeline b7.7-gate-r3.2），仍标 `regression`；阈值数值均未变。v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
+  "manifestVersion": 9,
+  "frozenAt": "2026-12-07T16:19:44Z",
+  "revisionNote": "v9（2026-12-07，B7.7 r3.3）：`thresholds.assertionLexicon` 升 negation@v5、`gateBaseline` 的策略版本升 policy:auto-memory-r2/3 之后的 /4、工具版本 b7.7-gate-r3.3；重跑结果与 v8 逐位相同（accept 344 / hold 0 / reject 9）；阈值数值均未变。v8（2026-12-07，B7.7 r3.2）：`thresholds.assertionLexicon` 升 negation@v4；`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（accept 344 / hold 0 / reject 9，policy auto-memory-r2/3，pipeline b7.7-gate-r3.2），仍标 `regression`；阈值数值均未变。v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
   "spec": "docs/design/v2.0/05-threshold-manifest.md",
   "stage": "pilot",
   "thresholds": {
@@ -187,8 +187,8 @@
       "rollback": "改规则必须升版本（granularity@v2）+ 重跑全部参考集与校准集，原成绩只读保留"
     },
     "assertionLexicon": {
-      "negation": "negation@v4",
-      "source": "09 §5『negation@v4 词表与作用域』；唯一实现 pilot/p1b/tools/lexicons.mjs + assertion-checks.mjs",
+      "negation": "negation@v5",
+      "source": "09 §5『negation@v5 词表与作用域』；唯一实现 pilot/p1b/tools/lexicons.mjs + assertion-checks.mjs",
       "rollback": "改词表或作用域规则必须升 negation@vN 并重跑参考集，原成绩只读保留"
     },
     "timingMetrics": {
@@ -227,9 +227,9 @@
     },
     "gateBaseline": {
       "source": "docs/reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md",
-      "pipelineVersion": "pipeline@b7.7-gate-r3.2",
-      "policyVersion": "policy:auto-memory-r2/3",
-      "lexicon": "negation@v4",
+      "pipelineVersion": "pipeline@b7.7-gate-r3.3",
+      "policyVersion": "policy:auto-memory-r2/4",
+      "lexicon": "negation@v5",
       "evaluationLabel": "regression",
       "evaluationNote": "test 集已暴露（04 §6），本结果只能作为 regression，不得当作泛化结论",
       "corpus": {
