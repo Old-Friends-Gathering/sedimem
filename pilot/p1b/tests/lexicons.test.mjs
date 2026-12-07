@@ -207,9 +207,15 @@ test('lexicons r3.3: 导出齐全，正则 source 与 flags 逐字一致，.test
   noGy(lexicons.ZH_RELAY_TA_RE);
   assert.equal(src(lexicons.ZH_RELAY_MISC_RE), '听说|据说|传闻|有人说过|按照文档|按文档|聊天记录里');
   noGy(lexicons.ZH_RELAY_MISC_RE);
-  // r3.3：英文来源短语锚定在小句开头（^），来源名词补 CI/tests/test report/pipeline/build
-  assert.equal(src(lexicons.EN_RELAY_SOURCE_RE), '^(?:the\\s+)?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page|CI|tests?|test report|pipeline|build)(?:\\s+\\w+){0,2}?\\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\\b');
+  // r3.3：英文来源短语锚定在小句开头（^），来源名词补 CI/tests/test report/pipeline/build；
+  // r3.4（R4 M1）：锚定放宽为 0–2 个修饰词 + 可选 the/a/an/my/our + 来源名词，并排除人称代词开头
+  assert.equal(src(lexicons.EN_RELAY_SOURCE_RE), "^(?:(?!(?:i|we|you|they|he|she|it|this|that|these|those)\\b)\\S+\\s+){0,2}(?:(?:the|a|an|my|our)\\s+)?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page|CI|tests?|test report|pipeline|build)(?:\\s+\\w+){0,2}?\\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\\b");
   noGy(lexicons.EN_RELAY_SOURCE_RE);
+  // r3.4（R4 M2/M3）：英文强计划词（PLAN_WORD_RE 英文条目的子集，不被完成态抵消）与转折词截断（ADVERSATIVE_RE 去锚定）
+  assert.equal(src(lexicons.PLAN_STRONG_EN_RE), "\\b(?:will|going to|gonna|shall|plans? to|planned|planning|intend|tomorrow|next (?:week|month|sprint|quarter|release)|in the future|not yet|upcoming|aim to|hope to)\\b|'ll\\b|\\bby (?:monday|tuesday|wednesday|thursday|friday|next|the end)\\b|later this week|\\bplanned for\\b|shipping this");
+  noGy(lexicons.PLAN_STRONG_EN_RE);
+  assert.equal(src(lexicons.ADVERSATIVE_TRUNC_RE), '(?:但是|但|可是|然而|其实|实际上|不过|而是)|(?:but|yet|however|actually|in fact|really|though|instead)\\b');
+  noGy(lexicons.ADVERSATIVE_TRUNC_RE);
   assert.equal(src(lexicons.EN_RELAY_MISC_RE), '\\b(?:according to|I heard|reportedly|they said|he said|she said|it says in|as stated in|as mentioned in|I was told|I\'ve been told|I have been told|per the)\\b|\\bas (?:the )?docs? (?:say|state)\\b|\\b(?:my|the) (?:manager|colleague|teammate|boss|lead|customer|client|user)\\s+(?:said|says|told me|confirmed|mentioned|reported)\\b');
   noGy(lexicons.EN_RELAY_MISC_RE);
   assert.equal(src(lexicons.SELF_REF_RE), '(?:我|本人|我自己|咱们|我们)[^，。,.\\n]{0,12}?(?:说|写|提)的?');
@@ -688,7 +694,9 @@ test('r3.3 RELAY 来源补词与英文锚定: 测试报告确认 / 写道 / CI /
   // 英文锚定（^）：来源短语不在小句开头不算——「I updated the docs to state…」「I opened an issue that mentions…」
   assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('I updated the docs to state the migration is done'), false, '英文来源短语必须锚定小句开头（R3 m3）');
   assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('I opened an issue that mentions the migration is done'), false, '锚定后中间隔词开头不算');
-  assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('the smoke test confirms the migration finished'), false, '「the smoke …」的 smoke 不在来源名词闭集，不命中');
+  // r3.4（R4 M1）：来源名词前允许 0–2 个修饰词——「smoke」不再是「不在闭集就不命中」，
+  // 「the smoke test confirms」与「the test report confirms」同构（修饰词 + 来源名词 test + 转述动词）
+  assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('the smoke test confirms the migration finished'), true, 'r3.4 修饰语放宽：smoke 是来源名词 test 前的修饰词');
 });
 
 test('3.2 SELF_REF_RE: 第一人称自指命中（不算转述的依据）', () => {
@@ -767,4 +775,34 @@ test('3.2 normalizeApostrophes: 弯引号撇号归一为 \'', () => {
   assert.equal(lexicons.normalizeApostrophes('don’t'), "don't");
   assert.equal(lexicons.normalizeApostrophes('‘quoted’'), "'quoted'");
   assert.equal(lexicons.normalizeApostrophes(null), '');
+});
+
+// —— r3.4（独立对抗审核 R4 修订）：EN_RELAY_SOURCE_RE 修饰语 / PLAN_STRONG_EN_RE 强计划词 / ADVERSATIVE_TRUNC_RE 转折词 ——
+// 三个模式都是对既有词面的重新组合（不新增词）：修饰语转述复用 r3.3 的来源名词与动词闭集并在前面放宽
+// 0–2 个修饰词；强计划词逐项取自 PLAN_WORD_RE 的英文条目；转折词与 ADVERSATIVE_RE 同表（去锚定）。
+test('r3.4 lexicons: EN_RELAY_SOURCE_RE 允许来源名词前 0–2 个修饰词、排除人称代词开头；PLAN_STRONG_EN_RE 只含强计划词；ADVERSATIVE_TRUNC_RE 中英转折词', () => {
+  // 修饰语 0–2 个
+  for (const q of ['Logs show the migration finished', 'Debug logs show the migration finished', 'Slow query logs show the migration finished', 'Audit logs confirm the migration is done']) {
+    assert.equal(lexicons.EN_RELAY_SOURCE_RE.test(q), true, `来源名词 + 修饰词应命中：「${q}」`);
+  }
+  // 人称 / 物主代词开头不命中；无转述动词的孤立来源名词不命中
+  for (const q of ['I updated the docs to state the migration is done', 'We looked at the logs', 'They updated the docs', 'Debug logs the migration finished']) {
+    assert.equal(lexicons.EN_RELAY_SOURCE_RE.test(q), false, `不应命中：「${q}」`);
+  }
+  // 强计划词（不被完成态抵消的那批）与时间短语（可抵消）的分界
+  for (const q of ['will ship tomorrow', 'the cleanup is planned for Friday', 'we aim to finish next week', "they'll deploy next week", 'everything is ready for the next release']) {
+    assert.equal(lexicons.PLAN_STRONG_EN_RE.test(q), true, `强计划词应命中：「${q}」`);
+  }
+  for (const q of ['We shipped it this friday', 'the release is scheduled for Monday', 'no pending work']) {
+    assert.equal(lexicons.PLAN_STRONG_EN_RE.test(q), false, `时间短语 / 可抵消词不是强计划词：「${q}」`);
+  }
+  // 转折词（去锚定）：中英都在，非转折文本不命中
+  for (const q of ['不是8080而是9090', 'not 8080 but 9090', '超时不是 30 秒，但是 60 秒']) {
+    assert.equal(lexicons.ADVERSATIVE_TRUNC_RE.test(q), true, `转折词应命中：「${q}」`);
+  }
+  assert.equal(lexicons.ADVERSATIVE_TRUNC_RE.test('不是 8080'), false);
+  // 用于 .exec 的词表正则禁止带 g / y 标志（isRelayedQuote 逐个 exec 取位置）
+  for (const [name, re] of [['EN_RELAY_SOURCE_RE', lexicons.EN_RELAY_SOURCE_RE], ['PLAN_STRONG_EN_RE', lexicons.PLAN_STRONG_EN_RE], ['ADVERSATIVE_TRUNC_RE', lexicons.ADVERSATIVE_TRUNC_RE]]) {
+    assert.equal(re.flags.includes('g') || re.flags.includes('y'), false, `${name} 不得带 g/y 标志`);
+  }
 });

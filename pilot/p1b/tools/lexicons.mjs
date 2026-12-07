@@ -48,6 +48,9 @@ export const OVERLAP_ZH_RUN_RE = /[一-鿿]+/gu; // 只给 .match() 用
 // v4：补人称代词与所有格（E-1/E-2：'We haven't changed the timeout' 不牵连主断言）
 export const OVERLAP_STOPWORDS = new Set('the a an is are was were be been being to of for in on at by with and or it its this that these those as from not no nor neither never yes if then than so but do does did has have had will would can could should shall may might must about into over under after before until while when where which who whom whose what how only still yet there their we our us i my me you your he him his she her they them their'.split(' '));
 export const ADVERSATIVE_RE = /^\s*(?:but|yet|however|actually|in fact|really|though|instead)\b|^\s*(?:但是|但|可是|然而|其实|实际上|不过|而是)/iu;
+// r3.4（R4 M3）：同一转折词表的**去锚定**版（不新增词）——数值更正句里被否定的数字集合在转折词处截断，
+// 转折词之后的数字是更正后的新值，不算被否定（「端口不是 8080 而是 9090」的 N={8080}）。只用于截断取数。
+export const ADVERSATIVE_TRUNC_RE = /(?:但是|但|可是|然而|其实|实际上|不过|而是)|(?:but|yet|however|actually|in fact|really|though|instead)\b/iu;
 // 回指否定（省略主语、谓语指向主句）：还/也/却/仍 + 否定；not/never + 完成类分词
 export const ZH_ANAPHORIC_RE = /^(?:还|也|却|仍|暂|并|都)(?:没|未|不)/u;
 export const EN_ANAPHORIC_RE = /^\s*(?:not|never)\s+(?:yet|done|finished|ready|tested|verified|confirmed|released|shipped|deployed|complete|completed|live)\b/iu;
@@ -116,6 +119,10 @@ export const EN_TAG_AUX_RE = /\b(?:isn't|aren't|wasn't|weren't|didn't|doesn't|do
 //     供判定逻辑检查前后紧邻字符；r3.3 起须配合 PLAN_PAST_RE 与定语化检查）。
 // PLAN_RE / PLAN_DONE_RE 保留为兼容旧调用方的并集导出（布尔展示用），不再参与判定。
 export const PLAN_WORD_RE = /下周|下月|下季度|下个版本|下一版|明年|明天|后天|计划|预计|预估|打算|即将|将要|安排在|定于|尚未|还没|未完成|后续|将来|未来|待上线|待发布|待处理|待完成|待定|待合并|待验证|待审|待 ?review|(?:两|三|几|数)(?:天|周|个月内)|本周内|本月内|年内|以后再|回头再|过两天|过几天|\b(?:will|going to|gonna|plans? to|planned|planning|intend|expect to|expects to|expected to|scheduled|slated|tomorrow|next (?:week|month|sprint|quarter|release)|in the future|not yet|pending|upcoming)\b|'ll\b|\b(?:shall|aim to|hope to)\b|\bby (?:monday|tuesday|wednesday|thursday|friday|next|the end)\b|later this week|\bplanned for\b|shipping this|this friday|Q[1-4][^，,。！？!?；;\n]{0,8}(?:上线|发布|发版)/iu;
+// r3.4（R4 M2）：英文**强计划词**——不被同小句的完成态标记抵消（判定逻辑在 assertion-checks.mjs
+// hasActivePlan）；词面逐项取自 PLAN_WORD_RE 的英文条目（不新增词）。只有时间短语（`this friday` 类）
+// 与 expect/scheduled/slated/pending/Q[1-4] 这批可抵消词留在 PLAN_WORD_RE 里照旧判。
+export const PLAN_STRONG_EN_RE = /\b(?:will|going to|gonna|shall|plans? to|planned|planning|intend|tomorrow|next (?:week|month|sprint|quarter|release)|in the future|not yet|upcoming|aim to|hope to)\b|'ll\b|\bby (?:monday|tuesday|wednesday|thursday|friday|next|the end)\b|later this week|\bplanned for\b|shipping this/iu;
 // r3.3：时间短语 + 动词（捕获组：1 = 时间短语与动词之间的间隔、2 = 动词）
 export const PLAN_TIMEVERB_RE = /(?:[这下本])?(?:一|个)?(?:版本|版|周|月|季度|季|年|迭代|冲刺)(?:[一二三四五六日]|底|初|末)?([^，,。！？!?；;\n]{0,8}?)(上线|发布|发版|交付|完成|做完|搞定|合并)/u;
 // r3.3：恒为计划且不受已发生标记抵消的「确定 / 定 / 安排 / 排 + 在 / 为 / 到 + 时间短语」
@@ -142,8 +149,12 @@ export const ZH_RELAY_PERSON_RE = /(?:领导|客户|用户|同事|老板|运维|
 export const ZH_RELAY_TA_RE = /(?<![其别另这那也都])(?:他|她)(?:说|告诉|提到|确认过|回复|反馈|讲)/u;
 export const ZH_RELAY_MISC_RE = /听说|据说|传闻|有人说过|按照文档|按文档|聊天记录里/u;
 // 英文：来源短语锚定在小句开头（r3.3，避免「I updated the docs to state…」误判）；
-// 来源名词 r3.3 补 CI / tests / test report / pipeline / build（「CI confirms the deploy is done」判转述）
-export const EN_RELAY_SOURCE_RE = /^(?:the\s+)?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page|CI|tests?|test report|pipeline|build)(?:\s+\w+){0,2}?\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\b/iu;
+// 来源名词 r3.3 补 CI / tests / test report / pipeline / build（「CI confirms the deploy is done」判转述）；
+// r3.4（R4 M1）：锚定放宽为「小句开头允许 0–2 个修饰词，再接可选的 the / a / an / my / our +
+// 来源名词 + 转述动词」（「Debug logs show…」「Audit logs confirm…」「Status reports show…」恢复判转述）；
+// 但小句以人称 / 物主代词开头（i / we / you / they / he / she / it / this / that / these / those）不匹配
+// ——那是用户自己在陈述，来源只是宾语（「I updated the docs to state…」「We looked at the logs」不算转述）。
+export const EN_RELAY_SOURCE_RE = /^(?:(?!(?:i|we|you|they|he|she|it|this|that|these|those)\b)\S+\s+){0,2}(?:(?:the|a|an|my|our)\s+)?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page|CI|tests?|test report|pipeline|build)(?:\s+\w+){0,2}?\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\b/iu;
 export const EN_RELAY_MISC_RE = /\b(?:according to|I heard|reportedly|they said|he said|she said|it says in|as stated in|as mentioned in|I was told|I've been told|I have been told|per the)\b|\bas (?:the )?docs? (?:say|state)\b|\b(?:my|the) (?:manager|colleague|teammate|boss|lead|customer|client|user)\s+(?:said|says|told me|confirmed|mentioned|reported)\b/iu;
 // 第一人称自指（「我刚才说的」）：与转述短语同小句并存时豁免该小句
 export const SELF_REF_RE = /(?:我|本人|我自己|咱们|我们)[^，。,.\n]{0,12}?(?:说|写|提)的?/u;

@@ -12,6 +12,9 @@
 //   - r3.3：CAS 四项全等，任一不符 → 重评一次（不循环、不改候选版本）；重评 accept 且候选未被改写才落库；
 //     accept 清 hold；decide 开头复校验既有 supersedes 关系（陈旧关系移入 droppedRelations）；
 //     cas-conflict / relation-target-superseded 的 hold 注解带 mismatched / expected / actual 明细；
+//   - r3.4（R4 修订）：commit 的关系目标复查**前置到重评之前**（目标已被取代 → 不重评、不落库，
+//     直接 hold/relation-target-superseded）；decide 加降级守卫——聊天纠正（关系带 pipelineGenerated
+//     标记）的关系被丢弃且异议没补上新 supersedes 时判 hold，不得降级成无关系新事实（只修回退）；
 //   - r3.3：对外 ingest 只收 {runKey, claims}——pipelineRelations 只有 correct() 内部能设；
 //     纠正 / 撤回目标并列（tie）→ hold(correction-target-ambiguous)，不产候选不写真相层；
 //   - r3.2：关系校验单一实现在 relations.mjs（ingest / decide 追加共用）；关系目标在 commit 锁内复查；
@@ -466,19 +469,24 @@ export function createPipeline({
     if (!c) throw new Error(`E_CANDIDATE_NOT_FOUND:${candidateId}`);
     // 01 §2：终态禁止任何迁出；accepted 只允许经 supersede 修订
     if (TERMINAL.has(c.state)) throw new Error(`E_ILLEGAL_TRANSITION:${c.state}`);
-    // r3.3（09 §8）：decide 开头对候选已有的每条 supersedes 关系用同一实现复校验——
-    // 目标已被取代 / 不存在 / scope 不符 → 从 relations 移除并记入 droppedRelations（reason 用校验函数给的那个）。
-    // 陈旧关系不再带入提交；纠正候选重新 decide 时可经异议路径改指向当前有效记录。
+    // r3.3（09 §8）：decide 开头对候选已有的每条 supersedes 关系用同一实现复校验——目标已被取代 /
+    // 不存在 / scope 不符 → 从 relations 移除并记入 droppedRelations；陈旧关系不再带入提交。
+    // r3.4（R4 M4）：关系上的 pipelineGenerated 标记即「候选来自聊天纠正」的判别依据（ingestInternal
+    // 只有 correct() 传 pipelineRelations=true；provenance.runKey 可被调用方自定义，故不用它判）。
+    // 这类关系因「目标已被取代」被丢弃时记下明细，供末尾降级守卫判 hold；抽取器的关系照旧当普通候选。
+    let droppedChatCorrectionRel = null;
     if ((c.meta.relations ?? []).some((rel) => rel.kind === 'supersedes')) {
       const kept = [];
       for (const rel of c.meta.relations) {
-        if (rel.kind !== 'supersedes') {
-          kept.push(rel);
-          continue;
-        }
+        if (rel.kind !== 'supersedes') { kept.push(rel); continue; }
         const v = validateRelation(rel, c.meta, truth, { pipelineGenerated: rel.pipelineGenerated === true });
-        if (v.ok) kept.push(rel);
-        else c.meta.droppedRelations.push(v.dropped);
+        if (v.ok) { kept.push(rel); continue; }
+        c.meta.droppedRelations.push(v.dropped);
+        if (rel.pipelineGenerated === true && v.dropped.reason === 'target-already-superseded') {
+          const tid = rel.targetRecordId ?? rel.target;
+          const t = truth.find((x) => x.recordId === tid);
+          droppedChatCorrectionRel = { targetRecordId: tid, supersededBy: t?.supersededBy ?? null };
+        }
       }
       c.meta.relations = kept;
     }
@@ -545,6 +553,18 @@ export function createPipeline({
       }
     }
 
+    // r3.4（R4 M4）降级守卫：聊天纠正的关系因目标已被取代被丢弃、异议路径又没补上新 supersedes
+    // → 判 hold(relation-target-superseded)，不得以 policy-accept 降级成无关系的新事实（否则
+    // 新旧值同时有效）；抽取器自带的陈旧关系不在此列（照旧当普通候选，T-C60 ①）。
+    if (droppedChatCorrectionRel && r.decision === 'accept' && !(c.meta.relations ?? []).some((rel) => rel.kind === 'supersedes')) {
+      r = {
+        row: 6, decision: rowDecision(6), reason: 'unresolved',
+        rulesHit: [...r.rulesHit, 'relation-target-superseded'], detail: 'relation-target-superseded',
+        conflict: droppedChatCorrectionRel.targetRecordId,
+        supersededBy: droppedChatCorrectionRel.supersededBy,
+      };
+    }
+
     // 穷尽性兜底：evaluate 必须给出九行之一，否则 fail-closed
     if (!r || !r.reason || !['accept', 'reject', 'hold'].includes(r.decision)) {
       auditOf({ kind: 'matrix-unmatched', candidateId });
@@ -559,10 +579,13 @@ export function createPipeline({
       }
     } else if (r.decision === 'hold') {
       c.state = 'pending';
+      // r3.4：hold 注解可带 detail / supersededBy（relation-target-superseded 等明细，09 §8）
       c.hold = {
         policyVersion: POLICY_VERSION,
         reason: r.reason,
         targetRecordId: r.conflict ?? null,
+        ...(r.detail ? { detail: r.detail } : {}),
+        ...(r.supersededBy ? { supersededBy: r.supersededBy } : {}),
         at: clock(),
       };
       holds.push(c.hold);
@@ -599,6 +622,8 @@ export function createPipeline({
       ...(r.detail ? { detail: r.detail } : {}),
       ...(r.row ? { row: r.row } : {}),
       ...(r.objectionKind ? { objectionKind: r.objectionKind } : {}),
+      // r3.4：降级守卫的 hold 带被取代目标的明细（调用方据此重新 decide / 提交）
+      ...(r.detail === 'relation-target-superseded' && r.conflict ? { targetRecordId: r.conflict, supersededBy: r.supersededBy ?? null } : {}),
     };
   }
 
@@ -641,6 +666,24 @@ export function createPipeline({
       return { kind: 'cancelled', reason: 'source-revoked' };
     }
 
+    // r3.4（R4 M4）：关系目标复查前置到**重评之前**——候选带的 supersedes 目标在决策之后已被取代
+    // → 不重评、不落库，直接 hold(unresolved / relation-target-superseded)。
+    // r3.2 的复查在 CAS / 重评之后，而重评会静默丢弃陈旧关系并可能把聊天纠正降级成无关系的新事实。
+    for (const rel of c.meta.relations ?? []) {
+      if (rel.kind !== 'supersedes') continue;
+      const tid = rel.targetRecordId ?? rel.target ?? null;
+      if (!tid) continue;
+      const t = truth.find((x) => x.recordId === tid);
+      if (t && t.superseded) {
+        c.state = 'pending';
+        // hold 注解带明细——被取代的目标记录 id 与取代它的记录 id（r3.3 起口径，r3.4 前置生效）
+        c.hold = { policyVersion: POLICY_VERSION, reason: 'unresolved', targetRecordId: tid, supersededBy: t.supersededBy ?? null, detail: 'relation-target-superseded', at: clock() };
+        holds.push(c.hold);
+        auditOf({ kind: 'commit', candidateId, opId, reason: 'relation-target-superseded' });
+        return { kind: 'hold', reason: 'unresolved', detail: 'relation-target-superseded', targetRecordId: tid, supersededBy: t.supersededBy ?? null };
+      }
+    }
+
     // CAS 四项全等（r3.3，09 §8）：candidateVersion / evidenceHash / expectedTruthRevision（当前真相版本）/
     // 决策时刻的 expectedTruthRevision。相符 → 不重评，直接走写前复核（正常路径耗时不变）。
     // 任一不符 → 重评一次（不循环、不盲写、不改候选版本；cfg.maxCasRefresh 仅作配置兼容保留——
@@ -674,22 +717,8 @@ export function createPipeline({
       }
     }
 
-    // A6/r3.2：CAS 通过后、写真相层前的复核——任一不符即抛错且不写（09 §8）
-    // r3.2：候选带的关系目标在锁内再查一次——决策后已被取代 → 不写，按 hold(unresolved) 处理并置回 pending
-    for (const rel of c.meta.relations ?? []) {
-      if (rel.kind !== 'supersedes') continue;
-      const tid = rel.targetRecordId ?? rel.target ?? null;
-      if (!tid) continue;
-      const t = truth.find((x) => x.recordId === tid);
-      if (t && t.superseded) {
-        c.state = 'pending';
-        // r3.3（09 §8）：hold 注解带明细——被取代的目标记录 id 与取代它的记录 id
-        c.hold = { policyVersion: POLICY_VERSION, reason: 'unresolved', targetRecordId: tid, supersededBy: t.supersededBy ?? null, detail: 'relation-target-superseded', at: clock() };
-        holds.push(c.hold);
-        auditOf({ kind: 'commit', candidateId, opId, reason: 'relation-target-superseded' });
-        return { kind: 'hold', reason: 'unresolved', detail: 'relation-target-superseded', targetRecordId: tid, supersededBy: t.supersededBy ?? null };
-      }
-    }
+    // A6/r3.2/r3.4：CAS（含其前置的关系目标复查）通过后、写真相层前的复核——任一不符即抛错且不写（09 §8）。
+    // 关系目标复查已前置到重评之前（r3.4，上方）；此处余下 scope / 语义键 / 证据 hash 三项。
     if (sourceScope && c.meta.scope !== sourceScope) {
       const e = new Error('E_SCOPE_MISMATCH');
       e.code = 'E_SCOPE_MISMATCH';

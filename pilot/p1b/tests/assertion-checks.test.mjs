@@ -730,12 +730,12 @@ test('r3.2 对照否定：claim 落在「而不是」之前 → 过；落在之�
 });
 
 test('r3.3 数值更正句（negation@v5 收紧）：claim 不得含被否定的数字——含任一被否定数字即拒', () => {
-  // 豁免：claim 的数字与被否定的数字集合（从否定词起到小句结束的全部数字）完全不相交
+  // 豁免：claim 的数字与被否定的数字集合（从否定词起、到转折词/小句结束的全部数字，r3.4 起在转折词处截断）
+  // 完全不相交。（r3.4 修正：「甲是 1」+「甲不是 1，是 2」是精确反转而非豁免，已移入下方 r3.4 的必拒组）
   for (const [claimText, quote] of [
     ['端口是 9090', '端口不是 8080，而是 9090'],
     ['端口是 9091', '端口不是 8080，而是 9090'],
     ['The port is 9090', "The port isn't 8080, it's 9090"],
-    ['甲是 1', '甲不是 1，是 2'],
   ]) {
     const r = withQuote(negClaim(claimText, false), quote);
     assert.equal(r.ok, true, `claim="${claimText}" 不应违规：${JSON.stringify(r.violations)}`);
@@ -1102,5 +1102,124 @@ test('lead r3.2 祈使式确认请求的边界：带礼貌前缀或裸「确认 
   for (const q of ['迁移已确认', '确认了，迁移已完成', '确认过，迁移已完成', '确认完毕，迁移已完成', '确认收到，迁移已完成']) {
     assert.equal(run(q).ok, true, `「${q}」是用户的陈述式确认，应通过：${JSON.stringify(run(q).violations)}`);
   }
+});
+
+// —— r3.4（独立对抗审核 R4 修订）：关掉 r3.3 引入的断言层回退（只修既有规则，不加任何词面规则）——
+
+test('r3.4 数值更正截断（R4 M3）：被否定的数字集合在转折词处截断，「不是 A 而是 B」的合法更正句不再误拒', () => {
+  // r3.3 曾把转折词之后的新值也算进被否定的数字集合 N，claim 含新值即被误拒（r3.2 是 accept）
+  for (const [claimText, quote] of [
+    ['端口是 9090', '端口不是8080而是9090'],
+    ['端口是 9090', '端口不是 8080 而是 9090'],
+    ['The port is 9090', 'The port is not 8080 but 9090'],
+    ['端口是 9090', '端口不是 8080、而是 9090'],
+    ['超时是 60 秒', '超时不是 30 秒而是 60 秒'],
+    ['超时是 60 秒', '超时不是 30 秒，是 60 秒'],
+    ['重试次数是 5 次', '重试不是 3 次而是 5 次'],
+    ['The timeout is 60', 'The timeout is not 30 but 60'],
+  ]) {
+    const r = withQuote(negClaim(claimText, false), quote);
+    assert.equal(r.ok, true, `合法更正句不应拒：claim="${claimText}" quote="${quote}"：${JSON.stringify(r.violations)}`);
+  }
+  // 精确反转仍拒：claim 含转折词**之前**的被否定数字
+  for (const [claimText, quote] of [
+    ['端口是 8080', '端口不是 8080而是 9090'],
+    ['端口是 8080', '端口不是8080而是9090'],
+    ['The port is 8080', 'The port is not 8080 but 9090'],
+  ]) {
+    const r = withQuote(negClaim(claimText, false), quote);
+    assert.equal(r.ok, false, `精确反转必须拒：claim="${claimText}" quote="${quote}"：${JSON.stringify(r.violations)}`);
+    assert.equal(codesOf(r).includes('negation-drop'), true, JSON.stringify(r.violations));
+  }
+  // 变异钉住（去掉截断 → N 含新值 → 用例变红）：「而是」之后的新值不算被否定
+  assert.equal(quoteNegation('端口不是8080而是9090', '端口是 9090'), false, 'N 必须在转折词处截断');
+  // 变异钉住（R4 m1-①：N 只取第一个数字 → 变红）：「8000 到 8080」的第二个数字也在 N 里。
+  // claim 与被否定小句不共享词面（共享时通用路径的独有成分重合会把两种实现都判拒，钉不住变异）
+  assert.equal(quoteNegation('端口范围不是 8000 到 8080', '上限是 8080'), true, 'N 必须取转折词前的全部数字');
+  // 变异钉住（R4 m1-②：numbersOf 改成字符串比较 → 变红）：8080.0 与 8080 是同一个数
+  assert.equal(quoteNegation('阈值不是 8080.0', '上限是 8080'), true, '数值按 parseFloat 归一比较');
+});
+
+test('r3.4 数值更正计入落为确定性结果（修正 :738 钉反的用例）：claim 含被否定数字即计入，不依赖词面重合', () => {
+  // 「甲是 1」+「甲不是 1，是 2」是精确反转——曾被误列在「数字完全不相交」的豁免组；
+  // r3.4 起 claim 含 N 中任一数字即确定性计入（r3.3 声明的「照常计入」不再依赖通用词面路径的运气）
+  for (const [claimText, quote] of [
+    ['甲是 1', '甲不是 1，是 2'],
+    ['乙是 3', '乙不是 3，是 4'],
+  ]) {
+    const r = withQuote(negClaim(claimText, false), quote);
+    assert.equal(r.ok, false, `精确反转必须拒：claim="${claimText}" quote="${quote}"：${JSON.stringify(r.violations)}`);
+    assert.equal(codesOf(r).includes('negation-drop'), true, JSON.stringify(r.violations));
+  }
+  // claim 无数字时不走数值更正口径（通用路径照旧），不制造新的误拒
+  const pass = withQuote(negClaim('服务正常', false), '端口不是 8080，服务正常');
+  assert.equal(pass.ok, true, `claim 无数字不得被数值更正口径误拒：${JSON.stringify(pass.violations)}`);
+});
+
+test('r3.4 英文转述（R4 M1）：来源名词前允许 0–2 个修饰词——r3.2 判转述的 49 句全部恢复，r3.3 新增 7 句保持', () => {
+  // r3.2 已判转述的 49 句（R4 审核者 p6-relay 探针全量回收；r3.3 锚定后 18 句回退）
+  const relayed = [
+    'the log shows the migration finished', 'Logs show the migration finished', 'The dashboard says the migration is done',
+    'the docs say the migration is done', 'per the docs the migration is done', 'I was told the migration is done',
+    'as mentioned in the ticket, the migration is done', 'The release notes say the migration is done',
+    'Debug logs show the migration finished', 'Audit logs confirm the migration is done', 'Access logs show the migration finished',
+    'Build logs say the migration is done', 'Error logs show the migration failed', 'Server logs show the migration finished',
+    'App logs show the migration finished', 'Deploy logs show the migration finished', 'Slow query logs show the migration finished',
+    'Pipeline logs show the migration finished', 'Deploy logs say the migration is done', 'System logs show the migration finished',
+    'Production logs show the migration finished', 'The error log says the migration is done', 'the audit log shows the migration finished',
+    'the debug log shows the migration finished', 'Error log shows the migration is done', 'Build log says the migration is done',
+    'Pipeline log shows the migration finished', 'Nginx logs show the migration finished', 'Remote logs show the migration finished',
+    'Test reports confirm the migration is done', 'Status reports show the migration finished', 'Build reports say the migration is done',
+    'the release notes mention the migration is done', 'status page says the migration is done', 'the docs page says the migration is done',
+    'the README says the migration is done', 'the issue says the migration is done', 'the ticket comment says the migration is done',
+    'the PR description says the migration is done', 'the monitoring dashboard shows the migration finished',
+    'the alert log says the migration is done', 'the chat log says the migration is done', 'the email says the migration is done',
+    'the meeting notes say the migration is done', 'the email from ops says the migration is done', 'the comment says the migration is done',
+    'the comments say the migration is done', 'the status page says the migration is done', 'the logs from prod show the migration finished',
+    // r3.3 新增命中的 7 句（R4 探针核对）保持
+    'Test results show the migration is done', 'CI output confirms the migration is done', 'Build output says the migration is done',
+    'the test suite confirms the migration is done', 'the test results confirm the migration is done',
+    'the build pipeline says the migration is done', 'the CI pipeline confirms the migration is done',
+  ];
+  for (const q of relayed) {
+    assert.equal(isRelayedQuote(q), true, `应判转述：「${q}」`);
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(codesOf(r).includes('user-relayed'), true, `「${q}」不得作为用户直接确认：${JSON.stringify(r.violations)}`);
+  }
+  // 小句以人称 / 物主代词开头不判转述——那是用户在陈述自己的动作，来源只是宾语
+  for (const q of ['I updated the docs to state the migration is done', 'I opened an issue that mentions the migration is done', 'We looked at the logs', 'They updated the docs']) {
+    assert.equal(isRelayedQuote(q), false, `不应判转述：「${q}」`);
+  }
+  // 变异钉住（修饰词个数改回 0 → 变红）：带修饰语的来源名词必须仍判转述
+  assert.equal(isRelayedQuote('Debug logs show the migration finished'), true, '来源名词前允许修饰词（r3.3 锚定回退）');
+  // 变异钉住（去掉代词开头的排除 → 变红）
+  assert.equal(isRelayedQuote('I updated the docs to state the migration is done'), false, '小句以人称代词开头时不匹配来源短语');
+});
+
+test('r3.4 计划（R4 M2）：英文强计划词不被同小句完成态抵消——由拒变过的真计划重新拒，时间短语照旧可抵消', () => {
+  const plans = [
+    'The API is live and phase two will ship next week',
+    'We launched the API and will ship the rest next week',
+    'We shipped the fix and will deploy the rest tomorrow',
+    'The migration finished and the cleanup will happen next week',
+    'It is live and we aim to finish the rest next week',
+    'It is live and the rest ships next month',
+    'It is live and will be monitored next week',
+    'The deploy is live and phase two will ship next week',
+    'We deployed it today and will launch the rest next quarter',
+    'We deployed it today and everything is ready for the next release',
+    'It is done and will ship tomorrow',
+  ];
+  for (const q of plans) {
+    assert.equal(hasActivePlan(q), true, `强计划词不得被同小句完成态抵消：「${q}」`);
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(codesOf(r).includes('future-plan-as-complete'), true, `「${q}」是计划，不得作为完成确认：${JSON.stringify(r.violations)}`);
+  }
+  // 时间短语仍可被同小句完成态抵消；中文与过去时间标记小句照旧（不加词、不收中文）
+  for (const q of ['We shipped it this friday', 'Will 昨天把迁移做完了', '按计划已完成上线', '没有后续工作了，全部上线了']) {
+    assert.equal(hasActivePlan(q), false, `已完成陈述不得误判为计划：「${q}」`);
+  }
+  // 变异钉住（强计划词改回可抵消 → 变红）：完成态标记在场时强计划词必须仍然命中
+  assert.equal(hasActivePlan('It is done and will ship tomorrow'), true, '强计划词不被完成态抵消');
 });
 

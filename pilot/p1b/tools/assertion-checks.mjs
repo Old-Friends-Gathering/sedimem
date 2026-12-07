@@ -16,14 +16,14 @@ import {
   NEGATION_CUES,
   CLAUSE_SPLIT_RE, EN_NEG_WORD_RE, ZH_NEG_CHAR_RE, ZH_CLAUSE_SPLIT_RE,
   OVERLAP_EN_TOKEN_RE, OVERLAP_ZH_RUN_RE, OVERLAP_STOPWORDS,
-  ADVERSATIVE_RE, ZH_ANAPHORIC_RE, EN_ANAPHORIC_RE, EN_ELLIPSIS_WORDS,
+  ADVERSATIVE_RE, ADVERSATIVE_TRUNC_RE, ZH_ANAPHORIC_RE, EN_ANAPHORIC_RE, EN_ELLIPSIS_WORDS,
   ZH_CONTRAST_FIX_RE, NEG_NUMBER_RE,
   QUESTION_SPLIT_RE, ZH_WH_ANOTA_RE, ZH_WH_START_RE, ZH_WH_EMBEDDED_RE, ZH_QTY_ASK_RE,
   ZH_CLAUSE_EXCLUDE_RE, ZH_END_Q_RE, ZH_ME_END_RE, ZH_BA_EXCEPTION_RE, ZH_BA_END_RE, ZH_MA_ANY_RE, ZH_IMPERATIVE_RE, ZH_ACK_RE,
   EN_SENTENCE_FILLER_RE, EN_AUX_START_RE, EN_AUX_SUBJ_RE, EN_AUX_PRED_RE,
   EN_WH_START_RE, EN_WH_AUX_RE, EN_WH_HEAD_NOUN_RE, EN_AUX_ANYWORD_RE,
   EN_INDIRECT_Q_RE, EN_TAG_Q_RE, EN_IMPERATIVE_Q_RE, EN_TAG_AUX_RE,
-  PLAN_WORD_RE, PLAN_TIMEVERB_RE, PLAN_CONFIRM_RE, PLAN_PAST_RE, PLAN_DONE_RE, PLAN_DONE_EN_RE, PLAN_EXCLUDE_RE,
+  PLAN_WORD_RE, PLAN_STRONG_EN_RE, PLAN_TIMEVERB_RE, PLAN_CONFIRM_RE, PLAN_PAST_RE, PLAN_DONE_RE, PLAN_DONE_EN_RE, PLAN_EXCLUDE_RE,
   RELAY_PARTS, RELAY_NEGATED_RE, SELF_REF_RE, SUGGEST_RE,
 } from './lexicons.mjs';
 
@@ -183,14 +183,24 @@ export function quoteNegation(quote, claim) {
       const overlapsAfter = [...tokens(after)].some((t) => claimTokens.has(t));
       if (!overlapsAfter) continue;
     }
-    // 豁免 2（数值更正句，r3.3 收紧）：否定词紧跟数字时，取被否定的数字集合 N——从否定词起、
-    // 到该小句结束之间的全部数字（「端口范围不是 8000 到 8080」→ N={8000, 8080}）。
-    // claim 至少含一个数字且没有一个属于 N → 该处否定不计入；claim 含 N 中任一数字 → 照常计入。
+    // 豁免 2（数值更正句，r3.3 收紧 / r3.4 截断 + 计入确定性）：否定词紧跟数字时，取被否定的数字集合 N
+    // ——从否定词起到**转折词**（而是/但/but…，与 ADVERSATIVE_RE 同一词表）或小句结束之间的全部数字
+    //（「端口范围不是 8000 到 8080」→ N={8000, 8080}；「端口不是8080而是9090」→ N={8080}，r3.3 曾把
+    // 转折词之后的新值也算进 N，claim 含新值即被误拒）。
+    // claim 至少含一个数字且没有一个属于 N → 该处否定不计入；claim 含 N 中任一数字 → 确定性计入
+    //（r3.4 起不再落回通用词面路径——单字主语（「甲不是 1，是 2」）在通用路径会漏，精确反转运气落库）。
     // 已知代价：claim 自述新旧值的更正句（「端口从 8080 改成 9090」）会被拒（claim 含被否定的数字）。
     const numCorr = c.match(NEG_NUMBER_RE);
     if (numCorr) {
-      const negatedNums = numbersOf(c.slice(numCorr.index));
-      if (claimNums.length > 0 && !claimNums.some((n) => negatedNums.includes(n))) continue;
+      let seg = c.slice(numCorr.index);
+      const adv = seg.match(ADVERSATIVE_TRUNC_RE);
+      if (adv) seg = seg.slice(0, adv.index);
+      const negatedNums = numbersOf(seg);
+      if (claimNums.length > 0) {
+        if (!claimNums.some((n) => negatedNums.includes(n))) continue;
+        return true;
+      }
+      // claim 无数字时不走数值更正口径，维持通用路径
     }
     // 单分句引文：否定即计入（negation@v3 起口径不变——「他没准时到场」整句就是否定，
     // 不做 (a)/(b) 的独有成分 / 省略式判断）
@@ -460,6 +470,10 @@ export function hasActivePlan(text) {
       if (PLAN_CONFIRM_RE.test(c)) return true;
       const clauseDone = PLAN_DONE_RE.test(c) || PLAN_DONE_EN_RE.test(c) || /了\s*$/u.test(c);
       if (!clauseDone && PLAN_WORD_RE.test(c)) return true;
+      // r3.4（R4 M2）：英文强计划词不被同小句完成态标记抵消（「It is done and will ship tomorrow」是计划）；
+      // 过去时间标记小句照旧放行（「Will 昨天把迁移做完了」——Will 是人名，不得按计划处理）。
+      // 中文不变（「已决定明天上线」这类同小句残留是已声明局限，见 09 §5）。
+      if (!PLAN_PAST_RE.test(c) && PLAN_STRONG_EN_RE.test(c)) return true;
       if (PLAN_PAST_RE.test(c)) continue; // 过去时间标记：时间短语+动词不算计划
       const glob = new RegExp(PLAN_TIMEVERB_RE.source, 'gu');
       for (const m of c.matchAll(glob)) {
