@@ -41,6 +41,15 @@ $MEMO_HOME/sessions/<taskId>/meta.json        # 已有（session start 写入）
 
 **不变式**：`fromSeq < toSeq`；段区间两两不相交；`anchor` 必填且指向真实文件；`summary` 非空（规则模式也要有兜底摘要）；`quarantined:true` 的段 `briefJson` 必须排除。
 
+**`source.kind` 枚举（v1.4.4）**：`dsh | codex | claude | agy`。`kind` 决定 `source` 的附加字段：
+`dsh` 带 `frames`（zstd 帧数）；`codex` / `claude` 带 `events`（原始记录数）；`agy` 带 `events` +
+`skippedSteps`（未识别为 turn 的 step 数）。对应读取器（`src/session/`）：`readDshTranscript`（`~/.dsh/sessions`）、
+`readCodexSession`（`~/.codex/sessions` 的 rollout）、`readClaudeSession`（`~/.claude/projects` 的 JSONL 转录）、
+`readAgyConversation`（`~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库，steps.step_payload 为 protobuf）。
+`captureTask` 经 `sourceKind` 参数分派；CLI 用法：`memo session capture --scope session:<id>
+[--session-id <id>] [--codex <file>] [--claude <file>] [--agy <file>] [--llm|--rules] [--dry-run]`。
+四种来源的转录都**只读**——段只存路径与锚点，不复制正文。
+
 ## 3. 函数签名（`src/session/ledger.js`）
 
 ```js

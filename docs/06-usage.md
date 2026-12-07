@@ -19,7 +19,7 @@
 
 - 数据目录：`~/.memo`（真相层 `items/<scope>.jsonl`、`events.jsonl`、`brief/`、`metrics/`、`queue/`）
 - scope 解析：按 MCP server 进程的 **cwd** 向上找 `.git` → `repo:<name>`，否则 `dir:<name>`；需要固定分库就设 `MEMO_SCOPE`。
-- 三端共用同一 `MEMO_HOME` 与同一 scope 规则，才叫「同一份记忆」；换项目目录启动会分库（stderr 会打印解析结果）。
+- 多端（首批四家已支持会话捕获）共用同一 `MEMO_HOME` 与同一 scope 规则，才叫「同一份记忆」；换项目目录启动会分库（stderr 会打印解析结果）。
 
 ## 2. 日常用法（Agent 侧，不用敲命令）
 
@@ -38,7 +38,7 @@
 
 ### 分库（scope）对不齐时怎么办
 
-三端默认按**各自进程的 cwd** 解析分库（向上找 `.git` → `repo:<名字>`，否则 `dir:<目录名>`）。
+多端默认按**各自进程的 cwd** 解析分库（向上找 `.git` → `repo:<名字>`，否则 `dir:<目录名>`）。
 问题在于 DSH 的 MCP server 是**常驻进程**，cwd 固定在 `~/.dsh/profiles/desktop` ——
 于是 DSH 侧写入会落到 `dir:desktop`，而你在项目目录里用 Claude/Codex 时读的是 `dir:<项目>`，两边永远读不到对方。
 
@@ -428,7 +428,7 @@ memo retitle --from-file titles.json   # 用 Agent 产出的标题：[{"id":"01M
 
 ## 15. DSH 插件（侧边栏记忆中心）
 
-`plugin/dsh-sedimem` 把观察台装进 DSH 侧边栏：优先代理常驻观察台（`observerUrl: http://127.0.0.1:7788`），探测不到才启动内嵌副本。MCP `memory_*` 与三端配置不变。安装与配置见 `plugin/dsh-sedimem/README.md`。
+`plugin/dsh-sedimem` 把观察台装进 DSH 侧边栏：优先代理常驻观察台（`observerUrl: http://127.0.0.1:7788`），探测不到才启动内嵌副本。MCP `memory_*` 与多端配置不变。安装与配置见 `plugin/dsh-sedimem/README.md`。
 
 自 v0.2.0 起的三条防漂移硬规则（issue #241）：
 
@@ -779,6 +779,8 @@ memo session remove --scope session:<id> --yes     # 移到 $MEMO_HOME/trash/<ts
 memo session start "加语义检索"            # 建任务库（已有则复用）
 memo session capture                       # 规则抽取（零 token）；--llm 走模型，失败自动回落
 memo session capture --codex <rollout.jsonl>  # 从 Codex 会话导入（v1.4.3）；--session-id <id> 可按 id 找
+memo session capture --claude <transcript.jsonl>  # 从 Claude Code 会话导入（v1.4.4）
+memo session capture --agy <conversation.db>      # 从 Antigravity CLI 会话导入（v1.4.4）
 memo session segments                      # 看段：区间 / 模式 / 是否隔离 / 摘要
 memo session brief                         # 生成简报（pack schema 子集，默认 ≤4000 字）
 memo session expand --segment <segId>      # 按 anchor 还原该段原文
@@ -810,12 +812,14 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   结果作为 `structuredContent.autoCapture` 附在响应里（`ran:false` 时带 `reason`）。
   覆盖区间按转录锚过滤：段序号是每条转录独立的，任务换绑转录后新转录从自己的 turn 1 重新折段，
   不会被旧转录的覆盖区间吞掉（重叠守卫也只对锚在同一转录上的段互斥）。
-- **跨 harness（v1.4.3）**：捕获源现在分 `dsh` / `codex` 两种。Codex 走 `~/.codex/sessions/**/rollout-*.jsonl`，
+- **跨 harness（v1.4.3 起，v1.4.4 扩到四家）**：捕获源分 `dsh` / `codex` / `claude` / `agy` 四种。Codex 走 `~/.codex/sessions/**/rollout-*.jsonl`，
   `readCodexSession()` 把 rollout 记录转成统一 turns，段写 `source.kind='codex'`。手工入口是
   `memo session capture --codex <file>`（或 `--codex --session-id <id>` 按文件名找）；自动捕获先按
   `DSH_SESSION_ID` / 绑定 id 解析 DSH，找不到再按 id 找 Codex rollout，再兜底「该 cwd 最近活跃的
   Codex rollout」。Codex 调 `memory_*` 工具时会自动把当前 Codex 会话登记进 `hostSessionIds`，
   watcher 下一轮按 id 捕获。Codex 没有 DSH 那种进程内 hook，所以不承诺实时，只保证工具调用 / 60s 周期内入账。
+  v1.4.4 再补两家：Claude Code 走 `~/.claude/projects` 的 JSONL 转录（`--claude <file>`），Antigravity 走
+  `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库（`--agy <file>`）；各端配置与实测状态见 §24。
 - **close 捕获**（兑现 v1.2 声明过的 `captureOnClose`）：`memory_session_close` 成功关闭后执行一次
   rules 模式捕获（best-effort，失败不阻塞 close）。
 
@@ -911,3 +915,48 @@ memo audit anchor --git      # 额外 git add/commit 两个本地文件（永不
 
 边界必须说清：**不抗同 UID 重算**——能改写 `events.jsonl` 的人也能重算整条链。它防的是静态改动、
 截断与乱序；要外部时间戳，把 `events.anchor.json` 一起提交到你自己信任的仓库。
+
+## 24、多 CLI 接入（v1.4.4）
+
+任何支持 stdio MCP 的 agent CLI 都能接上 memo——工具面（10 个 `memory_*` + 5 个 `memory_session_*`）完全一致。
+机读事实源是 [`versions/v1.4/configs/clients.json`](../versions/v1.4/configs/clients.json)（本表与其一致；
+`verified` 只标本机实测过的条目，未实测的配方按公开文档整理）。
+
+| 客户端 | 配置方式 | 会话捕获 | 实测状态 |
+|---|---|---|---|
+| DSH | `cordis.patch.yml`（`configs/dsh-cordis.patch.yml`） | ✅ | ✅ 实测 |
+| Codex CLI | `~/.codex/config.toml`（`configs/codex-config.toml`） | ✅ | ✅ 实测 |
+| Claude Code | `claude mcp add`（`configs/claude-mcp.sh`） | ✅ | ✅ 实测 |
+| Antigravity CLI（agy / Gemini） | `agy mcp add`（`configs/agy-mcp.sh`） | ✅ | 命令形态经 `agy mcp add --help` 核对；本机尚未实际注册 |
+| Gemini CLI | `~/.gemini/settings.json`（`configs/gemini-settings.snippet.json`） | — | 按公开文档整理，未实测 |
+| Qwen Code | `~/.qwen/settings.json`（同上 snippet） | — | 按公开文档整理，未实测 |
+| OpenCode | `opencode.json`（`configs/opencode.snippet.json`） | — | 按公开文档整理，未实测 |
+| Cursor | `~/.cursor/mcp.json`（`configs/cursor-mcp.snippet.json`） | — | 按公开文档整理，未实测 |
+| 其它 stdio MCP 客户端 | `command=node`，`args=[<server>]`，`env.MEMO_HOME=<home>/.memo` | — | 通用配方 |
+
+一键自检（协议自检必做，逐客户端体检是信息性的；全程只读、幂等）：
+
+```bash
+bash versions/v1.4/configs/verify-mcp-clients.sh            # 体检；加 --strict 时「已安装但未配置」非零退出
+```
+
+注册方式（按行选一个；占位路径换成你机器上的字面绝对路径）：
+
+```bash
+# Claude Code（经仓库根入口脚本，跟随 versions/CURRENT；写死版本目录会在发新版后跑冻结代码）
+claude mcp add --scope user memo --env MEMO_HOME="$HOME/.memo" -- /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp
+#   需要本机开启 LLM 时追加（仓库默认 provider=none，默认不出站；不要改仓库 policy.json）：
+#   -e MEMO_LLM_PROVIDER=openai-compatible -e MEMO_LLM_BASE_URL=… -e MEMO_LLM_MODEL=…
+
+bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy mcp add --env MEMO_HOME=… memo -- node <server>）
+# Codex：把 configs/codex-config.toml 的 [mcp_servers.memo] 段合入 ~/.codex/config.toml
+# DSH：  把 configs/dsh-cordis.patch.yml 的 insert 条目合入 cordis.patch.yml 后完全重启 DSH
+# Gemini / Qwen / OpenCode / Cursor：合并对应 *.snippet.json（见上表）
+```
+
+**「会话捕获」的含义**：该端的会话转录能**自动记进任务账本**（每约 30k 上下文自动折段入账，
+见 §22.1）。首批四家：DSH（`~/.dsh/sessions`）、Codex CLI（`~/.codex/sessions`）、
+Claude Code（`~/.claude/projects`）、Antigravity（`~/.gemini/antigravity-cli/conversations`）；
+捕获只读这些位置的转录，段只存路径与锚点，不复制正文。`capture:false` 的端只接 MCP 工具面
+（写事实 / 检索 / 简报照常可用），会话过程不自动入账——这是如实标注，不是缺陷。
+官方三步验证（写 → 新进程召回 → 作答）仍跑 `bash versions/v1.4/configs/verify-three-clients.sh`。

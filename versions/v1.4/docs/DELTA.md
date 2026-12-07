@@ -48,3 +48,19 @@
 - CLAUDE.md / AGENTS.md 导入器（迁移成本是采纳门槛里最便宜能拆的一堵墙）；
 - 会话库的 UI 投影：观察台按 `session:` 前缀分组展示 + handoff 文档入口；
 - 语义道回填进 nightly、注入可解释性（注入了哪些记录写进 events）——见 `docs/plans/v0.7-ui-and-ecosystem.md`。
+
+## v1.4.4 附记（多 CLI 兼容，2026-12）
+
+v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快照保留）：
+
+1. **会话捕获四个来源**：`captureTask` / `memo session capture` 支持 `dsh | codex | claude | agy`。
+   Claude Code 适配器读 `~/.claude/projects` 的 JSONL 转录并过滤宿主注入的伪用户行；
+   Antigravity（agy / Gemini）适配器读 `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库，
+   自实现最小 protobuf 解码（零依赖，按 agy 1.5.23 逆向）。宿主注册表 `src/session/harnesses.js`
+   收拢 kind / 会话 env / 转录根目录，新接宿主只加一项。
+2. **接入模板与自检**：`configs/clients.json` 是「谁能接、怎么接、实测没有」的机读事实源
+   （`verified` 如实标注，未实测=false）；Gemini CLI / Qwen Code / OpenCode / Cursor 四份 snippet
+   全部占位路径；`configs/verify-mcp-clients.sh` 做协议自检 + 逐客户端体检（信息性，`--strict` 可升级为门禁）。
+3. **刻意不做**：未实测的客户端不假装支持会话捕获（`capture:false`，只有四家 true，与
+   `SOURCE_KINDS` 一致）；不复制转录进 `~/.memo`（段只存路径与锚点）；不做常驻 hook
+   （MCP 挂车 + 60s watcher 已覆盖两个时机）。

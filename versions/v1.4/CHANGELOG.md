@@ -1,5 +1,25 @@
 # CHANGELOG · v1.4
 
+## 1.4.4
+
+- **多 CLI 会话捕获（四个来源）**：`captureTask` 与 `memo session capture` 在 DSH / Codex 之外新增
+  Claude Code（`--claude <file>`，读 `~/.claude/projects` 的 JSONL 转录，过滤宿主注入的伪用户行）与
+  Antigravity CLI（`--agy <file>`，读 `~/.gemini/antigravity-cli/conversations` 的 SQLite+protobuf 会话库，
+  按 agy 1.5.23 逆向）；段 `source.kind` 扩为 `dsh | codex | claude | agy`，宿主注册表
+  `src/session/harnesses.js` 收拢 kind / 会话 env / 转录根目录，UI 段行显示四种来源徽标。
+- **任意 stdio MCP 客户端接入模板**：新增 `configs/clients.json`（机读事实源：配置文件 / 验证命令 /
+  实测状态，`verified` 如实标注）与 Gemini CLI / Qwen Code / OpenCode / Cursor 四份配置片段
+  （`*.snippet.json`，全部占位路径）；`configs/agy-mcp.sh` 一键注册 Antigravity。**未实测**的客户端
+  配方按公开文档整理，只承诺「能配」，不承诺会话捕获（`capture:false`）。
+- **一键自检**：新增 `configs/verify-mcp-clients.sh`——协议自检（initialize + tools/list 断言
+  `memory_write` / `memory_search` / `memory_brief` / `memory_session_checkpoint`）+ 逐客户端体检
+  （安装/配置状态，信息性；`--strict` 时「已安装但未配置」非零退出）。原 `verify-three-clients.sh`
+  （官方三步验证）保留不动。
+- **注册命令跟随 CURRENT**：`configs/claude-mcp.sh` 改经仓库根 `scripts/sedimem-run.sh mcp` 注册，
+  不再写死版本目录（写死路径的注册在发新版后仍跑冻结代码，实测教训）；README / 项目站示例同步，
+  并说明 LLM 默认 `provider=none`（默认不出站），要开 LLM 在注册时追加 `MEMO_LLM_*` 环境变量，
+  不改仓库 `policy.json`。
+
 ## 未发布
 
 - 安全默认值修复：`config/policy.json` 的 `llm.provider` 恢复为 `none`、`llm.egress` 恢复为 `local-only`，与 README 及 docs/02 裁决 87 的承诺一致。PR #239 曾把这两项默认值改成 `openai-compatible` / `allowed`，而文档未同步：设了 `MEMO_LLM_API_KEY` 或存在 `~/.config/sedimem/llm-key` 的机器会默认把记忆文本（含账本捕获内容）发往外部端点。

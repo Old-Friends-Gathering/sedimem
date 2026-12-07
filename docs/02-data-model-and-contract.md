@@ -1114,6 +1114,51 @@ Q5 契约覆盖按「导出名必须出现在 docs/」判定，这里逐模块�
 **裁决 123（可还原 + 可归档）**：段必须带 `anchor{path,fromSeq,toSeq}`，`expand` 据此重读转录还原原文；
 `archive` 把整个 `sessions/<taskId>/` 移入 `archive/<taskId>-<ts>/` 并写事件，不做物理删除。
 
+### §3.23.1 多 CLI 会话捕获（v1.4.4）：source.kind 扩展与导出登记
+
+`source.kind` 从 `dsh | codex` 扩为 **`dsh | codex | claude | agy`**；`memo session capture` 的用法行：
+
+```
+memo session capture --scope session:<id> [--session-id <id>] [--codex <file>] [--claude <file>] [--agy <file>] [--llm|--rules] [--dry-run]
+```
+
+四种来源的转录位置（捕获**只读**这些位置，段只存路径与锚点，不复制正文）：`~/.dsh/sessions`、
+`~/.codex/sessions`、`~/.claude/projects`、`~/.gemini/antigravity-cli/conversations`。
+`captureTask` 相应新增注入参数 `claudeProjectsRoot` / `claudeFile` / `agyConversationsRoot` / `agyFile`；
+宿主注册表 `src/session/harnesses.js` 是 kind / 会话 env / 转录根目录的唯一事实源，
+客户端接入面（各 CLI 的配置方式与实测状态）见 `versions/v1.4/configs/clients.json`。
+
+v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部注释为准）：
+
+```js
+// src/session/harnesses.js（宿主注册表，叶子模块——不得 import 同目录其它模块）
+export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root()——新宿主只在这里加一项
+export const SOURCE_KINDS;     // 全部合法来源 kind（由 HARNESSES 派生，冻结）
+export function detectHarnessEnv(env) // -> {kind, sessionId|null}|null：按 sessionEnv → envMark 顺序探测当前宿主
+export function harnessByKind(kind)   // -> 注册项|null（未知 kind 返回 null）
+
+// src/session/transcript-claude.js（Claude Code 转录）
+export function cwdToClaudeSlug(cwd)   // cwd → ~/.claude/projects 下的目录 slug
+export function claudeRecordToTurn(rec) // 单条 JSONL 记录 → {role,text,ts}|null；过滤宿主注入的伪用户行（system-reminder / 命令回显 / 任务通知）
+export function findClaudeTranscriptById(projectsRoot, sessionId) // 按会话 uuid 定位 <uuid>.jsonl
+export function findLatestClaudeTranscript({projectsRoot, cwd, lookbackDays, now}) // 该 cwd 最近活跃转录
+export function readClaudeSession({projectsRoot, file, sessionId, cwd}) // -> {turns, file, sessionId, events}
+
+// src/session/transcript-agy.js（Antigravity CLI 转录）
+export function decodeProtobuf(buf)   // 最小 protobuf 解码（BigInt varint；未知字段跳过；越界/超 10 字节 E_AGY_FORMAT_UNSUPPORTED）
+export function agyStepToTurn({stepType, payload}) // steps.step_payload → {role,text,ts}|null（14=用户 / 15=模型回复；其余不成 turn）
+export function readAgyConversation({file}) // SQLite 会话库 → {turns, file, sessionId, events, skippedSteps}
+export function findAgyConversationById(conversationsRoot, sessionId) // 按 <id>.db 直查
+export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, lookbackDays, now}) // 按 conversation_summaries 的 workspace_uris 匹配 cwd
+export function agyConversationsRoot() // ~/.gemini/antigravity-cli/conversations（惰性求值）
+export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation_summaries.db（惰性求值）
+
+// src/session/auto-capture.js（v1.4.4 新增的三个探测函数，与既有 probeCodexTranscript 对称）
+export function probeClaudeTranscript({file})  // stat 级探测 Claude 转录 -> {mtimeMs, size, sessionId, file, kind:'claude'}|null
+export function claudeSessionIdFromPath(file)  // 从转录路径取会话 uuid（取不到退 basename 去扩展名）
+export function probeAgyConversation({file})   // stat 级探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null
+```
+
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）
 
 本节是 v1.4 P0b 的编码契约；字段是**可选**的：旧记录没有 `trust`/`taint` 仍必须可读。

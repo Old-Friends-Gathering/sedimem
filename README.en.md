@@ -19,7 +19,7 @@
 **AI forgets you. This doesn't.**
 
 - 🔒 **Immutable truth layer**: `~/.memo/items/<scope>.jsonl` is append-only, never edited in place. Fixing the past means appending a new version; query any point in time with `as-of`
-- 🔌 **One memory, three clients**: DSH / Codex CLI / Claude Code all connect to the same stdio MCP server and the same store
+- 🔌 **One memory, many clients**: any agent CLI that speaks stdio MCP connects to the same server and the same store (the first four — DSH / Codex CLI / Claude Code / Antigravity — also get session capture into the task ledger)
 - 🧱 **Zero deps, offline**: 14 modules, 0 runtime deps (Node ≥ 22.15, built-in `node:sqlite` FTS5); fully usable with no LLM at all
 
 </div>
@@ -48,7 +48,7 @@ $NODE $V/src/cli/memo.js serve --port 7788   # Memory Hub at http://127.0.0.1:77
 | Project | Strength | How sedimem differs |
 |---|---|---|
 | mem0 | Auto-extraction, cloud service | It relies on LLM extraction and rewriting; sedimem's truth layer is immutable — extraction only goes to a bypass derived layer |
-| claude-mem | Persistent context across sessions, 6+ harnesses (incl. dsh) | Auto summaries (117k★, 6+ harnesses incl. dsh); sedimem serves three clients through one stdio MCP server with as-of and adjudication |
+| claude-mem | Persistent context across sessions, 6+ harnesses (incl. dsh) | Auto summaries (117k★, 6+ harnesses incl. dsh); sedimem serves many clients through one stdio MCP server with as-of and adjudication |
 | dsh-engram | Windows support, graph panel | Similar graph-panel idea; sedimem adds as-of queries and auditable poisoning |
 | supermemory | Cloud sync, cross-device | Cloud-centric; sedimem is deliberately local-first — delete `~/.memo/` and it's gone |
 | DIY Markdown | Simple, controllable | No index, no dedupe, no conflict adjudication; sedimem has BM25 + semantic search and hygiene gates |
@@ -171,7 +171,7 @@ injection are quarantined and never reach the brief. If the LLM fails, capture f
 
 
 <details>
-<summary><strong>Connect three clients</strong></summary>
+<summary><strong>Connect multiple clients</strong></summary>
 
 Each client gets one stdio MCP entry pointing at the same `server.js` and the same `MEMO_HOME`. For long-running processes (DSH), call `memory_scope` first to align the store scope.
 
@@ -199,14 +199,23 @@ MEMO_HOME = "$HOME/.memo"
 ```
 
 ```bash
-# Claude Code
+# Claude Code (registered via the repo-root entry script, follows versions/CURRENT —
+# a registration hard-coding the version directory keeps running frozen code after a release)
 claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
-  node /ABS/PATH/versions/v1.4/src/mcp/server.js
+  /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp
+#   To enable LLM on this machine, append env vars at registration time (repo default is provider=none,
+#   no outbound calls by default; do not edit the repo's policy.json):
+#   -e MEMO_LLM_PROVIDER=openai-compatible -e MEMO_LLM_BASE_URL=… -e MEMO_LLM_MODEL=…
 ```
 
-Self-check: `bash versions/v1.4/configs/verify-three-clients.sh` (expect `PASS`).
+More clients (Antigravity / Gemini CLI / Qwen Code / OpenCode / Cursor / any stdio MCP): registration
+recipes and tested status live in [docs/06 §24](docs/06-usage.md); the machine-readable source of truth is
+`versions/v1.4/configs/clients.json` (`verified` is honest: untested = false).
 
-Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all three clients.
+Self-check: `bash versions/v1.4/configs/verify-mcp-clients.sh` (per-client sweep) and
+`bash versions/v1.4/configs/verify-three-clients.sh` (official three-step verification, expect `PASS`).
+
+Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all clients.
 
 </details>
 
@@ -274,7 +283,7 @@ Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all three c
 | `memo session list [--json]` | 任务库清单（标题/记录数/状态/时间/scope） |
 | `memo session rename --scope session:<id> --title <t> [--json]` | 任务库改名（1..80 字符） |
 | `memo session remove --scope session:<id> [--yes] [--json]` | 删任务库→trash/（无 --yes 仅预览，退出码 2） |
-| `memo session capture --scope session:<id> [--llm] [--dry-run]` | 把该任务的对话折叠成段（规则模式零 token） |
+| `memo session capture --scope session:<id> [--codex <file>] [--claude <file>] [--agy <file>] [--llm] [--dry-run]` | 把该任务的对话折叠成段（规则模式零 token） |
 | `memo session segments --scope session:<id> [--json]` | 列出段（区间/模式/可疑标记） |
 | `memo session brief --scope session:<id> [--json] [--as-of ISO]` | 生成任务简报（pack schema 子集） |
 | `memo session expand --scope session:<id> --segment <segId> [--to-file]` | 按锚点还原原文（仅本地） |
@@ -292,7 +301,7 @@ Tool surface: 10 `memory_*` + 5 `memory_session_*`, identical across all three c
 
 ![Five gate layers: quality → security → coverage → docs-drift → pages-verify](docs/shots/diagrams/gates-en.png)
 
-Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 870 tests and eval I1–I56.
+Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 906 tests and eval I1–I56.
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -318,6 +327,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | Periodic auto-capture: scan open tasks every 60s, capture at 30k context without memory tool calls | ✅ Released |
 | **v1.4.2** | Multi-session task stores: auto-register every developing session, watcher captures each session, no manual bind | ✅ Released |
 | **v1.4.3** | Codex capture: `--codex` import + auto-register by id/cwd, segments marked `source.kind=codex` | 🚧 In progress |
+| **v1.4.4** | Multi-CLI compatibility — Claude Code / Antigravity session capture + onboarding templates and self-check for any stdio MCP client | ✅ Released |
 | v1.3.1 | Task-store terminology & entry fix: MCP now says "task store = temporary memory = session:<id>"; `memory_write` accepts a one-shot `scope` | ✅ Shipped |
 | v1.3.0 | P0a foundation: CI follows `versions/CURRENT`, coverage/Windows smoke de-hardcoded, engines 22.15 | ✅ Shipped |
 | v1.2.x | Task context ledger (segments/brief/expand) + task page | ✅ Shipped |
@@ -335,11 +345,11 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 
 **Where does my data live?** Everything in `~/.memo/`. Delete the directory and it's completely gone — no cloud component; with LLM off, data never leaves your machine.
 
-**How do three clients share one store?** Each gets one stdio MCP entry pointing at the same `server.js` and same `MEMO_HOME`; long-running processes align the scope with `memory_scope` first.
+**How do multiple clients share one store?** Each gets one stdio MCP entry pointing at the same `server.js` and same `MEMO_HOME`; long-running processes align the scope with `memory_scope` first.
 
 **Can multiple people use it?** scope is a categorization, not a permission boundary. Multi-user collaboration needs separate deployments and auth — deliberately out of scope.
 
-**How is it different from mem0 / claude-mem?** They excel at auto-extraction; sedimem focuses on governance — three clients on one store + as-of queries + an immutable truth layer + auditable poisoning.
+**How is it different from mem0 / claude-mem?** They excel at auto-extraction; sedimem focuses on governance — many clients on one store + as-of queries + an immutable truth layer + auditable poisoning.
 
 ## Contributing
 

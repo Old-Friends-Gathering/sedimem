@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>sedimem — Local-first Personal AI Memory</title>
-<meta name="description" content="sedimem: a local-first personal AI memory system. Append-only truth layer; indexes, views and derivations are all rebuildable; one stdio MCP shared by three clients.">
+<meta name="description" content="sedimem: a local-first personal AI memory system. Append-only truth layer; indexes, views and derivations are all rebuildable; one stdio MCP shared across clients.">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'">
 <link rel="alternate" hreflang="zh-CN" href="../index.html">
 <link rel="alternate" hreflang="en" href="./index.html">
@@ -113,10 +113,10 @@ footer a:hover{text-decoration:underline}
   <h1>sedimem<span class="dot">.</span></h1>
   <p class="subtitle">Local-first personal AI memory: an append-only truth layer; everything else is rebuildable.</p>
   <div class="pills">
-    <span class="pill"><b>831</b>tests</span>
+    <span class="pill"><b>906</b>tests</span>
     <span class="pill"><b>0</b>runtime deps</span>
     <span class="pill"><b>12</b>modules</span>
-    <span class="pill"><b>v1.4.1</b>current</span>
+    <span class="pill"><b>v1.4.4</b>current</span>
   </div>
   <figure>
     <img src="../shots/hero-en.png" alt="sedimem hero banner"
@@ -213,7 +213,7 @@ footer a:hover{text-decoration:underline}
     <img src="../shots/diagrams/gates-en.png" alt="Five-layer quality gates"
          width="3200" height="1120" loading="lazy"
          style="aspect-ratio:3200/1120">
-    <figcaption>Quality 15 + security 9 + coverage + docs-drift + pages-verify; 870 tests, eval I1–I56.</figcaption>
+    <figcaption>Quality 15 + security 9 + coverage + docs-drift + pages-verify; 906 tests, eval I1–I56.</figcaption>
   </figure>
 </section>
 
@@ -237,10 +237,10 @@ footer a:hover{text-decoration:underline}
   <p style="margin-top:12px">Nine pages: Today / Graph / Search / Hygiene / Edit / Import / Task / Handoff / Settings. Start with <code class="inline">memo serve --port 7788</code>; add <code class="inline">--write</code> to enable editing.</p>
 </section>
 
-<!-- Three clients -->
+<!-- Many clients -->
 <section>
-  <h2>Three Clients</h2>
-  <p class="cap">All three clients share one stdio MCP (10 memory_* + 5 memory_session_* tools) and one <code>MEMO_HOME</code>.</p>
+  <h2>Many Clients</h2>
+  <p class="cap">Every stdio MCP client shares one stdio MCP (10 memory_* + 5 memory_session_* tools) and one <code>MEMO_HOME</code>; the first four (DSH / Codex / Claude Code / Antigravity) also get session capture into the task ledger. Recipes live in <code>versions/v1.4/configs/clients.json</code>.</p>
 <pre><code># DSH: ~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml
 - insert:
     - id: memory-sedimem
@@ -288,8 +288,11 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
   <li><b>v1.3.1</b> Task-store terminology &amp; MCP entry fix (one-shot <code>session:</code>)</li>
   <li><b>v1.4.0</b> P0b start: English README/site (English diagrams + <code>?lang=en</code> UI) and site links</li>
   <li><b>v1.4.1</b> Periodic auto-capture: 60s scan of open tasks; 30k context segments</li>
+  <li><b>v1.4.2</b> Multi-session task stores: auto-register every developing session, per-session capture</li>
+  <li><b>v1.4.3</b> Codex session capture: <code>--codex</code> import + auto-registration by id/cwd</li>
+  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code / Antigravity capture + onboarding templates and self-check for any stdio MCP client</li>
 </ol>
-<p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.1</b>.</p>
+<p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.4</b>.</p>
 </section>
 
 <div class="langfoot"><a href="../index.html">中文</a> · English</div>

@@ -19,7 +19,7 @@
 **AI 会忘记你，它不会。**
 
 - 🔒 **真相层不可变**：`~/.memo/items/<scope>.jsonl` 只追加、永不原地改，改过去 = 追加新版本，可 `as-of` 回查任意时点
-- 🔌 **三端共用一个记忆**：DSH / Codex CLI / Claude Code 连同一个 stdio MCP server、同一个分库
+- 🔌 **多端共用一个记忆**：任何支持 stdio MCP 的 agent CLI 都能接上同一个 server、同一个分库（首批四家——DSH / Codex CLI / Claude Code / Antigravity——已支持会话自动入账）
 - 🧱 **零依赖离线**：14 个模块，0 运行时依赖（Node ≥ 22.15，内置 `node:sqlite` FTS5），不开 LLM 也完整可用
 
 </div>
@@ -46,7 +46,7 @@ $NODE $V/src/cli/memo.js serve --port 7788   # 记忆中心 http://127.0.0.1:778
 | 项目 | 强项 | sedimem 不同在哪 |
 |---|---|---|
 | mem0 | 自动提取、云端服务 | 它靠 LLM 抽取与改写；sedimem 真相层不可变，提取只进旁路派生层 |
-| claude-mem | 跨 agent 自动记忆（117k★，支持 6+ harness 含 dsh） | 自动摘要为主；sedimem 三端共用同一 stdio MCP server，且有 as-of 与裁决 |
+| claude-mem | 跨 agent 自动记忆（117k★，支持 6+ harness 含 dsh） | 自动摘要为主；sedimem 多端共用同一 stdio MCP server，且有 as-of 与裁决 |
 | dsh-engram | Windows 支持、图谱面板 | 图谱面板思路相近；sedimem 另有 as-of 回查与投毒可审计 |
 | supermemory | 云同步、跨设备 | 云为主；sedimem 刻意本地优先，删 `~/.memo/` 即彻底清除 |
 | 自建 Markdown | 简单可控 | 无索引、无去重、无冲突裁决；sedimem 有 BM25+语义检索与卫生门禁 |
@@ -163,9 +163,9 @@ memo session sweep      # 扫 14 天僵尸库
 
 
 <details>
-<summary><strong>接入三个客户端</strong></summary>
+<summary><strong>接入多个客户端</strong></summary>
 
-三端各配一条 stdio MCP，指向同一个 `server.js` 和同一个 `MEMO_HOME`。常驻进程（DSH）记得先 `memory_scope` 对齐分库。
+多端各配一条 stdio MCP，指向同一个 `server.js` 和同一个 `MEMO_HOME`。常驻进程（DSH）记得先 `memory_scope` 对齐分库。
 
 ```yaml
 # DSH：~/.dsh/profiles/<profile>/cordis.patch.yml
@@ -191,14 +191,21 @@ MEMO_HOME = "$HOME/.memo"
 ```
 
 ```bash
-# Claude Code
+# Claude Code（经仓库根入口脚本注册，跟随 versions/CURRENT——写死版本目录的注册在发新版后仍跑冻结代码）
 claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
-  node /ABS/PATH/versions/v1.4/src/mcp/server.js
+  /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp
+#   需要在本机开启 LLM 时，注册时追加环境变量（仓库默认 provider=none，默认不出站；不要改仓库 policy.json）：
+#   -e MEMO_LLM_PROVIDER=openai-compatible -e MEMO_LLM_BASE_URL=… -e MEMO_LLM_MODEL=…
 ```
 
-自检：`bash versions/v1.4/configs/verify-three-clients.sh`（期望 `PASS`）。
+更多客户端（Antigravity / Gemini CLI / Qwen Code / OpenCode / Cursor / 任意 stdio MCP）的注册方式与实测状态，
+见 [docs/06 §24「多 CLI 接入」](docs/06-usage.md)；机读事实源是
+`versions/v1.4/configs/clients.json`（`verified` 如实标注，未实测=false）。
 
-工具面：10 个 `memory_*` + 5 个 `memory_session_*`，三端完全一致。
+自检：`bash versions/v1.4/configs/verify-mcp-clients.sh`（多端体检）与
+`bash versions/v1.4/configs/verify-three-clients.sh`（官方三步验证，期望 `PASS`）。
+
+工具面：10 个 `memory_*` + 5 个 `memory_session_*`，多端完全一致。
 
 </details>
 
@@ -266,7 +273,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
 | `memo session list [--json]` | — |
 | `memo session rename --scope session:<id> --title <t> [--json]` | — |
 | `memo session remove --scope session:<id> [--yes] [--json]` | — |
-| `memo session capture --scope session:<id> [--llm] [--dry-run]` | — |
+| `memo session capture --scope session:<id> [--codex <file>] [--claude <file>] [--agy <file>] [--llm] [--dry-run]` | — |
 | `memo session segments --scope session:<id> [--json]` | — |
 | `memo session brief --scope session:<id> [--json] [--as-of ISO]` | — |
 | `memo session expand --scope session:<id> --segment <segId> [--to-file]` | — |
@@ -284,7 +291,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
 
 ![五层门禁：质量 → 安全 → 覆盖率 → docs-drift → pages-verify](docs/shots/diagrams/gates.png)
 
-本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 870 tests 与 eval I1–I56。
+本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 906 tests 与 eval I1–I56。
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -297,7 +304,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | [docs/00](docs/00-principles-and-requirements.md) | 原则与硬需求 |
 | [docs/01](docs/01-architecture.md) | 分层与失败模式 |
 | [docs/02](docs/02-data-model-and-contract.md) | **数据契约（唯一权威）** |
-| [docs/06](docs/06-usage.md) | 三端落位与日常操作 |
+| [docs/06](docs/06-usage.md) | 多端落位与日常操作 |
 | [docs/07](docs/07-quality-and-security.md) | 门禁指标与阈值 |
 | [docs/08](docs/08-web-ui.md) | 记忆中心九页规格 |
 | [docs/research](docs/research/README.md) | 为什么自建（横评 8 系统） |
@@ -310,6 +317,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | 自动捕获周期扫描：open 任务每 60s 检查，30k 上下文自动落段（不依赖 memory 工具调用） | ✅ 已发布 |
 | **v1.4.2** | 任务库多会话关联：自动登记全部开发会话，watcher 逐会话捕获，不再手动 bind | ✅ 已发布 |
 | **v1.4.3** | Codex 会话捕获：`--codex` 手工导入 + 按 id/cwd 自动登记，段标 `source.kind=codex` | 🚧 进行中 |
+| **v1.4.4** | 多 CLI 兼容——Claude Code / Antigravity 会话捕获 + 任意 stdio MCP 客户端接入模板与自检 | ✅ 已发布 |
 | v1.3.1 | 任务库术语与入口修复：MCP 统一「任务库=临时记忆库」、`memory_write` 支持 `scope`、`memory_scope` 补 session 示例 | ✅ 已发布 |
 | v1.3.0 | P0a 地基：CI 跑 CURRENT、覆盖率/Windows 冒烟去硬编码、engines 22.15、文档与门禁对齐 | ✅ 已发布 |
 | v1.2.2 | 文档同步门禁 Q16 + README/项目站补「任务账本」章节与 CLI 速查 | ✅ 已发布 |
@@ -334,11 +342,11 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 
 **数据在哪？** 全在 `~/.memo/`，删目录即彻底清除，无任何云组件；不开 LLM 时数据不出本机。
 
-**三端怎么共库？** 各配一条 stdio MCP，指向同一 `server.js`、同一 `MEMO_HOME`；常驻进程先 `memory_scope` 对齐分库。
+**多端怎么共库？** 各配一条 stdio MCP，指向同一 `server.js`、同一 `MEMO_HOME`；常驻进程先 `memory_scope` 对齐分库。
 
 **能多人用吗？** scope 是分类不是权限边界；多人协作需要独立部署与鉴权，这是刻意不做的。
 
-**和 mem0 / claude-mem 区别？** 它们擅长自动提取；sedimem 重心在治理——三端共用 + as-of 回查 + 真相层不可变 + 投毒可审计。
+**和 mem0 / claude-mem 区别？** 它们擅长自动提取；sedimem 重心在治理——多端共用 + as-of 回查 + 真相层不可变 + 投毒可审计。
 
 ## Contributing
 

@@ -1,0 +1,13 @@
+{
+  "_comment": [
+    "Cursor（CLI / IDE）接入 memo MCP server：把 mcpServers.memo 合并进 ~/.cursor/mcp.json（JSON 不支持注释，本键仅供人读）。",
+    "占位路径换成字面绝对路径；按公开文档整理，未实测。"
+  ],
+  "mcpServers": {
+    "memo": {
+      "command": "/abs/path/to/node",
+      "args": ["/abs/path/to/memo/versions/vX.Y/src/mcp/server.js"],
+      "env": { "MEMO_HOME": "/abs/path/to/.memo" }
+    }
+  }
+}
