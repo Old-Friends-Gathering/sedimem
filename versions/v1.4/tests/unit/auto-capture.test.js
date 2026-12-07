@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -318,3 +318,45 @@ test('maybeAutoCapture: llmPort 未 ready → 不透传（captureTask 内部回�
   assert.equal(f.calls[0].mode, 'llm', 'mode 仍按 policy');
   assert.equal(f.calls[0].llmPort, undefined, '未就绪的 llmPort 不得透传');
 });
+
+// —— 未知宿主兜底链的末位：DSH cwd slug（docs/06 绑定顺序 ③，v1.4.x 起就有，不得被 cwd 兜底改写删掉）——
+// 与 Codex / Claude / agy 兜底同受两道限制：mtime 必须在 now - cwdFallbackMaxAgeMs 之后；猜测不登记。
+const NOW_MS = 1_000_000; // makeFixture 的 clock 固定值
+
+function hermeticRoots(f) {
+  const empty = mkdtempSync(path.join(tmpdir(), 'sedimem-autocap-empty-'));
+  return { ...f.base, env: {}, codexRoot: path.join(empty, 'codex'), claudeRoot: path.join(empty, 'claude'), agyRoot: path.join(empty, 'agy'), agySummariesDb: path.join(empty, 'agy.sqlite') };
+}
+
+function hostIds(f) {
+  const file = path.join(f.memoHome, 'sessions', '20261114-2222-fix', 'meta.json');
+  if (!existsSync(file)) return [];
+  const meta = JSON.parse(readFileSync(file, 'utf8'));
+  return Array.isArray(meta.hostSessionIds) ? meta.hostSessionIds : [];
+}
+
+test('兜底链末位：无宿主 env + 时限内的 DSH 转录 → 捕获一次，但不登记', async () => {
+  const f = makeFixture();
+  utimesSync(f.txFile, NOW_MS / 1000, NOW_MS / 1000);
+  const res = await postToolAutoCapture({ state: { scope: 'session:20261114-2222-fix' }, toolName: 'memory_write', overrides: hermeticRoots(f) });
+  assert.equal(res?.ran, true, `应捕获，实际 ${JSON.stringify(res)}`);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].sessionId, 'sess-1', '按 cwd slug 猜出的会话 id 透传给捕获');
+  assert.equal(f.calls[0].sourceKind, 'dsh');
+  assert.deepEqual(hostIds(f), [], '猜测的 id 不得写进 hostSessionIds');
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+
+test('兜底链末位：DSH 转录超过时限（now - cwdFallbackMaxAgeMs - 1）→ 不捕获', async () => {
+  const f = makeFixture();
+  const stale = (NOW_MS - 90_001) / 1000;
+  utimesSync(f.txFile, stale, stale);
+  const res = await postToolAutoCapture({ state: { scope: 'session:20261114-2222-fix' }, toolName: 'memory_write', overrides: hermeticRoots(f) });
+  assert.equal(res, null, `超时限不应捕获，实际 ${JSON.stringify(res)}`);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(hostIds(f), []);
+  rmSync(f.memoHome, { recursive: true, force: true });
+  rmSync(f.cwd, { recursive: true, force: true });
+});
+

@@ -28,7 +28,7 @@ import {
   agyConversationsRoot as defaultAgyConversationsRoot,
   agySummariesDb as defaultAgySummariesDb,
 } from './transcript-agy.js';
-import { detectHarnessEnv } from './harnesses.js';
+import { detectHarnessEnv, AMBIGUOUS_HARNESS } from './harnesses.js';
 import { createLlmPort } from '../llm/port.js';
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -40,7 +40,12 @@ const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
  * 转录增长量在 stat 级只能拿到字节——用 bytesPerToken 折算阈值（中英混合 ≈4.4 B/token），
  * 30000 × 4.4 ≈ 132000 字节。要精确 token 数必须解压 zstd 全量重读，违背零成本守卫。
  */
-const DEFAULTS = Object.freeze({ enabled: true, captureTokens: 30_000, bytesPerToken: 4.4, minIntervalMs: 1_800_000, cooldownMs: 60_000 });
+const DEFAULTS = Object.freeze({
+  enabled: true, captureTokens: 30_000, bytesPerToken: 4.4, minIntervalMs: 1_800_000, cooldownMs: 60_000,
+  // cwd 兜底时限：候选转录的 mtime 必须在 now - cwdFallbackMaxAgeMs 之后（B7）。
+  // 90 秒——停笔几分钟后另一个客户端进来，同 cwd 的旧转录不再被当成「当前会话」。
+  cwdFallbackMaxAgeMs: 90_000,
+});
 
 /** 会触发挂车检查的工具（memory_session_close 的捕获走 handler 内部，不在挂车层）。 */
 export const OFF_FILE = 'autocapture.off';
@@ -321,20 +326,23 @@ export function decideAutoCapture({ memoHome, taskId, policy = defaultPolicy, cl
 export async function maybeAutoCapture({
   memoHome, taskId, cwd = CAPTURE_CWD, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
   captureTaskImpl, probe, force = false, requireLedger = true, captureOnClose = false, llmPort,
-  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb,
+  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now,
 } = {}) {
   try {
     if (captureOnClose && !captureOnCloseEnabled(policy)) return { ran: false, reason: 'capture-on-close-disabled' };
+    // now 可注入（postToolAutoCapture 经 overrides 透传，测试用它对齐夹具 mtime/日期目录）；
+    // 缺省取 nowMs(clock)。
+    const resolvedNow = Number.isFinite(now) ? now : nowMs(clock);
     const state = readAutoCaptureState(memoHome, taskId, sessionId);
     // 绑定优先级：显式参数/env（MCP 层注入）→ meta.json.hostSessionId（memo session bind，agent shell
     // 里有 DSH_SESSION_ID 而宿主 spawn 的 server 进程没有——issue #225 后续）。都不在才退 cwd slug。
     const sid = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
     let resolved = sourceKind
       ? { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : sourceKind === 'agy' ? agyFile : codexFile }
-      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: nowMs(clock) });
+      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: resolvedNow });
     // 显式 sourceKind 但没带转录文件（挂车层只注入 env 会话 id 的形态）：仍按同源把文件解析出来
     if (sourceKind && !resolved.file) {
-      const found = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: nowMs(clock) });
+      const found = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb, now: resolvedNow });
       if (found && found.kind === sourceKind) resolved = found;
     }
     const kind = resolved?.kind ?? 'dsh';
@@ -348,7 +356,6 @@ export async function maybeAutoCapture({
           : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
     const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx, state, force, requireLedger });
     if (!d.ok) return { ran: false, reason: d.reason, ...(d.waitMs !== undefined ? { waitMs: d.waitMs } : {}) };
-    const now = nowMs(clock);
     const impl = captureTaskImpl ?? (await import('./capture.js')).captureTask;
     // sid 必须透传给 captureTask：否则它按 cwd slug 找转录——MCP server 进程 cwd 是宿主
     // profiles 目录，slug 永远匹配不上（bind 的意义就是让捕获用对转录，issue #225/#230）。
@@ -375,8 +382,8 @@ export async function maybeAutoCapture({
       mtimeMs: tx.mtimeMs,
       size: tx.size,
       sessionId: res?.segments?.[0]?.source?.sessionId ?? state?.sessionId ?? tx.sessionId ?? sid ?? null,
-      lastSuccessAt: now,
-      lastAttemptAt: now,
+      lastSuccessAt: resolvedNow,
+      lastAttemptAt: resolvedNow,
     }, sid);
     return { ran: true, reason: d.reason, created: res?.created ?? 0, skipped: res?.skipped ?? 0, segments: res?.segments?.length ?? 0 };
   } catch (e) {
@@ -429,8 +436,10 @@ const POST_TOOL_TIMEOUT_MS = 15_000;
 
 /**
  * server.js tools/call 成功路径的挂钩。非 session scope / 非候选工具 → null；
+ * 宿主歧义（AMBIGUOUS_HARNESS）或 cwd 兜底找不到可用转录 → null（不登记、不捕获）；
  * 其余 → maybeAutoCapture（自带 try/catch + 超时，绝不抛出）。
- * overrides 仅测试注入（memoHome/taskId/cwd/policy/clock/captureTaskImpl/probe）。
+ * overrides 仅测试注入（memoHome/taskId/cwd/policy/clock/captureTaskImpl/probe/env/
+ * sessionId/codexRoot/claudeRoot/agyRoot/agySummariesDb/now）。
  */
 export async function postToolAutoCapture({ state, toolName, args, overrides = {} } = {}) {
   try {
@@ -450,8 +459,9 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
     // env 可经 overrides 注入（测试）；宿主判定一律走 detectHarnessEnv（harnesses.js 注册表）。
     const env = overrides.env && typeof overrides.env === 'object' ? overrides.env : process.env;
     const harness = detectHarnessEnv(env);
-    // 会话 id 取值顺序：显式注入 → 宿主 env（DSH / Claude Code / Antigravity，按注册表序）
-    // → 之前登记的 state。
+    // 歧义（多个宿主同时命中、无法判定最内层）：fail-closed，不登记、不按 env/cwd 捕获。
+    if (harness?.kind === AMBIGUOUS_HARNESS) return null;
+    // 会话 id 取值顺序：显式注入 → 宿主 env（最内层宿主的 sessionEnv）→ 之前登记的 state。
     let sid = overrides.sessionId || harness?.sessionId || state?.sessionId || undefined;
     let source = {};
     // 取到的会话 id 来自当前宿主的 sessionEnv（detectHarnessEnv 命中）→ 按该宿主的转录捕获
@@ -463,41 +473,73 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
       source = { sourceKind: harness.kind };
     }
     if (!sid) {
-      // 没有 env 会话 id（无宿主标记的进程）：先按「该 cwd 最近活跃的 Codex rollout」，
-      // 再找「该 cwd 最近活跃的 Claude Code 转录」，最后找「该 cwd 最近活跃的 Antigravity 会话」；
-      // 找到则同样自动登记。根目录可经 overrides 注入（测试）；缺省读真实宿主根。
-      const fallbackCwd = (typeof state?.cwd === 'string' && state.cwd) || CAPTURE_CWD;
-      const file = findLatestCodexRollout({
-        sessionsRoot: overrides.codexRoot || codexSessionsRoot(),
-        cwd: fallbackCwd,
-      });
-      if (file) {
-        sid = codexIdFromPath(file);
-        source = { sourceKind: 'codex', codexFile: file };
-      } else {
-        const claudeFile = findLatestClaudeTranscript({
-          projectsRoot: overrides.claudeRoot || claudeProjectsRoot(),
-          cwd: fallbackCwd,
-        });
-        if (claudeFile) {
-          sid = claudeSessionIdFromPath(claudeFile);
-          source = { sourceKind: 'claude', claudeFile };
-        } else {
-          const agyFile = findLatestAgyConversation({
+      // cwd 兜底（一次性）：猜出来的 id 只做本次捕获，一律不 rememberSession——不进
+      // hostSessionIds，watcher 也就不会按它续捕。已知宿主只查该宿主自己的转录（Claude 就只查
+      // Claude，agy 就只查 agy）；未知宿主（无任何宿主标记的进程——DSH 宿主 spawn 的 server 进程
+      // 就是这种形态）按 Codex→Claude→agy→DSH cwd slug（docs/06 绑定顺序 ③，v1.4.x 起就有），
+      // 但候选 mtime 必须落在 now - cwdFallbackMaxAgeMs（默认 90s）之内——防止把同 cwd 里陈旧的
+      // 其他会话转录误当「当前会话」捕获。四家都找不到就返回。
+      // 与下面 maybeAutoCapture 的 cwd 取值保持同一口径（overrides.cwd 可注入，测试用）
+      const fallbackCwd = (typeof state?.cwd === 'string' && state.cwd) || (typeof overrides.cwd === 'string' && overrides.cwd) || CAPTURE_CWD;
+      const pol = autoCapturePolicy(overrides.policy);
+      const maxAgeMs = Number.isFinite(pol.cwdFallbackMaxAgeMs) && pol.cwdFallbackMaxAgeMs >= 0
+        ? pol.cwdFallbackMaxAgeMs
+        : DEFAULTS.cwdFallbackMaxAgeMs;
+      const fallbackNow = Number.isFinite(overrides.now) ? overrides.now : nowMs(overrides.clock);
+      const minMtimeMs = fallbackNow - maxAgeMs;
+      const fresh = (kind, file) => {
+        if (!file) return null;
+        const probe = kind === 'codex'
+          ? probeCodexTranscript({ file })
+          : kind === 'claude'
+            ? probeClaudeTranscript({ file })
+            : probeAgyConversation({ file });
+        return probe && probe.mtimeMs >= minMtimeMs ? probe : null;
+      };
+      const scanHost = (kind) => {
+        if (kind === 'codex') {
+          const file = findLatestCodexRollout({ sessionsRoot: overrides.codexRoot || codexSessionsRoot(), cwd: fallbackCwd, now: fallbackNow });
+          return fresh('codex', file)
+            ? { sid: codexIdFromPath(file), source: { sourceKind: 'codex', codexFile: file } }
+            : null;
+        }
+        if (kind === 'claude') {
+          const file = findLatestClaudeTranscript({ projectsRoot: overrides.claudeRoot || claudeProjectsRoot(), cwd: fallbackCwd, now: fallbackNow });
+          return fresh('claude', file)
+            ? { sid: claudeSessionIdFromPath(file), source: { sourceKind: 'claude', claudeFile: file } }
+            : null;
+        }
+        if (kind === 'agy') {
+          const file = findLatestAgyConversation({
             conversationsRoot: overrides.agyRoot || defaultAgyConversationsRoot(),
             summariesDb: overrides.agySummariesDb || defaultAgySummariesDb(),
             cwd: fallbackCwd,
+            now: fallbackNow,
           });
-          if (agyFile) {
-            sid = path.basename(agyFile).replace(/\.db$/, '');
-            source = { sourceKind: 'agy', agyFile };
-          }
+          return fresh('agy', file)
+            ? { sid: agySessionIdFromPath(file), source: { sourceKind: 'agy', agyFile: file } }
+            : null;
         }
+        // dsh：进程 cwd 折算 slug 目录下 mtime 最新的转录（绑定顺序 ③）。只在未知宿主的兜底链
+        // 末位走到（注册表里 dsh 没有 envMark，有 DSH_SESSION_ID 时上面已经拿到 sid）。
+        const probe = probeTranscript({ cwd: fallbackCwd, sessionsRoot: overrides.sessionsRoot });
+        return probe && probe.mtimeMs >= minMtimeMs
+          ? { sid: probe.sessionId, source: { sourceKind: 'dsh' } }
+          : null;
+      };
+      const order = harness ? [harness.kind] : ['codex', 'claude', 'agy', 'dsh'];
+      let found = null;
+      for (const kind of order) {
+        found = scanHost(kind);
+        if (found) break;
       }
+      if (!found) return null;
+      sid = found.sid;
+      source = found.source;
+    } else {
+      // 非猜测的会话 id（显式注入 / 宿主 env / 已登记 state）→ 照旧登记，watcher 按它续捕。
+      rememberSession({ memoHome: MEMO_HOME, taskId, hostSessionId: sid });
     }
-    // agent 一旦在任务库上调用候选工具，就把当前会话登记进 meta.hostSessionIds：
-    // 后续 watcher 会按全部已登记会话逐个捕获，不需要人工 bind。
-    if (sid) rememberSession({ memoHome: MEMO_HOME, taskId, hostSessionId: sid });
     const run = maybeAutoCapture({
       memoHome: MEMO_HOME, taskId, cwd: CAPTURE_CWD,
       sessionId: sid,

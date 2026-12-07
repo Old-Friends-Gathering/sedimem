@@ -2,7 +2,7 @@
 // 夹具全部合成（tests/fixtures/claude/）：假 session id、假 cwd、编造对话，不含任何真实会话内容。
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,7 @@ import { readSegments } from '../../src/session/ledger.js';
 // 必须在动态 import auto-capture.js 之前把 MEMO_HOME 指到临时目录，避免测试写真实 ~/.memo。
 const MEMO_HOME_TMP = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-memohome-'));
 process.env.MEMO_HOME = MEMO_HOME_TMP;
-const { postToolAutoCapture, resolveSessionSource, probeClaudeTranscript, claudeSessionIdFromPath } =
+const { postToolAutoCapture, resolveSessionSource, probeClaudeTranscript, claudeSessionIdFromPath, startAutoCaptureWatcher } =
   await import('../../src/session/auto-capture.js');
 
 after(() => rmSync(MEMO_HOME_TMP, { recursive: true, force: true }));
@@ -233,10 +233,12 @@ test('resolveSessionSource：DSH → Codex → Claude 依次；只给 cwd 时三
     assert.equal(r4.kind, 'claude', '只给 cwd 且前两级为空 → Claude');
     assert.equal(r4.file, path.join(slugDir, `${SID_B}.jsonl`));
     assert.equal(r4.sessionId, SID_B);
-    // 三级全空 → null
+    // 三级全空 → null（agy 元库同样注入缺席临时路径：resolveSessionSource 的兜底末级
+    // 不得摸真实 ~/.gemini 元数据库，B7 修正）
     assert.equal(resolveSessionSource({
       cwd: CWD, sessionsRoot: path.join(home, 'absent-dsh'),
       codexRoot: path.join(home, 'absent-codex'), claudeRoot: path.join(home, 'absent-claude'),
+      agyRoot: path.join(home, 'absent-agy'), agySummariesDb: path.join(home, 'absent-summaries.db'),
     }), null);
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -312,22 +314,33 @@ test('postToolAutoCapture：overrides.sessionId 优先；CLAUDE_CODE_SESSION_ID 
   }
 });
 
-test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，再找 Claude 最新', async () => {
+test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，再找 Claude 最新（夹具日期按当天生成，不依赖真实日期）', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'sedimem-claude-fallback-'));
   try {
     const sessionsRoot = path.join(home, 'dsh');
     const codexRoot = path.join(home, 'codex');
     const claudeRoot = path.join(home, 'claude');
+    // agy 兜底末级同样注入缺席临时路径，不摸真实 ~/.gemini 元库
+    const agyRoot = path.join(home, 'agy-conversations');
+    const agySummariesDb = path.join(home, 'agy-summaries.db');
     mkdirSync(path.join(home, 'sessions', 'task-fallback'), { recursive: true });
     writeFileSync(path.join(home, 'sessions', 'task-fallback', 'segments.jsonl'), '');
+    // 夹具日期按 now（Date.now()）生成：Codex 兜底只扫「今天 + 昨天」，写死日期自 2026-12-09 起必红
+    const now = Date.now();
+    const t = new Date(now);
+    const yyyy = String(t.getFullYear());
+    const mm = String(t.getMonth() + 1).padStart(2, '0');
+    const dd = String(t.getDate()).padStart(2, '0');
     const codexSid = '44444444-4444-4444-8444-444444444444';
-    const codexFile = path.join(codexRoot, '2026', '12', '07', `rollout-2026-12-07T09-00-00-${codexSid}.jsonl`);
+    const codexFile = path.join(codexRoot, yyyy, mm, dd, `rollout-${yyyy}-${mm}-${dd}T09-00-00-${codexSid}.jsonl`);
     mkdirSync(path.dirname(codexFile), { recursive: true });
-    writeFileSync(codexFile, `${JSON.stringify({ timestamp: '2026-12-07T09:00:00.000Z', type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n`);
+    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n`);
+    utimesSync(codexFile, new Date(now), new Date(now));
     const slugDir = path.join(claudeRoot, cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_A}.jsonl`);
     writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
 
     const calls = [];
     const captureTaskImpl = async (args) => {
@@ -337,8 +350,9 @@ test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，�
     const clock = { nowMs: () => 1_000_000 };
     const base = {
       memoHome: home, taskId: 'task-fallback', cwd: CWD,
-      sessionsRoot, codexRoot, claudeRoot, policy: BASE_POLICY, clock, captureTaskImpl,
-      env: {},
+      sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb,
+      policy: BASE_POLICY, clock, captureTaskImpl,
+      env: {}, now,
     };
 
     // ① Codex 最新 rollout 在 → 按 codex
@@ -463,4 +477,314 @@ test('wrapper:readClaudeSession — 合成夹具端到端：伪用户行不进 t
     '回答：即使含 <system-reminder>x</system-reminder> 也不该被过滤。',
     '普通用户发言，无任何包装。',
   ]);
+});
+
+// ── 11. B7：宿主判定与 cwd 兜底（全部注入根目录，不读真实宿主目录）──
+// rememberSession 的写入目标是 auto-capture.js 的模块常量 MEMO_HOME（import 时固化为
+// MEMO_HOME_TMP）。给每个 taskId 在那里预置 meta.json，「错误登记」才有地方落笔——
+// 之后断言该文件里没有 hostSessionIds 才是非空转的。
+function b7PresetRegistrationTarget(taskId) {
+  mkdirSync(path.join(MEMO_HOME_TMP, 'sessions', taskId), { recursive: true });
+  writeFileSync(path.join(MEMO_HOME_TMP, 'sessions', taskId, 'meta.json'), `${JSON.stringify({ taskId, status: 'open' })}\n`);
+}
+
+function b7BoundIds(taskId) {
+  try {
+    const meta = JSON.parse(readFileSync(path.join(MEMO_HOME_TMP, 'sessions', taskId, 'meta.json'), 'utf8'));
+    return Array.isArray(meta.hostSessionIds) ? meta.hostSessionIds : [];
+  } catch {
+    return [];
+  }
+}
+
+function b7Ledger(home, taskId) {
+  mkdirSync(path.join(home, 'sessions', taskId), { recursive: true });
+  writeFileSync(path.join(home, 'sessions', taskId, 'segments.jsonl'), '');
+  writeFileSync(path.join(home, 'sessions', taskId, 'meta.json'), `${JSON.stringify({ taskId, status: 'open' })}\n`);
+}
+
+/** B7 用例公共 overrides：全部根目录缺席/临时，agy 兜底末级也不摸真实 ~/.gemini。 */
+function b7Base({ home, taskId, now, captureTaskImpl }) {
+  return {
+    memoHome: home, taskId, cwd: CWD,
+    sessionsRoot: path.join(home, 'dsh'),
+    codexRoot: path.join(home, 'codex'),
+    claudeRoot: path.join(home, 'claude'),
+    agyRoot: path.join(home, 'agy-conversations'),
+    agySummariesDb: path.join(home, 'agy-summaries.db'),
+    policy: BASE_POLICY, clock: { nowMs: () => now }, now, captureTaskImpl, env: {},
+  };
+}
+
+const b7Stub = (calls) => async (args) => {
+  calls.push(args);
+  return { created: 1, skipped: 0, segments: [{ source: { kind: args.sourceKind, sessionId: args.sessionId } }] };
+};
+
+test('B7① 无宿主 env + 47 小时前的同 cwd Claude 转录 → 不捕获、不登记', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-stale-'));
+  const taskId = 'task-b7-stale';
+  try {
+    const now = Date.now();
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now - 47 * 3_600_000), new Date(now - 47 * 3_600_000));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+    });
+    assert.ok(r === null || r?.ran === false, `应不捕获：${JSON.stringify(r)}`);
+    assert.equal(calls.length, 0, '不得触发 captureTask');
+    assert.deepEqual(b7BoundIds(taskId), [], '陈旧转录的会话 id 不得写进 hostSessionIds');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B7② 无宿主 env + 刚写入的转录 → 捕获一次，但不登记（猜测不落库）', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-fresh-'));
+  const taskId = 'task-b7-fresh';
+  try {
+    const now = Date.now();
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+    });
+    assert.equal(r?.ran, true);
+    assert.equal(r?.created, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sourceKind, 'claude');
+    assert.equal(calls[0].claudeFile, claudeFile);
+    assert.deepEqual(b7BoundIds(taskId), [], '兜底猜测的 id 不得写进 hostSessionIds');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B7③ 嵌套宿主（DSH_SESSION_ID + CLAUDECODE/CLAUDE_CODE_SESSION_ID）→ 用内层 Claude', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-nested-'));
+  const taskId = 'task-b7-nested';
+  try {
+    const now = Date.now();
+    // 外层 DSH 转录（stat 级夹具）与内层 Claude 转录并存
+    const dshFile = path.join(home, 'dsh', cwdToSessionSlug(CWD), 'dsh-outer', 'session.v4.jsonl.zstd');
+    mkdirSync(path.dirname(dshFile), { recursive: true });
+    writeFileSync(dshFile, 'z');
+    const claudeRoot = path.join(home, 'claude');
+    mkdirSync(claudeRoot, { recursive: true });
+    const claudeFile = path.join(claudeRoot, `${SID_A}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: {
+        ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+        env: { DSH_SESSION_ID: 'dsh-outer', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: SID_A },
+      },
+    });
+    assert.equal(r?.ran, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sourceKind, 'claude', '嵌套宿主用最内层 Claude');
+    assert.equal(calls[0].claudeFile, claudeFile, '捕获的是 Claude 那份转录');
+    assert.deepEqual(b7BoundIds(taskId), [SID_A], 'hostSessionIds 里只有内层 Claude 的 id');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B7④ 歧义宿主（DSH_SESSION_ID + ANTIGRAVITY_CONVERSATION_ID 并存）→ 不登记不捕获', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-ambig-'));
+  const taskId = 'task-b7-ambig';
+  try {
+    const now = Date.now();
+    // 放一份新鲜的 Claude 转录：若误按 cwd 兜底，本应被捕获——fail-closed 下必须纹丝不动
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: {
+        ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+        env: { DSH_SESSION_ID: 'dsh-outer', ANTIGRAVITY_CONVERSATION_ID: 'agy-x' },
+      },
+    });
+    assert.equal(r, null, '歧义宿主 → 直接返回 null');
+    assert.equal(calls.length, 0);
+    assert.deepEqual(b7BoundIds(taskId), [], 'hostSessionIds 为空');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B7⑤ 已知宿主（仅 CLAUDECODE）没有会话 id → 只查该宿主，Codex rollout 不参与', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-host-'));
+  const taskId = 'task-b7-host';
+  try {
+    const now = Date.now();
+    // 刚写入的 Codex rollout + 刚写入的 Claude 转录并存：已知宿主 claude 只查 Claude
+    const t = new Date(now);
+    const yyyy = String(t.getFullYear());
+    const mm = String(t.getMonth() + 1).padStart(2, '0');
+    const dd = String(t.getDate()).padStart(2, '0');
+    const codexSid = '44444444-4444-4444-8444-444444444444';
+    const codexRoot = path.join(home, 'codex');
+    const codexFile = path.join(codexRoot, yyyy, mm, dd, `rollout-${yyyy}-${mm}-${dd}T09-00-00-${codexSid}.jsonl`);
+    mkdirSync(path.dirname(codexFile), { recursive: true });
+    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n`);
+    utimesSync(codexFile, new Date(now), new Date(now));
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: {
+        ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+        env: { CLAUDECODE: '1' },
+      },
+    });
+    assert.equal(r?.ran, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sourceKind, 'claude', '已知宿主只查该宿主的转录');
+    assert.equal(calls[0].claudeFile, claudeFile);
+    assert.equal(calls[0].codexFile, undefined, '不跨宿主轮询 Codex');
+    assert.deepEqual(b7BoundIds(taskId), [], 'cwd 兜底猜测一律不落库');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B7⑥ 超过 cwd 兜底时限（cwdFallbackMaxAgeMs）的转录不再被当成最新 → 不捕获', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-window-'));
+  const taskId = 'task-b7-window';
+  try {
+    const now = Date.now();
+    const maxAgeMs = 90_000;
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now - maxAgeMs - 1), new Date(now - maxAgeMs - 1));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    const policy = JSON.parse(JSON.stringify(BASE_POLICY));
+    policy.session.ledger.autoCapture.cwdFallbackMaxAgeMs = maxAgeMs;
+    const r = await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_write',
+      overrides: { ...b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }), policy },
+    });
+    assert.ok(r === null || r?.ran === false, `超时限转录不得捕获：${JSON.stringify(r)}`);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(b7BoundIds(taskId), []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('B7·watcher 兜底猜测不进 hostSessionIds → watcher 不会按猜测的 id 续捕', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-watch-'));
+  const taskId = 'task-b7-watch';
+  const guessedSid = SID_B;
+  try {
+    const now = Date.now();
+    const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
+    mkdirSync(slugDir, { recursive: true });
+    const claudeFile = path.join(slugDir, `${guessedSid}.jsonl`);
+    writeFileSync(claudeFile, '{}\n');
+    utimesSync(claudeFile, new Date(now), new Date(now));
+    b7Ledger(home, taskId);
+    b7PresetRegistrationTarget(taskId);
+    const calls = [];
+    await postToolAutoCapture({
+      state: { scope: `session:${taskId}`, cwd: CWD },
+      toolName: 'memory_search',
+      overrides: b7Base({ home, taskId, now, captureTaskImpl: b7Stub(calls) }),
+    });
+    assert.equal(calls.length, 1, '前置：猜测捕获发生了一次');
+    assert.deepEqual(b7BoundIds(taskId), [], '猜测的 id 不在登记表');
+
+    // watcher 只按已登记 id 续捕：stub 收集每轮 tick 的 maybeAutoCapture 入参
+    const watcherCalls = [];
+    const w = startAutoCaptureWatcher({
+      memoHome: MEMO_HOME_TMP,
+      intervalMs: 60_000,
+      policy: BASE_POLICY,
+      clock: { nowMs: () => now },
+      maybeImpl: async (args) => {
+        watcherCalls.push(args);
+        return { ran: false };
+      },
+      pidFile: path.join(MEMO_HOME_TMP, 'autocapture-watch.b7.pid'),
+    });
+    assert.equal(w.started, true);
+    for (let i = 0; i < 200 && watcherCalls.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    w.stop();
+    assert.ok(watcherCalls.length >= 1, 'watcher 至少跑了一轮 tick');
+    for (const c of watcherCalls) {
+      assert.notEqual(c.sessionId, guessedSid, 'watcher 不得按兜底猜测的 id 续捕');
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ── 12. B7：captureTask agy 分支的错误码 ───────────────────────────
+test('captureTask(sourceKind=agy)：按 sessionId 未命中会话库 → E_TRANSCRIPT_UNAVAILABLE（不是 E_INVALID_ARG）', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'sedimem-b7-agy-'));
+  try {
+    const convRoot = path.join(home, 'conversations');
+    mkdirSync(convRoot, { recursive: true });
+    await assert.rejects(
+      () => captureTask({
+        memoHome: home, taskId: 'task-b7-agy', cwd: CWD,
+        sourceKind: 'agy', sessionId: '99999999-9999-4999-8999-999999999999',
+        agyConversationsRoot: convRoot, mode: 'rules',
+      }),
+      (e) => e.code === 'E_TRANSCRIPT_UNAVAILABLE',
+    );
+    // 没有 agyFile 也没有 sessionId 仍是参数缺失 → E_INVALID_ARG（其它分支一字不动）
+    await assert.rejects(
+      () => captureTask({
+        memoHome: home, taskId: 'task-b7-agy', cwd: CWD,
+        sourceKind: 'agy', agyConversationsRoot: convRoot, mode: 'rules',
+      }),
+      (e) => e.code === 'E_INVALID_ARG',
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

@@ -481,14 +481,20 @@ export async function captureTask({
     tx = readClaudeSession({ projectsRoot: root, file: claudeFile, sessionId, cwd });
   } else if (sourceKind === 'agy') {
     let agyPath = agyFile;
+    let agyById = false;
     if (!agyPath && sessionId) {
+      agyById = true;
       const root = typeof agyConversationsRoot === 'string' && agyConversationsRoot !== ''
         ? agyConversationsRoot
         : path.join(process.env.HOME ?? '', '.gemini', 'antigravity-cli', 'conversations');
       agyPath = findAgyConversationById(root, String(sessionId));
     }
     if (!agyPath) {
-      throw err('E_INVALID_ARG', 'captureTask: sourceKind=agy 需要 agyFile 或 sessionId（经 agyConversationsRoot 解析）');
+      // 只给了 sessionId 而会话库不存在 → 转录不可用（E_TRANSCRIPT_UNAVAILABLE）；
+      // 连 sessionId 都没有才是参数缺失（E_INVALID_ARG）。B7 前两者曾误分类。
+      throw agyById
+        ? err('E_TRANSCRIPT_UNAVAILABLE', `captureTask: sourceKind=agy 按 sessionId(${String(sessionId)}) 在 agyConversationsRoot 下未找到会话库`)
+        : err('E_INVALID_ARG', 'captureTask: sourceKind=agy 需要 agyFile 或 sessionId（经 agyConversationsRoot 解析）');
     }
     tx = readAgyConversation({ file: agyPath });
   } else {

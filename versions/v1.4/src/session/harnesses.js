@@ -38,21 +38,50 @@ export const HARNESSES = Object.freeze([
 export const SOURCE_KINDS = Object.freeze(HARNESSES.map((h) => h.kind));
 
 /**
- * 从环境变量判断当前宿主。按 HARNESSES 顺序：
- * 先看 sessionEnv（有命中且非空 → {kind, sessionId}），再看 envMark（命中 → {kind, sessionId: null}）；
- * 都没有 → null。env 参数可注入（测试），缺省读 process.env。
+ * detectHarnessEnv 的歧义返回值：多个宿主同时命中、无法判定最内层时，kind 取这个值。
+ * 调用方（auto-capture.js）见到它必须 fail-closed：不得登记 hostSessionIds、不得按 env/cwd 捕获。
+ */
+export const AMBIGUOUS_HARNESS = 'ambiguous-harness';
+
+/**
+ * 从环境变量判断当前宿主（v1.4.4 起：最内层宿主优先）。
+ * 1) envMark 命中的宿主视为最内层：
+ *    - 恰好一个 → 它有非空 sessionEnv 值 → {kind, sessionId}；否则 {kind, sessionId: null}。
+ *    - 多于一个（将来可能有多个带 envMark 的宿主同时出现）→ {kind: AMBIGUOUS_HARNESS, sessionId: null}。
+ * 2) 没有 envMark 命中时看 sessionEnv：
+ *    - 恰好一个宿主命中 → {kind, sessionId}。
+ *    - 两个及以上（外层宿主的会话 id 经 shell 继承进来的形态）→ {kind: AMBIGUOUS_HARNESS,
+ *      sessionId: null}，不静默取注册表第一个——选错宿主会把外层转录灌进内层账本。
+ * 3) 都没有 → null。
+ * env 参数可注入（测试），缺省读 process.env。
  * @param {object} [env]
- * @returns {{kind: string, sessionId: string|null}|null}
+ * @returns {{kind: string, sessionId: string|null}|null} kind 可能是 'ambiguous-harness'
+ *   （AMBIGUOUS_HARNESS）；此时调用方不得登记、不得按 env/cwd 捕获。
  */
 export function detectHarnessEnv(env = process.env) {
   const e = env && typeof env === 'object' ? env : {};
-  for (const h of HARNESSES) {
+  const marked = HARNESSES.filter((h) => h.envMark && e[h.envMark]);
+  if (marked.length === 1) {
+    const h = marked[0];
     for (const name of h.sessionEnv) {
       const v = e[name];
       if (typeof v === 'string' && v !== '') return { kind: h.kind, sessionId: v };
     }
-    if (h.envMark && e[h.envMark]) return { kind: h.kind, sessionId: null };
+    return { kind: h.kind, sessionId: null };
   }
+  if (marked.length > 1) return { kind: AMBIGUOUS_HARNESS, sessionId: null };
+  const hits = [];
+  for (const h of HARNESSES) {
+    for (const name of h.sessionEnv) {
+      const v = e[name];
+      if (typeof v === 'string' && v !== '') {
+        hits.push({ kind: h.kind, sessionId: v });
+        break;
+      }
+    }
+  }
+  if (hits.length === 1) return hits[0];
+  if (hits.length > 1) return { kind: AMBIGUOUS_HARNESS, sessionId: null };
   return null;
 }
 
