@@ -18,7 +18,7 @@
 
 ## R1 处置
 
-「处置」取值：已修（代码或文档已改，有测试或文档证据）／声明（属已知局限或需另行裁决，已在规格或基线报告里如实写明，本批次不修）／修订中（由后续任务完成，R2 前关闭）。
+「处置」取值：已修（代码或文档已改，有测试或文档证据）／声明（属已知局限或需另行裁决，已在规格或基线报告里如实写明，本批次不修）；R1 的全部意见在本记录成文时已关闭，无遗留。
 
 ### 视角一：规则一致性、安全与可绕过性
 
@@ -34,25 +34,25 @@
 | M6 | major | 真相层写路径缺复核：`addTruthRecord` 绕过矩阵写任意 scope；`commit` 不带 `expected` 完全跳过 CAS；`get()` 返回内部引用可改 scope | 复现（任意 scope 进 `packInputs`） | 已修（A6）：`seedTruthRecord` 仅供测试；`expected` 必填；写前复核语义键 / scope / 证据 hash；`get()` 深拷贝 |
 | m1 | minor | 作用域与词表造成合规候选误拒（「我没时间，端口是 8080」）；逗号后短否定漏判（but not yet） | 复现 | 已修（A5）：分句同一规则 + 回指省略式；无标记又含实义词的省略主语否定分句仍不计入——已声明 |
 | m2 | minor | 英文疑问判据误伤陈述句（the patch, once approved, was deployed…）；中文「呢」误判 | 复现 | 已修（A5） |
-| m3 | minor | 文档与记录漂移：REVIEW 变异表不准；09 决策样例仍是 r2/1；模拟器策略版本未升；注释写 `--scenarios` 实现只认 `--only`，照注释跑会静默全量并落盘；分位算法与环境未入 manifest | 复现 | 已修（A6）：样例、策略版本、别名、未知选项报错；本文件变异表已按实测重写；manifest 的分位算法与环境说明——修订中（A7） |
-| m4 | minor | 新测试文件含裸 NUL 字节，git 视为二进制 | 复现（字节偏移 2775） | 修订中（A7） |
+| m3 | minor | 文档与记录漂移：REVIEW 变异表不准；09 决策样例仍是 r2/1；模拟器策略版本未升；注释写 `--scenarios` 实现只认 `--only`，照注释跑会静默全量并落盘；分位算法与环境未入 manifest | 复现 | 已修（A6）：样例、策略版本、别名、未知选项报错；本文件变异表已按实测重写；manifest 的分位算法与环境说明——已修（A7：manifest v7 的 `quantileMethod` / `environmentNote`） |
+| m4 | minor | 新测试文件含裸 NUL 字节，git 视为二进制 | 复现（字节偏移 2775） | 已修（A7：改成转义写法，全仓扫描无 NUL 字节） |
 | m5 | minor | 抽取路径的「更正」证据绑定弱于聊天纠正路径：新值无任何证据也能顶掉旧值 | 复现 | 已修（A6）：行 6 / 行 8 都要求新值绑定证据，`T-C8` / `T-C19` 夹具改为带更正句 |
 
 ### 视角二：评测有效性、语料修订、结论是否过度声明
 
 | 编号 | 严重度 | 问题 | 主控复现 | 处置 |
 |---|---|---|---|---|
-| M1 | major | 参考集标注模式错标：语料内嵌 gold 被标成 `model-dual-blinded`（那是 goldset-v1 的模式） | 属实（沿用自 B7.6 的同类错误） | 已修：[BASELINE](BASELINE.md) 限定 3 与 §1、[06 §1](../../design/v2.0/06-annotation-spec.md)「语料内嵌 gold 的来源」；manifest 的 `annotationMode`——修订中（A7）；B7.6 报告勘误——修订中（A7） |
+| M1 | major | 参考集标注模式错标：语料内嵌 gold 被标成 `model-dual-blinded`（那是 goldset-v1 的模式） | 属实（沿用自 B7.6 的同类错误） | 已修：[BASELINE](BASELINE.md) 限定 3 与 §1、[06 §1](../../design/v2.0/06-annotation-spec.md)「语料内嵌 gold 的来源」；manifest 的 `annotationMode`——已修（A7）；B7.6 报告勘误——已修（A7，第 5 条） |
 | M2 | major | 语料修订后评分器识别不了「同名跨项目错记」（scope 正确但丢限定主语）；同名类 target 多指向助手消息；7/14 对同名 gold 的 `about` 相同 | 属实 | 声明：[04 §4 r3 注记](../../design/v2.0/04-scoring-and-splits.md)、[06 §1](../../design/v2.0/06-annotation-spec.md)「同名跨项目区分的边界」、[BASELINE §5](BASELINE.md) 第 8 条。不在本批次修评分器：需要版本化的语料修订（把 target 指向诱饵事件）或给评分器加限定主语核对，列为真抽取器评测的硬前置 |
 | M3 | major | 「complete 11→0 全是判据过严」归因不全：其中 3 条 gold 的引文不表达完成 | 复现 | 已修：[BASELINE](BASELINE.md) §2 表与 §5 第 7 条、[06 §1](../../design/v2.0/06-annotation-spec.md)；这 3 条的标注留待新参考集版本修正 |
 | M4 | major | `negated` 标志不一致只有定性声明，没有量化与后果 | 复现（31 true / 48 false） | 已修：[BASELINE §5](BASELINE.md) 第 6 条、[06 §1](../../design/v2.0/06-annotation-spec.md)；统一标志或改第 3 类机判列为真抽取器评测前置 |
-| m1 | minor | 对比表与旧报告勘误三处不准：cross-scope 实为 4 转 accept + 1 改判；B76 的「43（34+9）」拆分不对；计划 B7.6 行仍写 15.3% | 复现（r2 精确拆分 39 + 4） | 已修（BASELINE 对比表与计数说明）；B76 追加勘误与计划行——修订中（A7） |
-| m2 | minor | manifest 的 `frozenAt` 早于它所冻结的数字 | 属实 | 修订中（A7） |
+| m1 | minor | 对比表与旧报告勘误三处不准：cross-scope 实为 4 转 accept + 1 改判；B76 的「43（34+9）」拆分不对；计划 B7.6 行仍写 15.3% | 复现（r2 精确拆分 39 + 4） | 已修（BASELINE 对比表与计数说明）；B76 追加勘误与计划行——已修（A7：勘误第 6 条；计划 B7.6 行改为 21.5%） |
+| m2 | minor | manifest 的 `frozenAt` 早于它所冻结的数字 | 属实 | 已修（A7：取实跑回填时刻） |
 | m3 | minor | 时序表主行数字对不上任何留存产物；未提示 Node 22 与 Node 24 的环境差异 | 属实 | 已修：主行绑定到留存产物，补环境说明；`commit` p90 超 3 倍门限并按硬规则解释 |
-| m4 | minor | 修订工具三处不严谨：被触行格式被压紧未说明；不校验 `to` 是否等于绑定 scope；经符号链接路径调用时静默不执行且 exit 0（`corpus-validate` 同样） | 复现（经 `/tmp` 路径调用 exit 0 无输出） | 修订中（A7）：JSDoc 说明、落盘前校验、统一的 `isMain` 入口判断（10 个工具） |
-| m5 | minor | 新测试文件含 NUL 字节 | 同视角一 m4 | 修订中（A7） |
+| m4 | minor | 修订工具三处不严谨：被触行格式被压紧未说明；不校验 `to` 是否等于绑定 scope；经符号链接路径调用时静默不执行且 exit 0（`corpus-validate` 同样） | 复现（经 `/tmp` 路径调用 exit 0 无输出） | 已修（A7：p1a 的 9 个工具由 A7 替换；p1b 的 `reference-run.mjs` 由主控替换并加 R6-15，变异自检恢复旧判断 → R6-15 变红）：JSDoc 说明、落盘前校验、统一的 `isMain` 入口判断（10 个工具） |
+| m5 | minor | 新测试文件含 NUL 字节 | 同视角一 m4 | 已修（A7：改成转义写法，全仓扫描无 NUL 字节） |
 | m6 | minor | 模拟器策略版本串没有随 r3 升级 | 属实 | 已修（A6） |
-| m7 | minor | 陈旧陈述：p1a README 的测试数、p1b README 的「goldset」措辞、09 决策样例、重跑工具注释 | 属实 | 09 与注释——已修（A6）；两个 README——修订中（A7） |
+| m7 | minor | 陈旧陈述：p1a README 的测试数、p1b README 的「goldset」措辞、09 决策样例、重跑工具注释 | 属实 | 09 与注释——已修（A6）；两个 README——已修（A7） |
 | m8 | minor | 「无可记场景取家族主 scope」没有定义 | 属实（14 个家族无并列） | 已修：[06 §1](../../design/v2.0/06-annotation-spec.md) 写死规则 |
 | m9 | minor | 分组未按 04 §2（mixed 计入 zh / en）；未执行清单不全（行 6 / 7 / 8 与异议生成器 0 次触发；complete 的 assistant / tool 分支未覆盖） | 属实 | 已修：[BASELINE](BASELINE.md) §2 补 04 口径两行，§5 补第 2、3 条 |
 | m10 | minor | 分支夹带了与 #285 无关的 v1.4 测试改动 | 属实 | 声明：[BASELINE §5](BASELINE.md) 第 12 条（三条都只动 `tests/`） |
