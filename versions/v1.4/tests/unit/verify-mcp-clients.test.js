@@ -1,10 +1,12 @@
-// tests/unit/verify-mcp-clients.test.js — 接入自检脚本与注册脚本的带桩实跑（v1.4.4 B6）
+// tests/unit/verify-mcp-clients.test.js — 接入自检脚本与注册脚本的带桩实跑（v1.4.4 B6/B11）
 //
 // 在临时目录搭一个隔离的小仓库（wrapper/repo/configs + wrapper/scripts/sedimem-run.sh +
 // versions/CURRENT + 最小 server.js 桩），clients.json 由测试生成；用 spawnSync('/bin/bash', …)
 // 以隔离的 HOME / TMPDIR / PATH 跑：
-//   - versions/v1.4/configs/verify-mcp-clients.sh（9 个场景，见 docs/plans/v1.4.4-cli-compat.md 验收节）
-//   - versions/v1.4/configs/claude-mcp.sh 与 agy-mcp.sh（claude / agy 是记录参数的桩）
+//   - versions/v1.4/configs/verify-mcp-clients.sh（协议自检、--strict 语义、clients.json 损坏、
+//     stderr 临时文件失败、dsh 探测（dirs/macApp）、configGlobs 独立名字判定等场景）
+//   - versions/v1.4/configs/claude-mcp.sh 与 agy-mcp.sh（claude / agy 是记录参数的桩；
+//     含未知参数 fail-closed、--remove 不依赖 node、bash 3.2 UTF-8 全角标点）
 // 不读写真实的 ~/.memo，不调用真实的 claude / agy / codex。
 
 import { spawnSync } from 'node:child_process';
@@ -17,6 +19,12 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
+
+/** /bin/bash 是否 macOS 自带的 3.2（全角标点坑只发生在 3.2；不是 3.2 就显式跳过并写明原因）。 */
+const bash32Probe = spawnSync('/bin/bash', ['--version'], { encoding: 'utf8' });
+const skipBash32Reason = /version 3\.2\./.test(bash32Probe.stdout ?? '')
+  ? false
+  : `本机 /bin/bash 不是 3.2（${String(bash32Probe.stdout ?? bash32Probe.error ?? '').split('\n')[0] || '无法探测'}），bash 3.2 全角标点坑复现不了，用例跳过`;
 
 /** 最小 MCP server 桩：initialize 与 tools/list 各回一行固定 JSON（tools/list 含四个核心工具）。 */
 const SERVER_STUB = `#!/usr/bin/env node
@@ -280,21 +288,28 @@ test('未知参数 --strick → 退出 2', () => {
   }
 });
 
-test('dsh 探测：无 ~/.dsh 且无 App → 未安装；~/.dsh/cordis.patch.yml 含 memo → 已安装且已配置', () => {
-  // macApp 用沙箱内不存在的路径：探测逻辑不该依赖本机真实的 /Applications 状态
-  const dshClientFor = (fx) => ({
+/** dsh 客户端条目（detect/configGlobs 形态）：macApp 指沙箱内路径，探测不依赖本机真实 /Applications。 */
+function dshClientFor(fx) {
+  return {
     id: 'dsh', label: 'DSH', binary: ['dsh'], capture: true, configFile: 'dsh-cordis.patch.yml',
     configPath: 'stub://dsh', verifiedLevel: 'registered', listCommand: null,
     detect: { dirs: ['~/.dsh'], macApp: path.join(fx.fakeHome, 'Applications', 'Sandbox Harness.app') },
     configGlobs: ['~/.dsh/cordis.patch.yml', '~/.dsh/profiles/*/cordis.patch.yml'],
     configNeedle: 'memo',
-  });
+  };
+}
+
+function writeClientsJson(fx, clients) {
+  fs.writeFileSync(path.join(fx.vDir, 'configs', 'clients.json'), JSON.stringify({
+    version: 2, _comment: [], server: {}, clients,
+  }));
+}
+
+test('dsh 探测：无 ~/.dsh 且无 App → 未安装；~/.dsh/cordis.patch.yml 含 memo → 已安装且已配置', () => {
   // 情形 A：隔离 HOME 下没有 ~/.dsh、也没有那个 App → 未安装
   const fxA = makeFixture({ clients: [] });
   try {
-    fs.writeFileSync(path.join(fxA.vDir, 'configs', 'clients.json'), JSON.stringify({
-      version: 2, _comment: [], server: {}, clients: [dshClientFor(fxA)],
-    }));
+    writeClientsJson(fxA, [dshClientFor(fxA)]);
     const r = runVerify(fxA);
     assert.equal(r.status, 0, `exit=${r.status} stdout=${r.stdout}`);
     assert.match(r.stdout, /– 未安装/);
@@ -306,9 +321,7 @@ test('dsh 探测：无 ~/.dsh 且无 App → 未安装；~/.dsh/cordis.patch.yml
   try {
     fs.mkdirSync(path.join(fxB.fakeHome, '.dsh'), { recursive: true });
     fs.writeFileSync(path.join(fxB.fakeHome, '.dsh', 'cordis.patch.yml'), '- insert:\n    - serverName: memo\n');
-    fs.writeFileSync(path.join(fxB.vDir, 'configs', 'clients.json'), JSON.stringify({
-      version: 2, _comment: [], server: {}, clients: [dshClientFor(fxB)],
-    }));
+    writeClientsJson(fxB, [dshClientFor(fxB)]);
     const r = runVerify(fxB);
     assert.equal(r.status, 0, `exit=${r.status} stdout=${r.stdout}`);
     assert.match(r.stdout, /✅ 已配置/);
@@ -316,6 +329,199 @@ test('dsh 探测：无 ~/.dsh 且无 App → 未安装；~/.dsh/cordis.patch.yml
     assert.doesNotMatch(r.stdout, /– 未安装/);
   } finally {
     cleanupFixture(fxB);
+  }
+});
+
+test('dsh 探测：detect.macApp 存在（沙箱内假 App 目录）→ 视为已安装（B11 补 macApp 分支用例）', () => {
+  const fx = makeFixture({ clients: [] });
+  try {
+    // 只造 App 目录、不造 ~/.dsh：只有 macApp 探测能认定「已安装」
+    const appDir = path.join(fx.fakeHome, 'Applications', 'Sandbox Harness.app');
+    fs.mkdirSync(appDir, { recursive: true });
+    writeClientsJson(fx, [dshClientFor(fx)]);
+    const r = runVerify(fx);
+    assert.equal(r.status, 0, `exit=${r.status} stdout=${r.stdout}`);
+    assert.doesNotMatch(r.stdout, /– 未安装/, 'macApp 存在时不得报「未安装」');
+    assert.match(r.stdout, /已安装但未确认配置/, 'App 在而配置文件不在 → 已安装但未确认配置');
+  } finally {
+    cleanupFixture(fx);
+  }
+});
+
+test('configGlobs 否定分支：配置文件只有 memories / memo 只在注释里 → 不算已配置（B11 独立名字口径）', () => {
+  // 三种「看起来有 memo」但都不能算已配置的文件：memories、纯注释行、memo-mcp / mcp__memo__
+  const bodies = [
+    'serverName: memories\n',
+    '# 参考：memo server 的配置见 docs/06；工具名是 mcp__memo__memory_write\n',
+    'command: /srv/memo-mcp/run.sh\n',
+  ];
+  for (const [i, body] of bodies.entries()) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      fs.mkdirSync(path.join(fx.fakeHome, '.dsh'), { recursive: true });
+      fs.writeFileSync(path.join(fx.fakeHome, '.dsh', 'cordis.patch.yml'), body);
+      writeClientsJson(fx, [dshClientFor(fx)]);
+      const r = runVerify(fx);
+      assert.equal(r.status, 0, `case ${i}: exit=${r.status} stdout=${r.stdout}`);
+      assert.match(r.stdout, /已安装但未确认配置/, `case ${i} 应判「未确认配置」`);
+      assert.doesNotMatch(r.stdout, /✅ 已配置/, `case ${i} 不得判「已配置」`);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+  // 正向对照：非注释行出现独立名字 memo（serverName: memo）→ 已配置
+  const fx = makeFixture({ clients: [] });
+  try {
+    fs.mkdirSync(path.join(fx.fakeHome, '.dsh'), { recursive: true });
+    fs.writeFileSync(path.join(fx.fakeHome, '.dsh', 'cordis.patch.yml'), '# 注释里的 memo 不算\nserverName: memo\n');
+    writeClientsJson(fx, [dshClientFor(fx)]);
+    const r = runVerify(fx);
+    assert.match(r.stdout, /✅ 已配置/, `stdout=${r.stdout}`);
+  } finally {
+    cleanupFixture(fx);
+  }
+});
+
+test('clients.json 为空文件 / 缺 clients / clients 不是数组 / 空数组 → FAIL、退出 1（B11 补分支用例）', () => {
+  const payloads = [
+    ['', '空文件（JSON 解析失败）'],
+    ['{}', '缺 clients 键'],
+    ['{"clients": "nope"}', 'clients 不是数组'],
+    ['{"clients": []}', 'clients 是空数组'],
+  ];
+  for (const [payload, desc] of payloads) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      fs.writeFileSync(path.join(fx.vDir, 'configs', 'clients.json'), payload);
+      const r = runVerify(fx);
+      assert.equal(r.status, 1, `${desc}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.match(r.stdout, /FAIL/, `${desc} 应打印 FAIL`);
+      assert.doesNotMatch(r.stdout, /^PASS$/m, `${desc} 不得打印 PASS`);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+});
+
+test('ERRF 创建失败（预设 MEMO_HOME + TMPDIR 坏）→ 退出 1，不打印 PASS（B11 硬失败）', () => {
+  const fx = makeFixture({ clients: [] });
+  try {
+    writeClientsJson(fx, [{
+      id: 'stubok', label: 'Stub OK', binary: ['stubok'], capture: false,
+      configPath: 'stub://config', verifiedLevel: 'docs', listCommand: null,
+    }]);
+    writeExecutable(path.join(fx.stubDir, 'stubok'), '#!/bin/sh\nexit 0\n');
+    // MEMO_HOME 预设为已存在目录（跳过第一个 mktemp），TMPDIR 指向不存在的目录 → ERRF 的 mktemp 失败
+    const r = runVerify(fx, [], { MEMO_HOME: fx.fakeTmp, TMPDIR: path.join(fx.fakeHome, 'no-such-tmp') });
+    assert.equal(r.status, 1, `exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.match(r.stderr, /无法创建临时 stderr 文件/);
+    assert.doesNotMatch(r.stdout, /^PASS$/m);
+  } finally {
+    cleanupFixture(fx);
+  }
+});
+
+// ── 注册脚本 fail-closed / --remove 不依赖 node（B11） ───────────────
+
+test('claude-mcp.sh / agy-mcp.sh 未知参数 → 打印用法、退出 2，桩零调用（不注册）', () => {
+  for (const script of ['claude-mcp.sh', 'agy-mcp.sh']) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      fs.rmSync(fx.stubLog, { force: true });
+      const r = runRegistrar(fx, script, ['--bogus']);
+      assert.equal(r.status, 2, `${script}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.match(r.stdout + r.stderr, /用法/);
+      assert.equal(fs.existsSync(fx.stubLog), false, `${script}: 未知参数不得调用 claude/agy 桩`);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+});
+
+test('claude-mcp.sh --help / agy-mcp.sh --help → 打印用法、退出 0，桩零调用', () => {
+  for (const script of ['claude-mcp.sh', 'agy-mcp.sh']) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      fs.rmSync(fx.stubLog, { force: true });
+      const r = runRegistrar(fx, script, ['--help']);
+      assert.equal(r.status, 0, `${script}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.match(r.stdout, /用法/);
+      assert.equal(fs.existsSync(fx.stubLog), false);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+});
+
+test('--remove 在无 node、无入口脚本的环境也能执行（只调 claude/agy mcp remove memo）', () => {
+  for (const script of ['claude-mcp.sh', 'agy-mcp.sh']) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      // 拆掉入口脚本：--remove 不得因缺 node / 缺 runner 而失败
+      fs.rmSync(path.join(fx.top, 'scripts', 'sedimem-run.sh'), { force: true });
+      fs.rmSync(fx.stubLog, { force: true });
+      const env = baseEnv(fx);
+      delete env.MEMO_NODE; // PATH 里也没有 node（stubDir:/usr/bin:/bin 均无）
+      const r = spawnSync('/bin/bash', [path.join(fx.vDir, 'configs', script), '--remove'], {
+        encoding: 'utf8', timeout: 60_000, env,
+      });
+      assert.equal(r.status, 0, `${script}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.deepEqual(readStubLog(fx), ['mcp', 'remove', 'memo']);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+});
+
+test('bash 3.2 + UTF-8 locale：注册脚本与 --bogus 全程不报 unbound variable（全角标点坑）', { skip: skipBash32Reason }, (t) => {
+  // macOS 自带 /bin/bash 3.2 在 UTF-8 locale 下，「$var（」会把全角字符并进变量名报
+  // unbound variable——脚本里所有「变量后紧跟全角标点」的位置必须用 ${VAR} 写法。
+  // 实跑覆盖注册路径（echo 文案里的全角标点最多）；非 3.2 的 /bin/bash 显式跳过。
+  const utf8 = { LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' };
+  for (const script of ['claude-mcp.sh', 'agy-mcp.sh']) {
+    const fx = makeFixture({ clients: [] });
+    try {
+      // 注册路径（默认模式，走完 node/runner 校验与 echo 文案）
+      fs.rmSync(fx.stubLog, { force: true });
+      let r = spawnSync('/bin/bash', [path.join(fx.vDir, 'configs', script)], {
+        encoding: 'utf8', timeout: 60_000, env: baseEnv(fx, utf8),
+      });
+      assert.equal(r.status, 0, `${script}: exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.doesNotMatch(r.stdout + r.stderr, /unbound variable/, `${script} 在 bash 3.2 + UTF-8 下不得报 unbound variable`);
+      // fail-closed 路径（--bogus）
+      fs.rmSync(fx.stubLog, { force: true });
+      r = spawnSync('/bin/bash', [path.join(fx.vDir, 'configs', script), '--bogus'], {
+        encoding: 'utf8', timeout: 60_000, env: baseEnv(fx, utf8),
+      });
+      assert.equal(r.status, 2);
+      assert.doesNotMatch(r.stdout + r.stderr, /unbound variable/);
+      assert.equal(fs.existsSync(fx.stubLog), false);
+    } finally {
+      cleanupFixture(fx);
+    }
+  }
+  // verify-mcp-clients.sh 的用法路径同样过一遍（它的输出文案里全角标点最密集）
+  const fx = makeFixture({ clients: [] });
+  try {
+    const r = spawnSync('/bin/bash', [path.join(fx.vDir, 'configs', 'verify-mcp-clients.sh'), '--bogus'], {
+      encoding: 'utf8', timeout: 60_000, env: baseEnv(fx, utf8),
+    });
+    assert.equal(r.status, 2, `exit=${r.status} stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.doesNotMatch(r.stdout + r.stderr, /unbound variable/);
+  } finally {
+    cleanupFixture(fx);
+  }
+});
+
+test('静态断言：configs 脚本里没有「$变量 后紧跟非 ASCII 字符」的写法（bash 3.2 全角坑）', () => {
+  for (const f of ['claude-mcp.sh', 'agy-mcp.sh', 'verify-mcp-clients.sh', 'verify-three-clients.sh']) {
+    const text = fs.readFileSync(path.join(repoRoot, 'versions', 'v1.4', 'configs', f), 'utf8');
+    for (const m of text.matchAll(/\$[A-Za-z_][A-Za-z0-9_]*/g)) {
+      const next = text[m.index + m[0].length];
+      if (next !== undefined && next.charCodeAt(0) > 127) {
+        assert.fail(`${f}: 「${m[0]}」后紧跟非 ASCII 字符「${next}」——bash 3.2 UTF-8 下会把全角字符并进变量名（改用 \${${m[0].slice(1)}}）`);
+      }
+    }
   }
 });
 

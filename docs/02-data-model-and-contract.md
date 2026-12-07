@@ -1136,10 +1136,24 @@ v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部�
 // src/session/harnesses.js（宿主注册表，叶子模块——不得 import 同目录其它模块）
 export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root()——新宿主只在这里加一项
 export const SOURCE_KINDS;     // 全部合法来源 kind（由 HARNESSES 派生，冻结）
-export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：多个宿主同时命中、
-                               // 无法判定最内层时返回；调用方见到它必须 fail-closed（不登记、不按 env/cwd 捕获）
-export function detectHarnessEnv(env) // -> {kind, sessionId|null}|null：最内层宿主优先（带 envMark 的宿主，
-                                      // 如 CLAUDECODE）；多个宿主同时命中返回 {kind: AMBIGUOUS_HARNESS}
+export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：多个宿主同时命中且
+                               // 祖先链消不了歧时返回；调用方见到它必须 fail-closed（不登记、不按 env/cwd 捕获）
+export function detectHarnessEnv(env, { ancestry } = {}) // -> {kind, sessionId|null}|null。env 只命中一个宿主时
+                                      // 照常返回（envMark 命中且无会话 id → {kind, sessionId: null}）。
+                                      // 多个宿主命中（嵌套宿主正反两个方向的 env 签名相同，如
+                                      // {CLAUDECODE, CLAUDE_CODE_SESSION_ID, DSH_SESSION_ID}）→ 用 ancestry
+                                      // （从近到远的祖先进程命令行数组；未传由 hostAncestry() 惰性计算）消歧：
+                                      // 只认祖先进程的可执行名与命令串里的裸宿主名，最近的命中宿主胜出，
+                                      // 返回该宿主 {kind, sessionId}；找不到命中宿主 → {kind: AMBIGUOUS_HARNESS}
+                                      // （fail-closed）。env 值空白串或 0/false/no/off 视为未设置（B10）
+export function hostAncestry()        // 本进程祖先链命令行（从近到远的字符串数组，B10）：ps -axo 一次取全表后
+                                      // 沿 ppid 向上，最多 12 层、到 ppid 0/1 为止；结果模块级缓存；
+                                      // ps 不存在或失败 → []（二义消不了歧 → fail-closed）
+export function harnessMatchesProcess(harness, line) // 一条祖先进程命令行是否属于某宿主（B10）：首 token 的
+                                      // 可执行名（首 token 是 node/sh/env 等解释器包装时再加第二个 token）
+                                      // 或前 6 个 token 里不含 / 的裸宿主名与注册项 exeNames 完全相等；
+                                      // 路径片段（.claude/shell-snapshots/…）与带前后缀的名字不算；
+                                      // DSH 桌面版 App 路径（DeepSeek Harness.app）单独认
 export function harnessByKind(kind)   // -> 注册项|null（未知 kind 返回 null）
 
 // src/session/transcript-claude.js（Claude Code 转录）
@@ -1152,10 +1166,12 @@ export function claudeRecordToTurn(rec) // 单条 JSONL 记录 → {role,text,ts
                                         // （system-reminder / 命令回显 / 任务通知 / isCompactSummary）
 export function findClaudeTranscriptById(projectsRoot, sessionId) // 按会话 uuid 定位 <uuid>.jsonl
 export function findLatestClaudeTranscript({projectsRoot, cwd, lookbackDays, now}) // 该 cwd 最近活跃转录；
-                                        // slug>200（宿主目录名带哈希后缀）或目录不存在时扫描各项目目录按首行 cwd 匹配
+                                        // slug>200（宿主目录名带哈希后缀）或目录不存在时扫描各项目目录，按转录
+                                        // 头部第一条带 cwd 的记录匹配（B10：首行常是无 cwd 的 summary 行）
 export function readClaudeSession({projectsRoot, file, sessionId, cwd}) // -> {turns, file, sessionId, events,
                                         // badLines, generation}；显式 sessionId 找不到即抛 E_TRANSCRIPT_UNAVAILABLE
-                                        // （不退「同 cwd 最新」）；generation=首条带 uuid 记录的 uuid（转录代际锚）
+                                        // （不退「同 cwd 最新」）；generation=首条 type 为 user/assistant 且带 uuid
+                                        // 记录的 uuid（退回首条带 uuid 的记录，再没有取首行 sha256）——转录代际锚（B10 取法）
 
 // src/session/transcript-agy.js（Antigravity CLI 转录，实验性——格式逆向自单机 agy 1.5.23，样本有限）
 export function decodeProtobuf(buf)   // 最小 protobuf 解码（BigInt varint；未知字段跳过；越界/超 10 字节 E_AGY_FORMAT_UNSUPPORTED）
@@ -1164,8 +1180,11 @@ export function agyStepToTurn({stepType, payload, idx, status}) // steps.step_pa
                                         //   传 idx（主键）时 turn.seq = idx+1——序号可能有洞）
 export function readAgyConversation({file}) // SQLite 会话库 → {turns, events, skippedSteps, badPayloads,
                                         // incompleteSteps, systemSteps, unknownTypes, file, sessionId}；
-                                        // 只读打开（会在 agy 目录留 -wal/-shm）；events>0 但零正文且无已知跳过类
-                                        // 时抛 E_AGY_FORMAT_UNSUPPORTED（fail-loud）
+                                        // 只读打开（会在 agy 目录留 -wal/-shm）。E_AGY_FORMAT_UNSUPPORTED（fail-loud）
+                                        // 的触发条件：缺 steps 表或 step_payload 列、查询失败、status / 来源枚举
+                                        // 取值越界（status 列或载荷 f4 不在 0–11、来源 f5.f3 不在 0–5——B10）、
+                                        // 已知正文步（类型 14/15、状态完成、来源非系统）解不出任何正文；
+                                        // 单条载荷解不开只计 badPayloads 跳过该步、不抛（B10 如实口径）
 export function findAgyConversationById(conversationsRoot, sessionId) // 按 <id>.db 直查；id 必须 uuid 形态，
                                         // 否则返回 null（防越出根）
 export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, lookbackDays, now})
@@ -1202,6 +1221,30 @@ export function anchorStillValid(anchor, {generation, turns})
 export function staleSegmentIds({memoHome, taskId, anchorPath, anchorGeneration?, anchorTurns?})
                                        // 锚在该 path 上、已失效的段 id 列表（与 coveredSeqs 同一条有效性规则）。
                                        // appendSegment 的同名可选参数放行与失效旧段的重叠（转录改写后新内容从头计数）。
+```
+
+v1.4.4 B10 的行为变更（契约口径；实现见各模块顶部注释）：
+
+```js
+// src/mcp/session-tools.js
+memory_session_close 的收官捕获改用 detectHarnessEnv(process.env)（含祖先链消歧）：
+env 二义 → autoCapture 返回 {ran:false, reason:'ambiguous-harness'}，不捕获；无歧义 → 取该宿主
+sessionEnv 的会话 id（可为 undefined → 无 id 路径受 cwd 兜底时限约束，绑定的会话不受影响）。
+不再只认 DSH_SESSION_ID。
+
+// src/session/capture.js
+export async function captureTask({...}) // 返回值新增（B10）：
+                                       //   staleTombstoneErrors: Array<{id, message}> —— 失效段打墓碑失败清单
+                                       //   （仅 Claude 分支；全部新段追加成功之后打，reason 'transcript-rewritten'，
+                                       //    单个失败不抛、不阻塞新段返回）；
+                                       //   sourceStats?: {incompleteSteps, systemSteps, unknownTypes, badPayloads}
+                                       //   —— 仅 agy 且 created:0 时带回，让调用方看得见「为什么零段」。
+
+// src/session/auto-capture.js
+maybeAutoCapture：没有任何会话 id（显式 / 宿主 env / 绑定 id 都没有）而按 cwd 兜底解析到转录时，
+probe.mtimeMs 必须落在 [now − cwdFallbackMaxAgeMs, now + 3600000] 之内，否则返回
+{ran:false, reason:'cwd-fallback-stale'}——周期扫描与收官捕获（captureOnClose）一视同仁；
+按 id 定位的路径不受限。postToolAutoCapture 的 cwd 兜底 probe 同样加 now + 1h 未来上界。
 ```
 
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）

@@ -169,7 +169,7 @@ memo session sweep      # 扫 14 天僵尸库
 注册在发新版后仍跑冻结代码），指向同一个 `MEMO_HOME`。常驻进程（DSH）记得先 `memory_scope` 对齐分库。
 
 ```yaml
-# DSH：~/.dsh/profiles/<profile>/cordis.patch.yml
+# DSH：~/.dsh/profiles/<profile>/cordis.patch.yml（DSH 的 YAML 支持 !!js 求值，与仓内模板同款写法）
 - insert:
     - id: memory-sedimem
       name: '@deepseek-ai/dsh-mcp-client'
@@ -178,23 +178,25 @@ memo session sweep      # 扫 14 天僵尸库
         transport: stdio
         command: /bin/sh
         args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
-        env: { MEMO_HOME: '$HOME/.memo', MEMO_NODE: '<node 绝对路径>' }
+        env:
+          MEMO_HOME: !!js process.env.HOME + '/.memo'
+          MEMO_NODE: !!js process.execPath
 ```
 
 ```toml
-# Codex CLI：~/.codex/config.toml
+# Codex CLI：~/.codex/config.toml（TOML 不展开 $VAR 与 ~，MEMO_HOME 必须写字面绝对路径）
 [mcp_servers.memo]
 command = "/bin/sh"
 args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
-MEMO_HOME = "$HOME/.memo"
+MEMO_HOME = "/abs/path/to/.memo"
 MEMO_NODE = "<node 绝对路径>"
 ```
 
 ```bash
 # Claude Code（经仓库根入口脚本注册，跟随 versions/CURRENT——写死版本目录的注册在发新版后仍跑冻结代码）
-claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
+claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE="$(command -v node)" -- \
   /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp
 #   需要在本机开启 LLM 时，注册时追加环境变量（仓库默认 provider=none，默认不出站；不要改仓库 policy.json）：
 #   -e MEMO_LLM_PROVIDER=openai-compatible -e MEMO_LLM_BASE_URL=… -e MEMO_LLM_MODEL=…
@@ -294,7 +296,7 @@ registered / manual / help-only / docs）。
 
 ![五层门禁：质量 → 安全 → 覆盖率 → docs-drift → pages-verify](docs/shots/diagrams/gates.png)
 
-本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 970 tests 与 eval I1–I56。
+本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 1003 tests 与 eval I1–I56。
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -320,7 +322,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | 自动捕获周期扫描：open 任务每 60s 检查，30k 上下文自动落段（不依赖 memory 工具调用） | ✅ 已发布 |
 | **v1.4.2** | 任务库多会话关联：自动登记全部开发会话，watcher 逐会话捕获，不再手动 bind | ✅ 已发布 |
 | **v1.4.3** | Codex 会话捕获：`--codex` 手工导入 + 按 id/cwd 自动登记，段标 `source.kind=codex` | ✅ 已发布 |
-| **v1.4.4** | 多 CLI 兼容——Claude Code / Antigravity 会话捕获 + 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） |
+| **v1.4.4** | 多 CLI 兼容——Claude Code 会话捕获 + Antigravity 会话捕获（实验性支持）+ 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） |
 | v1.3.1 | 任务库术语与入口修复：MCP 统一「任务库=临时记忆库」、`memory_write` 支持 `scope`、`memory_scope` 补 session 示例 | ✅ 已发布 |
 | v1.3.0 | P0a 地基：CI 跑 CURRENT、覆盖率/Windows 冒烟去硬编码、engines 22.15、文档与门禁对齐 | ✅ 已发布 |
 | v1.2.2 | 文档同步门禁 Q16 + README/项目站补「任务账本」章节与 CLI 速查 | ✅ 已发布 |
@@ -335,7 +337,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | v1.0.0 | 14 模块重构 + LLM 总结层 + 九页重做 | ✅ 已交付 |
 | 更早（v0.1–v0.6） | 核心层、语义道、pages-verify 等 | 🔒 冻结 |
 
-`X.Y` 换目录、`X.Y.Z` 同目录补丁；指针在 `versions/CURRENT`（当前 v1.3）。
+`X.Y` 换目录、`X.Y.Z` 同目录补丁；指针在 `versions/CURRENT`（当前 v1.4）。
 
 ## FAQ
 

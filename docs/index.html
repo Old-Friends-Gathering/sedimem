@@ -113,7 +113,7 @@ footer a:hover{text-decoration:underline}
   <h1>sedimem<span class="dot">.</span></h1>
   <p class="subtitle">本地优先的个人 AI 记忆系统：真相层只追加，其余全部可重建。</p>
   <div class="pills">
-    <span class="pill"><b>970</b>tests</span>
+    <span class="pill"><b>1003</b>tests</span>
     <span class="pill"><b>0</b>运行时依赖</span>
     <span class="pill"><b>14</b>模块</span>
     <span class="pill"><b>v1.4.4</b>当前版本</span>
@@ -213,7 +213,7 @@ footer a:hover{text-decoration:underline}
     <img src="shots/diagrams/gates.png" alt="五层门禁"
          width="3200" height="1120" loading="lazy"
          style="aspect-ratio:3200/1120">
-    <figcaption>质量 15 + 安全 9 + 覆盖率 + docs-drift + pages-verify；970 tests、eval I1–I56。</figcaption>
+    <figcaption>质量 15 + 安全 9 + 覆盖率 + docs-drift + pages-verify；1003 tests、eval I1–I56。</figcaption>
   </figure>
 </section>
 
@@ -241,7 +241,7 @@ footer a:hover{text-decoration:underline}
 <section>
   <h2>多端接入</h2>
   <p class="cap">任何 stdio MCP 客户端共用同一 stdio MCP（10 个 memory_* + 7 个 memory_session_*，tools/list 实返 17）与同一 <code>MEMO_HOME</code>；会话自动入账：DSH / Codex / Claude Code 三家已实测，Antigravity 为实验性支持（格式逆向自单机 agy 1.5.23、样本有限，ANTIGRAVITY_CONVERSATION_ID 未端到端实测，格式变化显式报错不静默，1.5.25 未验证），接入方式见 <code>versions/v1.4/configs/clients.json</code>。</p>
-<pre><code># DSH：~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml
+<pre><code># DSH：~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml（DSH 的 YAML 支持 !!js 求值，与仓内模板同款）
 - insert:
     - id: memory-sedimem
       name: '@deepseek-ai/dsh-mcp-client'
@@ -250,15 +250,17 @@ footer a:hover{text-decoration:underline}
         transport: stdio
         command: /bin/sh
         args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
-        env: { MEMO_HOME: '$HOME/.memo', MEMO_NODE: '/opt/homebrew/bin/node' }
+        env:
+          MEMO_HOME: !!js process.env.HOME + '/.memo'
+          MEMO_NODE: !!js process.execPath
         toolCallTimeoutMs: 15000</code></pre>
-<pre><code># Codex CLI：~/.codex/config.toml
+<pre><code># Codex CLI：~/.codex/config.toml（TOML 不展开 $VAR 与 ~，MEMO_HOME 必须写字面绝对路径）
 [mcp_servers.memo]
 command = "/bin/sh"
 args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
-MEMO_HOME = "$HOME/.memo"
+MEMO_HOME = "/abs/path/to/.memo"
 MEMO_NODE = "/opt/homebrew/bin/node"</code></pre>
 <pre><code># Claude Code
 claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/homebrew/bin/node -- \
@@ -291,7 +293,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.1</b> 自动捕获周期扫描：60s 检查 open 任务，30k 上下文自动落段</li>
   <li><b>v1.4.2</b> 任务库多会话关联：自动登记全部开发会话，逐会话捕获</li>
   <li><b>v1.4.3</b> Codex 会话捕获：<code>--codex</code> 导入 + 自动登记 Codex 会话</li>
-  <li><b>v1.4.4</b> 多 CLI 兼容：Claude Code / Antigravity 会话捕获 + 任意 stdio MCP 客户端接入模板与自检（进行中：本地分支，待评审）</li>
+  <li><b>v1.4.4</b> 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（实验性支持）+ 任意 stdio MCP 客户端接入模板与自检（进行中：本地分支，待评审）</li>
 </ol>
 <p class="cap">规则：<code>X.Y</code> 换目录（当前 <code>versions/v1.4</code>），<code>X.Y.Z</code> 同目录补丁；当前版本 <b>v1.4.4</b>。</p>
 </section>

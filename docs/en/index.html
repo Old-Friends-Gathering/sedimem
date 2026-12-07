@@ -113,7 +113,7 @@ footer a:hover{text-decoration:underline}
   <h1>sedimem<span class="dot">.</span></h1>
   <p class="subtitle">Local-first personal AI memory: an append-only truth layer; everything else is rebuildable.</p>
   <div class="pills">
-    <span class="pill"><b>970</b>tests</span>
+    <span class="pill"><b>1003</b>tests</span>
     <span class="pill"><b>0</b>runtime deps</span>
     <span class="pill"><b>12</b>modules</span>
     <span class="pill"><b>v1.4.4</b>current</span>
@@ -213,7 +213,7 @@ footer a:hover{text-decoration:underline}
     <img src="../shots/diagrams/gates-en.png" alt="Five-layer quality gates"
          width="3200" height="1120" loading="lazy"
          style="aspect-ratio:3200/1120">
-    <figcaption>Quality 15 + security 9 + coverage + docs-drift + pages-verify; 970 tests, eval I1–I56.</figcaption>
+    <figcaption>Quality 15 + security 9 + coverage + docs-drift + pages-verify; 1003 tests, eval I1–I56.</figcaption>
   </figure>
 </section>
 
@@ -241,7 +241,7 @@ footer a:hover{text-decoration:underline}
 <section>
   <h2>Many Clients</h2>
   <p class="cap">Every stdio MCP client shares one stdio MCP (10 memory_* + 7 memory_session_* tools; tools/list returns 17) and one <code>MEMO_HOME</code>; session capture is tested on DSH / Codex / Claude Code, while Antigravity is experimental (format reverse-engineered from a single agy 1.5.23 install, limited sample; ANTIGRAVITY_CONVERSATION_ID never end-to-end tested; format changes fail loudly; 1.5.25 unverified). Recipes live in <code>versions/v1.4/configs/clients.json</code>.</p>
-<pre><code># DSH: ~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml
+<pre><code># DSH: ~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml (DSH's YAML supports !!js evaluation, same as the in-repo template)
 - insert:
     - id: memory-sedimem
       name: '@deepseek-ai/dsh-mcp-client'
@@ -250,15 +250,17 @@ footer a:hover{text-decoration:underline}
         transport: stdio
         command: /bin/sh
         args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
-        env: { MEMO_HOME: '$HOME/.memo', MEMO_NODE: '/opt/homebrew/bin/node' }
+        env:
+          MEMO_HOME: !!js process.env.HOME + '/.memo'
+          MEMO_NODE: !!js process.execPath
         toolCallTimeoutMs: 15000</code></pre>
-<pre><code># Codex CLI: ~/.codex/config.toml
+<pre><code># Codex CLI: ~/.codex/config.toml (TOML does not expand $VAR or ~; MEMO_HOME must be a literal absolute path)
 [mcp_servers.memo]
 command = "/bin/sh"
 args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
-MEMO_HOME = "$HOME/.memo"
+MEMO_HOME = "/abs/path/to/.memo"
 MEMO_NODE = "/opt/homebrew/bin/node"</code></pre>
 <pre><code># Claude Code
 claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/homebrew/bin/node -- \
@@ -291,7 +293,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.1</b> Periodic auto-capture: 60s scan of open tasks; 30k context segments</li>
   <li><b>v1.4.2</b> Multi-session task stores: auto-register every developing session, per-session capture</li>
   <li><b>v1.4.3</b> Codex session capture: <code>--codex</code> import + auto-registration by id/cwd</li>
-  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code / Antigravity capture + onboarding templates and self-check for any stdio MCP client (in progress: local branch, under review)</li>
+  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code capture + Antigravity capture (<b>experimental</b>) + onboarding templates and self-check for any stdio MCP client (in progress: local branch, under review)</li>
 </ol>
 <p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.4</b>.</p>
 </section>

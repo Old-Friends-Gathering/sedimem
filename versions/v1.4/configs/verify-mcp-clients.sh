@@ -12,6 +12,10 @@
 # 包括三种形态：列表命令里看不到本 server（未配置）、列表命令本身出错（无法确认）、
 # 已安装但没有 listCommand 可自动确认（如 cursor-agent）。
 #
+# 「已配置」的判定口径（listCommand 与 configGlobs 两个分支同一条）：memo / configNeedle 作
+# 「独立名字」出现——前后都不是 [A-Za-z0-9_./-]；configGlobs 分支还要求出现在**非注释行**
+# （模板文件自带的说明注释不应让体检误报「已配置」）。
+#
 # 两点如实说明（本脚本自身的边界）：
 #   - 防挂死包装依赖 timeout / coreutils 的 gtimeout；本机两者都没有时该包装不生效
 #     （列表命令以 </dev/null 执行，误进交互界面时会立刻 EOF 退出而不是挂住）。
@@ -26,14 +30,14 @@
 #   bash configs/verify-mcp-clients.sh --strict   # 「已安装但未确认配置」非零退出
 #   bash configs/verify-mcp-clients.sh --help     # 本说明
 #
-# 需要：Node ≥ 22（NODE 环境变量可显式指定）。
+# 需要：Node ≥ 22.15（与 package.json 的 engines 一致；NODE 环境变量可显式指定）。
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"   # versions/vX.Y
 SERVER="$HERE/src/mcp/server.js"
 CLIENTS_JSON="$(cd "$(dirname "$0")" && pwd)/clients.json"
 NODE=${NODE:-$(command -v node || true)}
-[ -x "${NODE:-}" ] || { echo "找不到 node（需 ≥22）；可用 NODE=/abs/path/to/node 显式指定" >&2; exit 1; }
+[ -x "${NODE:-}" ] || { echo "找不到 node（需 ≥22.15）；可用 NODE=/abs/path/to/node 显式指定" >&2; exit 1; }
 [ -f "${SERVER}" ] || { echo "找不到 ${SERVER}（请在版本目录完整检出后运行）" >&2; exit 1; }
 [ -f "${CLIENTS_JSON}" ] || { echo "找不到 ${CLIENTS_JSON}" >&2; exit 1; }
 
@@ -65,6 +69,12 @@ fi
 }
 export MEMO_HOME
 ERRF="$(mktemp "${TMPDIR:-/tmp}/memo-verify-stderr-XXXXXX")" || ERRF=""
+[ -n "${ERRF:-}" ] || {
+  # 预设了 MEMO_HOME 且 TMPDIR 坏时，上面的 mktemp 会失败——不硬失败就会在列表命令
+  # 出错时把 stderr 丢成一行「No such file or directory」还照样 PASS（fail-closed）
+  echo "无法创建临时 stderr 文件（TMPDIR=${TMPDIR:-/tmp} 不可用？），拒绝继续" >&2
+  exit 1
+}
 cleanup() {
   [ "${CLEANUP_HOME:-0}" = "1" ] && rm -rf "$MEMO_HOME"
   [ -n "${ERRF:-}" ] && rm -f "$ERRF"
@@ -163,18 +173,23 @@ while IFS=$'\x1f' read -r id label bins listcmd configpath note vlevel detectdir
     echo "- ${label}（${bins}）  – 未安装 [${vlevel:-unknown}]"
     continue
   fi
-  # 配置判定：带 configGlobs/configNeedle 的客户端逐文件 grep（任一文件含 needle 即已配置）；
+  # 配置判定：带 configGlobs/configNeedle 的客户端逐文件检查——needle 作「独立名字」出现在
+  # **非注释行**才算已配置（与 listCommand 同一口径：`serverName: memories`、`memo-mcp`、
+  # `mcp__memo__`、注释行里的 memo 都不算；模板文件自带的说明注释不应让体检误报「已配置」）；
   # 其余跑 listCommand，按「独立名字 memo」匹配输出（memories、/srv/memoized/ 不算）。
   if [ -n "$configglobs" ]; then
     needle="${needle:-memo}"
     configured=""
+    # needle 进 ERE 前先转义元字符（needle 按字面量对待）
+    nre="(^|[^A-Za-z0-9_./-])$(printf '%s' "$needle" | sed 's/[][\/.|$(){}?+*^]/\\&/g')([^A-Za-z0-9_./-]|$)"
     IFS=$'\x1e' read -ra globs <<< "$configglobs"
     for g in ${globs[@]+"${globs[@]}"}; do
       p="$(expand_tilde "$g")"
       # shellcheck disable=SC2086  # 故意不带引号：让 glob 展开（无匹配时保持字面量，-f 兜底跳过）
       for f in $p; do
         [ -f "$f" ] || continue
-        if grep -q "$needle" "$f" 2>/dev/null; then configured="yes"; break 2; fi
+        # 先滤掉整行注释再按独立名字匹配
+        if grep -v '^[[:space:]]*#' "$f" 2>/dev/null | grep -Eq "$nre"; then configured="yes"; break 2; fi
       done
     done
     if [ "$configured" = "yes" ]; then

@@ -780,7 +780,7 @@ memo session start "加语义检索"            # 建任务库（已有则复用
 memo session capture                       # 规则抽取（零 token）；--llm 走模型，失败自动回落
 memo session capture --codex <rollout.jsonl>  # 从 Codex 会话导入（v1.4.3）；--session-id <id> 可按 id 找
 memo session capture --claude <transcript.jsonl>  # 从 Claude Code 会话导入（v1.4.4）
-memo session capture --agy <conversation.db>      # 从 Antigravity CLI 会话导入（v1.4.4）
+memo session capture --agy <conversation.db>      # 从 Antigravity CLI 会话导入（v1.4.4，实验性支持）
 memo session segments                      # 看段：区间 / 模式 / 是否隔离 / 摘要
 memo session brief                         # 生成简报（pack schema 子集，默认 ≤4000 字）
 memo session expand --segment <segId>      # 按 anchor 还原该段原文（按段 source.kind 选读取器；
@@ -805,18 +805,27 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   （精确，推荐——agent shell 里有 `$DSH_SESSION_ID`，宿主 spawn 的 server 进程没有）→
   ② 宿主会话环境变量（`DSH_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`，
   按宿主注册表 `detectHarnessEnv` 判定）→ ③ 进程 cwd 折算 slug 目录下最新转录（兜底）。
-  v1.4.4（B7）起对来源解析加了四条行为约束：
-  1. **宿主判定最内层优先**：进程 env 里带宿主标记（`CLAUDECODE`）的宿主视为最内层；嵌套宿主
-     （外层 DSH 的 `DSH_SESSION_ID` 经 shell 继承进来）不会把外层会话的转录灌进内层账本。
-     多个宿主同时命中、无法判定时返回 `ambiguous-harness`：**不登记、不捕获**（fail-closed）。
-  2. **无会话 id 时的 cwd 兜底只做「一次性、最近」**：候选转录的 mtime 必须在
-     `session.ledger.autoCapture.cwdFallbackMaxAgeMs`（默认 90000，即 90 秒）之内；猜出来的会话 id
-     **不写进** `hostSessionIds`，watcher 不会按它续捕。
+  v1.4.4（B7，B10 第二轮修订）起对来源解析加了四条行为约束：
+  1. **宿主判定：env 二义时沿进程祖先链消歧，消不了就 fail-closed**。嵌套宿主两个方向的 env 签名
+     完全相同（外层 DSH → 内层 Claude，或外层 Claude 的 Bash 里跑内层 DSH，env 里都是
+     `CLAUDECODE` + `CLAUDE_CODE_SESSION_ID` + `DSH_SESSION_ID`），只靠 env 分不出方向。多个宿主同时命中时
+     沿进程祖先链消歧（`hostAncestry()`：从本进程沿 ppid 向上，最多 12 层）：只认祖先进程的**可执行名**
+     与命令串里的裸宿主名（`dsh / claude / codex / agy / antigravity`，以及 DSH 桌面版的 App 路径），
+     最近的命中宿主胜出；包装进程的命令行里带宿主名**路径片段**（如 `.claude/shell-snapshots/…`）
+     不会被误认。找不到任何命中宿主的祖先 → 返回 `ambiguous-harness`：**不登记、不捕获**（fail-closed）。
+     已知局限：祖先链里没有内层宿主进程（宿主经别的名字启动等）时消不了歧，同样 fail-closed。
+  2. **cwd 兜底只做「一次性、最近」，且管全部没有会话 id 的路径**：候选转录的 mtime 必须落在
+     `[now − cwdFallbackMaxAgeMs, now + 1 小时]` 之内（`session.ledger.autoCapture.cwdFallbackMaxAgeMs`
+     默认 90000，即 90 秒；上界防时钟回拨 / 未来 mtime 被当「新鲜」）。挂车捕获、周期扫描、收官捕获
+     一视同仁；按 id（显式参数 / 宿主 env / 绑定）定位的路径**不受**此时限（绑定的会话停笔几小时后
+     再关库，收官捕获照常工作）。猜出来的会话 id **不写进** `hostSessionIds`，watcher 不会按它续捕。
   3. **查哪家**：已知宿主（有宿主标记、没有会话 id）只查该宿主自己的转录；没有任何宿主标记的进程
      （DSH 宿主 spawn 的 server 进程就是这种形态）按 Codex → Claude → Antigravity → DSH cwd slug
-     的顺序解析，四家都找不到就不捕获。
-  4. ③ 这一级（DSH cwd slug）仍然保留，但同受上面两道限制；`memory_session_close` 的收官捕获与
-     CLI 手工 `capture` 走的 cwd slug 路径**不受** 90 秒时限约束。
+     的顺序解析，四家都找不到就不捕获。env 值为空白串或 `0 / false / no / off` 视为未设置
+     （B10：防止继承来的关闭值把宿主判定带偏）。
+  4. CLI 手工 `memo session capture` **不经过** `maybeAutoCapture`（直接走 `captureTask`，
+     `src/cli/session.js`），不受上面的 cwd 兜底时限约束——它是人工触发动作，按显式文件 / 会话 id
+     或 cwd 兜底解析。
   守卫链全部是 stat 级检查（不解压 zstd、
   零 token）：转录 mtime/size 与 `sessions/<taskId>/autocapture.json` 记录一致 → 跳过；增长折算 token
   （`growth / bytesPerToken`）< `captureTokens` → 跳过；达阈值才真正
@@ -833,17 +842,24 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   Codex 调 `memory_*` 工具时会自动把当前 Codex 会话登记进 `hostSessionIds`，
   watcher 下一轮按 id 捕获。Codex 没有 DSH 那种进程内 hook，所以不承诺实时，只保证工具调用 / 60s 周期内入账。
   v1.4.4 再补两家：Claude Code 走 `~/.claude/projects` 的 JSONL 转录（`--claude <file>`），Antigravity 走
-  `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库（`--agy <file>`）；各端配置与实测状态见 §24。
+  `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库（`--agy <file>`）——Antigravity 为**实验性支持**
+  （见 §24.2 的四事实）；各端配置与实测状态见 §24。
   Claude Code 一侧（B8/B9）另有四条行为，见 §24 的 Claude 小节；其中「宿主会压缩 / 改写转录」由段锚
-  `generation` / `fromUuid` / `toUuid` 防御，失效旧段不计覆盖区间、不拦重叠，账本里可能出现内容重复的段。
+  `generation` / `fromUuid` / `toUuid` 防御，失效旧段不计覆盖区间、不拦重叠，账本里可能出现内容重复的段；
+  B10 起失效旧段在下次捕获时打墓碑（reason `transcript-rewritten`），简报 / 段列表 / index 不再把被撤回的
+  内容当现行事实，原行保留为历史（见 §24.1）。
 - **close 捕获**（兑现 v1.2 声明过的 `captureOnClose`）：`memory_session_close` 成功关闭后执行一次
-  rules 模式捕获（best-effort，失败不阻塞 close）。
+  rules 模式捕获（best-effort，失败不阻塞 close）。B10 起收官捕获与挂车走**同一套宿主判定**
+  （`detectHarnessEnv`，含祖先链消歧）：env 二义时不捕获（`autoCapture` 返回
+  `ran:false, reason:'ambiguous-harness'`），不再只认 `DSH_SESSION_ID`——嵌套宿主关库不会把外层
+  转录写进内层账本；没有会话 id 时同样受上面第 2 条的 cwd 兜底时限约束。
 
 fail-closed：捕获任何失败只记 `ran:false + reason`（如转录不存在 `no-transcript`、策略关闭 `disabled`），
 绝不影响主工具调用的返回。策略键（`session.ledger.autoCapture`）：`enabled`（默认 true）、`captureTokens`
 （30000——落实设计里 `--if-needed` 的 30k 阈值，替代旧死配置 `hintTokens`）、`bytesPerToken`（4.4，
 stat 级字节→token 折算系数，精确计数需解压全量转录违背零成本守卫）、`cooldownMs`（60000，两次成功捕获最小间隔，防抖）、
-`cwdFallbackMaxAgeMs`（90000，cwd 兜底候选转录的 mtime 时限，见挂车捕获第 2 条）。
+`cwdFallbackMaxAgeMs`（90000，cwd 兜底候选转录的 mtime 时限——管全部没有会话 id 的路径：挂车 / 周期扫描 /
+收官捕获，另加 `now + 1 小时` 的未来上界，见挂车捕获第 2 条）。
 v1.4.1 起不再用 `minIntervalMs` 的「任意增长兜底」——只有到 30k 才落段，避免大量小段。
 
 **关闭**：`memo session auto-capture off` 写 `$MEMO_HOME/autocapture.off` 哨兵（实现常量 `OFF_FILE`），挂车与周期扫描都会跳过；`on` 删除哨兵，`status` 查看。要全局永久关，仍改 `session.ledger.autoCapture.enabled=false`。`autocapture.json` 是可删的运行状态文件（删了只影响下一次
@@ -973,15 +989,17 @@ bash versions/v1.4/configs/claude-mcp.sh                    # 或 --local / --re
 #   需要本机开启 LLM 时追加（仓库默认 provider=none，默认不出站；不要改仓库 policy.json）：
 #   -e MEMO_LLM_PROVIDER=openai-compatible -e MEMO_LLM_BASE_URL=… -e MEMO_LLM_MODEL=…
 
-bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy mcp add --env MEMO_HOME=… memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp）
+bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy mcp add --env MEMO_HOME=… --env MEMO_NODE=… memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp）
 # Codex：把 configs/codex-config.toml 的 [mcp_servers.memo] 段合入 ~/.codex/config.toml（command=/bin/sh，args=[<repo>/scripts/sedimem-run.sh, mcp]）
 # DSH：  把 configs/dsh-cordis.patch.yml 的 insert 条目合入 cordis.patch.yml 后完全重启 DSH
 # Gemini / Qwen / OpenCode / Cursor：合并对应 *.snippet.json（合并前删掉 _comment 键）
 ```
 
 **「会话捕获」的含义**：该端的会话转录能**自动记进任务账本**（每约 30k 上下文自动折段入账，
-见 §22.1）。DSH（`~/.dsh/sessions`）、Codex CLI（`~/.codex/sessions`）、Claude Code（`~/.claude/projects`）
-三家已实测；Antigravity（`~/.gemini/antigravity-cli/conversations`）为**实验性支持**——格式逆向自单机
+见 §22.1）。DSH（`~/.dsh/sessions`）、Codex CLI（`~/.codex/sessions`）、Claude Code（`~/.claude/projects`；
+根目录可被 `CLAUDE_CONFIG_DIR` 改写）
+三家已实测；Antigravity（`~/.gemini/antigravity-cli/conversations`，及其元数据库
+`~/.gemini/antigravity-cli/conversation_summaries.db`，只读打开）为**实验性支持**——格式逆向自单机
 agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；格式变化会
 显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，新版本下的格式尚未验证。
 捕获只读这些位置的转录，段只存路径与锚点，不复制正文。`capture:false` 的端只接 MCP 工具面
@@ -995,18 +1013,25 @@ agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVE
 - 给了会话 id 却找不到转录 → 报 `E_TRANSCRIPT_UNAVAILABLE`，**不再**退到「同 cwd 最新的一份」；
   只有在没给会话 id 时才按 cwd 兜底。
 - cwd 折算出的 slug 超过 200 字符时，宿主的真实目录名带一个无法复刻的哈希后缀——此时改为扫描各项目目录、
-  按转录首行记录的 `cwd` 匹配。
+  按转录**头部第一条带 `cwd` 的记录**匹配（B10 修正：首行常是宿主的 summary 标题行、没有 `cwd`，
+  只读首行会永远匹配不上；坏 JSON 行跳过继续找）。
 - user 行按宿主自身判据过滤宿主注入的伪用户行：以任意小写标签开头的正文、`[Request interrupted by user…]`、
   压缩摘要（`isCompactSummary`）都不进账本。已知局限：用户自己把成对的 `<system-reminder>` 标签当文字
   写出来同样会被处理（宿主无法区分，读取器对齐宿主）。
-- **账本对「转录被改写」的防御（B9）**：Claude Code 的宿主会压缩（compact）或按 uuid 删消息（rewind）
+- **账本对「转录被改写」的防御（B9，B10 补墓碑）**：Claude Code 的宿主会压缩（compact）或按 uuid 删消息（rewind）
   改写转录，按序号记的覆盖区间会错位——新发言拿到已被旧段覆盖的序号而被静默跳过。现在 Claude 来源的段锚
-  多记三个可选字段 `generation`（首条带 uuid 记录的 uuid）、`fromUuid`、`toUuid`（该段首、末 turn 的 uuid）。
+  多记三个可选字段 `generation`（B10 取法：第一条 `type` 为 user / assistant 且带 uuid 的记录的 uuid，
+  没有则退回首条带 uuid 的记录，再没有取首行 sha256——宿主日后在文件头前插入非消息记录不应让整份账本
+  被判改写而全量重捕）、`fromUuid`、`toUuid`（该段首、末 turn 的 uuid）。
   转录被改写后旧段判为失效：不计入覆盖区间、不拦重叠，新内容从 turn 1 重新计数——**账本里可能出现
-  内容重复的段**，失效的旧段保留为历史（段契约细节见 `versions/v1.4/docs/SEGMENT-SPEC.md` §2）。
-  对失效旧段做 `memo session expand` 会报 `E_TRANSCRIPT_REWRITTEN`，绝不静默返回错位内容。
-  expand 现在按段的 `source.kind` 还原（dsh / codex / claude / agy 各用自己的读取器），
-  未知来源报 `E_TRANSCRIPT_UNAVAILABLE`。
+  内容重复的段**（段契约细节见 `versions/v1.4/docs/SEGMENT-SPEC.md` §2）。
+  B10 起，失效旧段在**下次捕获时打墓碑**（`segment-tombstone`，reason `transcript-rewritten`）：
+  简报 / 段列表 / `index.json` 不再把被撤回的内容当现行事实，原行保留为历史；打墓碑前按 id 直接展开
+  失效段报 `E_TRANSCRIPT_REWRITTEN`，绝不静默返回错位内容。
+  expand 按段的 `source.kind` 还原（dsh / codex / claude / agy 各用自己的读取器），
+  未知来源报 `E_TRANSCRIPT_UNAVAILABLE`；其中 DSH 段按「产生 turn 的记录序」从 1 起取号
+  （B10 修正：不再挂转录事件自带的 seq——`turn/start` 这类非消息事件也占号，会让同一段展开出
+  错位的两三行），与捕获同一个口径。
 
 ### 24.2 Antigravity 的行为与已知局限（实验性）
 
@@ -1021,5 +1046,11 @@ agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVE
 - 只认两种承载正文的步：用户输入步（step_type=14）与模型回复步（15）。宿主还有多种承载用户或模型文本的步
   （错误消息、反馈、提问回答、通知等）未覆盖，计入 `skippedSteps`（按 step_type 计数，不猜其内部布局）。
 - 状态不是「完成」的步跳过（宿主会原地更新步骤状态；稍后步骤被更新为完成时可读到）；
-  来源为系统的用户步跳过。
+  来源为系统的用户步跳过。B10 起状态取值收紧：DB 的 `status` 列为 SQL NULL 时回退读载荷顶层 `f4`
+  （此前 `Number(null)===0` 被当成「未指定」静默按未完成跳过）；两者都缺按「已写完」处理。
+- **格式漂移 fail-loud（B10 收紧）**：`status`（列或载荷 f4）或来源 `f5.f3` 的取值**不在已知枚举集合内**
+  （状态 0–11、来源 0–5）→ 整份抛 `E_AGY_FORMAT_UNSUPPORTED`，绝不静默跳过；单条载荷解不开是另一档——
+  只计 `badPayloads` 跳过该步，不抛。取值都在枚举内但全部正文步非完成 → 仍返回 0 条 turn 不抛
+  （可能真在生成中），但 `captureTask` 在 `created: 0` 时经 `sourceStats` 带回来源统计
+  （`incompleteSteps / systemSteps / unknownTypes / badPayloads`），让调用方看得见「为什么零段」。
 - 只读打开 SQLite 库会在 agy 的会话目录留下 `-wal` / `-shm` 文件（SQLite 正常行为，会话结束后由宿主清理）。

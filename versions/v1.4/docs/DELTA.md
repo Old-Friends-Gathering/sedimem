@@ -61,11 +61,14 @@ Claude Code 三家已实测；Antigravity 为实验性支持**。
    单机 agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；
    格式变化会显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，
    新版本下的格式尚未验证。宿主注册表 `src/session/harnesses.js`
-   收拢 kind / 会话 env / 转录根目录，新接宿主只加一项。来源解析（B7）最内层宿主优先、宿主歧义
-   fail-closed、cwd 兜底限时 90 秒且不登记；账本对转录改写的防御（B9）见 SEGMENT-SPEC §2。
+   收拢 kind / 会话 env / 转录根目录，新接宿主只加一项。来源解析（B7，B10 第二轮修订）：宿主 env 二义时
+   沿进程祖先链消歧（只认可执行名与裸宿主名）、消不了 fail-closed 不登记不捕获；cwd 兜底限时 90 秒且
+   **管全部没有会话 id 的路径**（挂车 / 周期扫描 / 收官捕获，另加 1 小时未来上界），猜出的 id 不登记；
+   失效旧段在下次捕获时打墓碑（B10，账本对转录改写的防御 B9 见 SEGMENT-SPEC §2）。
 2. **接入模板与自检**：`configs/clients.json` 是「谁能接、怎么接、实测到什么程度」的机读事实源
    （`verified` 只标本机实测过；`verifiedLevel` 核实等级闭集：registered / manual / help-only / docs）；
-   Gemini CLI / Qwen Code / OpenCode / Cursor 四份 snippet 全部占位路径；`configs/verify-mcp-clients.sh`
+   Gemini CLI / Qwen Code / OpenCode / Cursor 四个客户端共 3 个 snippet 文件（gemini-settings /
+   opencode / cursor-mcp `*.snippet.json`），全部占位路径；`configs/verify-mcp-clients.sh`
    做协议自检 + 逐客户端体检（信息性；`--strict` 时有「已安装但未确认配置」的客户端非零退出）。
    注册统一经仓库根入口脚本 `/bin/sh <repo>/scripts/sedimem-run.sh mcp`（跟随 versions/CURRENT）。
 3. **刻意不做**：未实测的客户端不假装支持会话捕获（`capture:false`，只有四家 true，与

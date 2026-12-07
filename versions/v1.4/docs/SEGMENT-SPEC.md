@@ -46,7 +46,9 @@ $MEMO_HOME/sessions/<taskId>/meta.json        # 已有（session start 写入）
 删消息（rewind）改写转录，按序号记的覆盖区间会错位——新发言拿到已被旧段覆盖的序号而被静默跳过。因此
 Claude 来源的段锚多记三个可选字段：
 
-- `generation`：转录代际 = 首条带 uuid 记录的 uuid（整份无 uuid 时取首行 sha256）；
+- `generation`：转录代际 = 首条 `type` 为 user / assistant 且带 uuid 的记录的 uuid（B10 取法；没有则
+  退回「首条带 uuid 的记录」，整份无 uuid 时取首行 sha256）——宿主日后在文件头前插入非消息记录
+  （如 summary 标题行）不应让整份账本被判改写而全量重捕；
 - `fromUuid` / `toUuid`：该段首、末 turn 的 uuid。
 
 判定规则（`ledger.js` 的 `anchorStillValid`，唯一实现）：锚不带 `generation`（DSH / Codex / agy 段、历史段）
@@ -64,7 +66,9 @@ Claude 来源的段锚多记三个可选字段：
 
 **`source.kind` 枚举（v1.4.4）**：`dsh | codex | claude | agy`。`kind` 决定 `source` 的附加字段：
 `dsh` 带 `frames`（zstd 帧数）；`codex` / `claude` 带 `events`（原始记录数）；`agy` 带 `events` +
-`skippedSteps`（未识别为 turn 的 step 数）。对应读取器（`src/session/`）：`readDshTranscript`（`~/.dsh/sessions`）、
+`skippedSteps`（未识别为 turn 的 step 按类型计数）+ `badPayloads`（载荷解不开被跳过的步数——单步只计数
+不抛错）+ `incompleteSteps`（状态非完成被跳过）+ `unknownTypes`（非 14/15 的 step_type 去重升序）。
+对应读取器（`src/session/`）：`readDshTranscript`（`~/.dsh/sessions`）、
 `readCodexSession`（`~/.codex/sessions` 的 rollout）、`readClaudeSession`（`~/.claude/projects` 的 JSONL 转录）、
 `readAgyConversation`（`~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库，steps.step_payload 为 protobuf）。
 `captureTask` 经 `sourceKind` 参数分派；CLI 用法：`memo session capture --scope session:<id>
@@ -76,10 +80,18 @@ Claude 来源的段锚多记三个可选字段：
 ```js
 export function segmentsFile(memoHome, taskId): string
 export function readSegments({memoHome, taskId}): {segments, badLines}
-export function appendSegment({memoHome, taskId, segment}): {segment, index}   // 锁内；区间重叠抛 E_ALREADY_CAPTURED
+export function appendSegment({memoHome, taskId, segment, staleSegmentIds?}): {segment, index}
+//   锁内；区间重叠抛 E_ALREADY_CAPTURED；staleSegmentIds（B9 可选）：id 在其中的「已失效」段
+//   （anchorStillValid 判假）跳过重叠守卫——转录被改写后新内容从 turn 1 重新计数，必须放行
 export function rebuildIndex({memoHome, taskId}): index                         // 从 segments.jsonl 重建，逐字节确定
 export function readIndex({memoHome, taskId}): index | null
-export function coveredSeqs({memoHome, taskId}): Array<[number, number]>
+export function coveredSeqs({memoHome, taskId, anchorPath?, anchorGeneration?, anchorTurns?}): Array<[number, number]>
+//   B9 可选参数：传 anchorPath 只合并锚在该转录上的段（段序号每条转录独立）；再传 anchorGeneration /
+//   anchorTurns 任一 → 只纳入 anchorStillValid 为真的段（失效旧段不再吞新内容的序号）。未传 → 行为不变
+//   （index 快照仅在未带 anchorPath 时可用）。
+export function anchorStillValid(anchor, {generation?, turns?}): boolean        // B9；唯一实现，语义见 §2
+export function staleSegmentIds({memoHome, taskId, anchorPath, anchorGeneration?, anchorTurns?}): string[]
+//   B9：锚在该 path 上、已失效的段 id 列表；captureTask（Claude 分支）用它打墓碑（§2）
 export function archiveTask({memoHome, taskId}): {movedTo}                       // 移到 archive/<taskId>-<ts>/
 ```
 
@@ -139,7 +151,10 @@ export function expandSegment({memoHome, taskId, segmentId, toFile, sessionsRoot
 （v1.4.4 B9：Claude 段锚失效——转录已被宿主压缩或改写，无法按原区间还原）、`E_SEGMENT_OVERLAP`
 （区间相交，捕获用 `E_ALREADY_CAPTURED`）、`E_NOT_FOUND`（任务/段不存在）、`E_INVALID_ARG`、
 `E_LEDGER_CORRUPT`（segments.jsonl 坏行）、`E_AGY_FORMAT_UNSUPPORTED`（v1.4.4：agy 会话库格式与已知布局
-不符——缺 steps 表/step_payload 列、payload 解不开、有步但零正文、v1.4.4 B10 起枚举取值越界
-（status 列或载荷 f4 不在 0–11、来源 f5.f3 不在 0–5）、已知正文步（DONE 的 14/15 非系统步）零正文，
-fail-loud 不静默；取值都在枚举内但全部正文步非 DONE 时不抛，返回 0 条 turn，`captureTask` 在
-`created: 0` 时经 `sourceStats` 带回 `incompleteSteps / systemSteps / unknownTypes / badPayloads`）。
+不符——缺 steps 表/step_payload 列、查询失败、v1.4.4 B10 起枚举取值越界
+（status 列或载荷 f4 不在 0–11、来源 f5.f3 不在 0–5）、有步但一条正文都没解出（没有任何一步被识别，
+或 DONE 的已知正文步零正文——正文迁到别的字段号的典型漂移），fail-loud 不静默。
+两档区分（B10 如实口径）：**单条载荷解不开**只计 `badPayloads` 跳过该步、不抛错——只有「整份格式漂移」
+（枚举越界、全步未识别、已知正文步零正文）才抛；取值都在枚举内但全部正文步非 DONE 时不抛，返回 0 条
+turn（可能真在生成中），`captureTask` 在 `created: 0` 时经 `sourceStats` 带回
+`incompleteSteps / systemSteps / unknownTypes / badPayloads`）。

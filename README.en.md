@@ -176,7 +176,7 @@ injection are quarantined and never reach the brief. If the LLM fails, capture f
 Each client gets one stdio MCP entry via the repo-root entry script `sedimem-run.sh mcp` (follows `versions/CURRENT` — a registration hard-coding the version directory keeps running frozen code after a release), pointing at the same `MEMO_HOME`. For long-running processes (DSH), call `memory_scope` first to align the store scope.
 
 ```yaml
-# DSH: ~/.dsh/profiles/<profile>/cordis.patch.yml
+# DSH: ~/.dsh/profiles/<profile>/cordis.patch.yml (DSH's YAML supports !!js evaluation, same as the in-repo template)
 - insert:
     - id: memory-sedimem
       name: '@deepseek-ai/dsh-mcp-client'
@@ -185,24 +185,26 @@ Each client gets one stdio MCP entry via the repo-root entry script `sedimem-run
         transport: stdio
         command: /bin/sh
         args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
-        env: { MEMO_HOME: '$HOME/.memo', MEMO_NODE: '<absolute path to node>' }
+        env:
+          MEMO_HOME: !!js process.env.HOME + '/.memo'
+          MEMO_NODE: !!js process.execPath
 ```
 
 ```toml
-# Codex CLI: ~/.codex/config.toml
+# Codex CLI: ~/.codex/config.toml (TOML does not expand $VAR or ~; MEMO_HOME must be a literal absolute path)
 [mcp_servers.memo]
 command = "/bin/sh"
 args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
-MEMO_HOME = "$HOME/.memo"
+MEMO_HOME = "/abs/path/to/.memo"
 MEMO_NODE = "<absolute path to node>"
 ```
 
 ```bash
 # Claude Code (registered via the repo-root entry script, follows versions/CURRENT —
 # a registration hard-coding the version directory keeps running frozen code after a release)
-claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
+claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE="$(command -v node)" -- \
   /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp
 #   To enable LLM on this machine, append env vars at registration time (repo default is provider=none,
 #   no outbound calls by default; do not edit the repo's policy.json):
@@ -302,7 +304,7 @@ Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), iden
 
 ![Five gate layers: quality → security → coverage → docs-drift → pages-verify](docs/shots/diagrams/gates-en.png)
 
-Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 970 tests and eval I1–I56.
+Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 1003 tests and eval I1–I56.
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -328,7 +330,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | Periodic auto-capture: scan open tasks every 60s, capture at 30k context without memory tool calls | ✅ Released |
 | **v1.4.2** | Multi-session task stores: auto-register every developing session, watcher captures each session, no manual bind | ✅ Released |
 | **v1.4.3** | Codex capture: `--codex` import + auto-register by id/cwd, segments marked `source.kind=codex` | ✅ Released |
-| **v1.4.4** | Multi-CLI compatibility — Claude Code / Antigravity session capture + onboarding templates and self-check for any stdio MCP client | 🚧 In progress (local branch, under review) |
+| **v1.4.4** | Multi-CLI compatibility — Claude Code session capture + Antigravity session capture (**experimental**) + onboarding templates and self-check for any stdio MCP client | 🚧 In progress (local branch, under review) |
 | v1.3.1 | Task-store terminology & entry fix: MCP now says "task store = temporary memory = session:<id>"; `memory_write` accepts a one-shot `scope` | ✅ Shipped |
 | v1.3.0 | P0a foundation: CI follows `versions/CURRENT`, coverage/Windows smoke de-hardcoded, engines 22.15 | ✅ Shipped |
 | v1.2.x | Task context ledger (segments/brief/expand) + task page | ✅ Shipped |
@@ -336,7 +338,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | v1.0.x | Module refactor + LLM summary layer + nine-page rebuild | ✅ Shipped |
 | Earlier (v0.1–v0.6) | Core layer, semantic lane, pages-verify, etc. | 🔒 Frozen |
 
-`X.Y` gets a new directory; `X.Y.Z` patches in place. The pointer lives in `versions/CURRENT` (currently v1.3).
+`X.Y` gets a new directory; `X.Y.Z` patches in place. The pointer lives in `versions/CURRENT` (currently v1.4).
 
 ## FAQ
 

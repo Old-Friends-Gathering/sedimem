@@ -9,17 +9,20 @@
   Claude Code（`--claude <file>`，读 `~/.claude/projects` 的 JSONL 转录，过滤宿主注入的伪用户行）与
   Antigravity CLI（`--agy <file>`，读 `~/.gemini/antigravity-cli/conversations` 的 SQLite+protobuf 会话库，
   按 agy 1.5.23 逆向）；段 `source.kind` 扩为 `dsh | codex | claude | agy`，宿主注册表
-  `src/session/harnesses.js` 收拢 kind / 会话 env / 转录根目录，UI 段行显示四种来源徽标。
+  `src/session/harnesses.js` 收拢 kind / 会话 env / 转录根目录，UI 段行为 codex / claude / agy 来源
+  显示来源徽标（dsh 段不显示）。
   实测口径如实标注：**DSH / Codex / Claude Code 三家已实测；Antigravity 为实验性支持**——格式逆向自
   单机 agy 1.5.23、样本有限；自动登记依赖的 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；格式变化
   显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，新版本下的格式尚未验证。
-- **来源解析与 cwd 兜底（B7）**：`detectHarnessEnv` 改为最内层宿主优先（带 `envMark` 的宿主，如
-  `CLAUDECODE`），多个宿主同时命中返回 `ambiguous-harness`——不登记、不捕获（fail-closed），嵌套宿主
-  不会把外层会话的转录灌进内层账本；无会话 id 时的 cwd 兜底只做「一次性、最近」，候选转录的 mtime
-  必须在新策略键 `session.ledger.autoCapture.cwdFallbackMaxAgeMs`（默认 90000，即 90 秒）之内，
-  猜出来的会话 id 不写进 `hostSessionIds`（watcher 不按它续捕）；已知宿主只查自己的转录，
-  无宿主标记的进程按 Codex → Claude → agy → DSH cwd slug 顺序解析；close 捕获与 CLI 手工 capture
-  不受 90 秒时限约束。
+- **来源解析与 cwd 兜底（B7，B10 第二轮修订）**：`detectHarnessEnv` 在多个宿主同时命中时沿进程祖先链
+  消歧（只认祖先进程的可执行名与命令串里的裸宿主名，最近的命中宿主胜出；嵌套宿主正反两个方向的 env
+  签名相同，只有祖先链能分出方向）——消不了就返回 `ambiguous-harness`：不登记、不捕获（fail-closed），
+  嵌套宿主不会把外层会话的转录灌进内层账本；无会话 id 时的 cwd 兜底只做「一次性、最近」，候选转录的 mtime
+  必须落在新策略键 `session.ledger.autoCapture.cwdFallbackMaxAgeMs`（默认 90000，即 90 秒）与
+  `now + 1 小时`（防时钟回拨）之间，且**管全部没有会话 id 的路径**（挂车 / 周期扫描 / 收官捕获一视同仁；
+  按 id 定位的路径不受限），猜出来的会话 id 不写进 `hostSessionIds`（watcher 不按它续捕）；已知宿主只查
+  自己的转录，无宿主标记的进程按 Codex → Claude → agy → DSH cwd slug 顺序解析；CLI 手工 `capture`
+  直接走 `captureTask`，不经过 `maybeAutoCapture`，不受该时限约束。
 - **Claude Code 读取器对齐宿主（B8）**：配置根目录 = `CLAUDE_CONFIG_DIR`（空串视为未设置）`?? ~/.claude`
   再 NFC 规范化；给了会话 id 却找不到转录抛 `E_TRANSCRIPT_UNAVAILABLE`，不再退「同 cwd 最新」；
   cwd slug 超 200 字符（宿主目录名带哈希后缀）时扫描各项目目录按转录首行 `cwd` 匹配；user 行按宿主
@@ -31,9 +34,29 @@
   `E_TRANSCRIPT_REWRITTEN`，并按段的 `source.kind` 选读取器还原（未知来源报 `E_TRANSCRIPT_UNAVAILABLE`）。
   agy 读取器同步修正：工作区 URI 按 `%23` 补编比对、turn 序号 = 步骤主键 + 1（可能有洞）、只认
   用户/模型正文步（其余计入 `skippedSteps`）、状态非完成与系统来源步跳过。
+- **适配器第二轮修订（B10，独立审核 R2-B1）**：
+  - **宿主判定与收官捕获**：env 二义时沿进程祖先链消歧（`hostAncestry()` / `harnessMatchesProcess`，
+    只认可执行名与裸宿主名，包装进程命令行里的宿主名路径片段不误认）；`memory_session_close` 的收官
+    捕获改用同一套宿主判定（不再只认 `DSH_SESSION_ID`），歧义时不捕获（`ran:false, reason:
+    'ambiguous-harness'`）；env 值为空白串或 `0 / false / no / off` 视为未设置。
+  - **cwd 兜底时限扩到全部无会话 id 的路径**（挂车 / 周期扫描 / 收官捕获一视同仁，收官不再豁免）并加
+    `now + 1 小时` 未来上界（时钟回拨 / 异常文件不算新鲜）；按 id 定位的路径不受限。
+  - **失效旧段打墓碑**：Claude 转录被宿主改写后，失效旧段在下次捕获时打 `segment-tombstone`
+    （reason `transcript-rewritten`），简报 / 段列表 / index 不再把被撤回的内容当现行事实，原行保留为
+    历史；失败记进返回值 `staleTombstoneErrors` 不抛出。
+  - **expand 的 DSH 段**按「产生 turn 的记录序」取号（修掉 v1.2 起与捕获不一致的事件 seq 口径——
+    `turn/start` 等非消息事件占号会让同一段展开出错的几行）。
+  - **Claude 读取器**：删完成对 `<system-reminder>` 后对剩余文本再判一次宿主注入；长 slug 兜底取转录
+    **头部第一条带 `cwd` 的记录**（首行常是 summary 行）；`generation` 改取首条 user/assistant 记录的
+    uuid（宿主在文件头前插非消息记录不再触发全量重捕）。
+  - **Antigravity 读取器**：`status` 列为 NULL 时回退读载荷（此前 `Number(null)===0` 静默按未完成跳过）；
+    状态 / 来源枚举取值越界抛 `E_AGY_FORMAT_UNSUPPORTED`；取值都在枚举内但全部步非完成时返回 0 段不抛、
+    `captureTask` 带 `sourceStats` 来源统计。
+  - 测试补齐审核指出的 5 处空落地，B10 共新增 25 条用例。
 - **任意 stdio MCP 客户端接入模板**：新增 `configs/clients.json`（机读事实源：配置文件 / 验证命令 /
   核实等级，`verified` 只标本机实测、`verifiedLevel` ∈ registered/manual/help-only/docs 如实标注）与
-  Gemini CLI / Qwen Code / OpenCode / Cursor 四份配置片段（`*.snippet.json`，全部占位路径）；
+  Gemini CLI / Qwen Code / OpenCode / Cursor 四个客户端共 3 个 snippet 文件
+  （`gemini-settings / opencode / cursor-mcp *.snippet.json`，全部占位路径）；
   `configs/agy-mcp.sh` 一键注册 Antigravity。**未实测**的客户端配方按公开文档整理，只承诺「能配」，
   不承诺会话捕获（`capture:false`）。
 - **一键自检**：新增 `configs/verify-mcp-clients.sh`——协议自检（initialize + tools/list 断言
@@ -48,7 +71,7 @@
   `--env MEMO_NODE`、`--remove` 提示改「已移除；可用 claude mcp list 确认」）与 `configs/agy-mcp.sh`
   （由 `node <server>` 改经入口脚本并传 `MEMO_NODE`）都改经仓库根 `scripts/sedimem-run.sh mcp` 注册，
   不再写死版本目录（写死路径的注册在发新版后仍跑冻结代码，实测教训）；`codex-config.toml` /
-  `dsh-cordis.patch.yml` / 四份 snippet 的注册写法同步（占位版本目录改 `vX.Y`）；README / 项目站示例
+  `dsh-cordis.patch.yml` / 3 个 snippet 文件的注册写法同步（占位版本目录改 `vX.Y`）；README / 项目站示例
   同步，并说明 LLM 默认 `provider=none`（默认不出站），要开 LLM 在注册时追加 `MEMO_LLM_*` 环境变量，
   不改仓库 `policy.json`。注册脚本与自检脚本带桩实跑（隔离 HOME/TMPDIR/PATH，不碰真实客户端配置，
   `tests/unit/verify-mcp-clients.test.js`）。
