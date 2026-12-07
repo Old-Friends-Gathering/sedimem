@@ -274,7 +274,11 @@ test('T-C12 R7 锁内重查 epoch：决策后 sourceEpoch 被撤销 → cancelle
   assert.equal(p.truthRecords().length, 0);
 });
 
-test('T-C13 CAS 冲突 → 真刷新重评，超过 maxCasRefresh 后 hold（不盲写）', () => {
+test('T-C13 CAS 冲突 → 单次重评后仍不符 → hold（不盲写、不改候选版本）', () => {
+  // r3.3 提交语义（09 §8）：CAS 任一维不符 → 重评一次（不再循环、不再递增版本）；重评后候选内容
+  // 必须没被改写才放行。本用例 expected.evidenceHash=null（降维 CAS）——重评虽仍 accept，但 hash 维
+  // 不符 → hold/cas-conflict，候选版本保持不变。旧断言「刷新必须递增版本」钉的是 r3.2 的循环刷新
+  // 语义，与 r3.3 冲突，故按新语义改写；hold 注解须带 mismatched 明细（含 evidenceHash）。
   const p = createPipeline(baseFixture({ policy: { maxCasRefresh: 1 } }));
   const c = p.ingest({ runKey: 'r1', claims: [claimOf()] });
   p.decide(c[0].candidateId);
@@ -286,8 +290,12 @@ test('T-C13 CAS 冲突 → 真刷新重评，超过 maxCasRefresh 后 hold（不
   });
   assert.equal(r.kind, 'hold');
   assert.equal(r.reason, 'cas-conflict');
-  assert.equal(r.refreshed >= 1, true, '必须真的刷新过');
-  assert.equal(p.get(c[0].candidateId).meta.version > before, true, '刷新必须递增版本');
+  assert.equal(r.refreshed >= 1, true, '必须真的重评过');
+  assert.equal(p.get(c[0].candidateId).meta.version, before, 'r3.3：重评不改候选版本（候选内容没被改写）');
+  const ann = p.holdAnnotations().find((h) => h.reason === 'cas-conflict');
+  assert.ok(ann, 'cas-conflict 必须落 hold 注解');
+  assert.ok(ann.mismatched.includes('evidenceHash'), `mismatched=${JSON.stringify(ann?.mismatched)}`);
+  assert.ok(ann.expected && ann.actual, '注解必须带 expected / actual 四元组');
   assert.equal(p.truthRecords().filter((t) => t.opId === 'op-1').length, 0);
 });
 
@@ -1190,7 +1198,12 @@ test('T-C59 CAS 核对决策时刻的真相版本：提交时刻拼 expected →
   );
 });
 
-test('T-C60 关系目标锁内复查：决策后目标被取代 → hold(unresolved, relation-target-superseded)', () => {
+test('T-C60 关系目标：decide 复校验清掉陈旧关系；锁内复查注入陈旧关系可达 → hold(relation-target-superseded)', () => {
+  // r3.3（09 §8）：decide 开头复校验既有关系（同一 validateRelation 实现）——决策时目标已被取代 →
+  // 关系移入 droppedRelations、relations 清空，不再把陈旧关系带进提交；锁内关系目标复查保留：
+  // decide 之后、提交之前目标被取代（用 testHooks 注入可达）→ hold(unresolved, relation-target-superseded)，
+  // 注解带 targetRecordId / supersededBy，候选置回 pending，真相层不变。
+  // 旧版用例钉的是「decide 不看既有关系、只在 commit 锁内拦」的 r3.2 语义，与 decide 复校验冲突，故重写。
   const fx = baseFixture();
   const t9090 = '刚才说错了，端口应为 9090';
   fx.events.set('S1-m003', { eventId: 'S1-m003', role: 'user', ts: '2026-11-19T00:02:00Z', text: t9090 });
@@ -1199,19 +1212,28 @@ test('T-C60 关系目标锁内复查：决策后目标被取代 → hold(unresol
   const a = p.ingest({ runKey: 'r1', claims: [claimOf()] });
   p.decide(a[0].candidateId);
   p.commit(a[0].candidateId, { opId: 'op-1', expected: expectedFor(p, a[0].candidateId) });
-  // X：带 relations→tr-1 的修订（9090）；Y 也在 X 提交之前 ingest（tr-1 尚未被取代，关系通过校验）
   const x = p.ingest({ runKey: 'r2', claims: [correctionClaim([{ kind: 'supersedes', targetRecordId: 'tr-1' }]) ]});
   const y = p.ingest({ runKey: 'r3', claims: [correctionClaim([{ kind: 'supersedes', targetRecordId: 'tr-1' }], { claim: '端口最终是 9090', quote: '端口应为 9090' }) ]});
   p.decide(x[0].candidateId);
   p.commit(x[0].candidateId, { opId: 'op-2', expected: expectedFor(p, x[0].candidateId) });
   assert.equal(p.truthRecords()[0].supersededBy, 'tr-2');
-  // Y 在 X 提交之后 decide：同值无冲突 → accept（但其关系目标已在此期间被取代）
+  // ① decide 复校验：Y 在 X 提交之后 decide → 陈旧的 tr-1 关系被清掉并记入 droppedRelations
   const dy = p.decide(y[0].candidateId);
   assert.equal(dy.decision, 'accept');
+  assert.deepEqual(p.get(y[0].candidateId).meta.relations, []);
+  assert.deepEqual(p.get(y[0].candidateId).droppedRelations.map((d) => d.reason), ['target-already-superseded']);
+  // ② 锁内复查可达性：decide 后注入指向已被取代目标的关系 → commit hold(relation-target-superseded)
+  p.mutateCandidate(y[0].candidateId, (rec) => { rec.meta.relations = [{ kind: 'supersedes', targetRecordId: 'tr-1' }]; });
   const ky = p.commit(y[0].candidateId, { opId: 'op-3', expected: { candidateVersion: dy.candidateVersion, evidenceHash: dy.evidenceHash, expectedTruthRevision: dy.expectedTruthRevision } });
   assert.equal(ky.kind, 'hold');
   assert.equal(ky.reason, 'unresolved');
   assert.equal(ky.detail, 'relation-target-superseded');
+  assert.equal(ky.targetRecordId, 'tr-1');
+  assert.equal(ky.supersededBy, 'tr-2');
+  const ann = p.holdAnnotations().find((h) => h.detail === 'relation-target-superseded');
+  assert.ok(ann, 'relation-target-superseded 必须落 hold 注解');
+  assert.equal(ann.targetRecordId, 'tr-1');
+  assert.equal(ann.supersededBy, 'tr-2');
   assert.equal(p.get(y[0].candidateId).state, 'pending');
   // 真相层不变：tr-1（已取代）+ tr-2（当前有效），没有第三条
   assert.equal(p.truthRecords().length, 2);
@@ -1373,5 +1395,225 @@ test('T-C69 correct() 链式纠正：两次纠正分别选到当前有效记录�
   assert.deepEqual(
     p.truthRecords().filter((t) => !t.superseded).map((t) => `${t.recordId}=${t.assertion.value}`),
     ['tr-3=7070'],
+  );
+});
+
+// —— r3.3（独立审核 R3 修订）：对外入口不透传内部开关 / 提交重评语义 / 纠正目标并列判 hold ——
+
+test('T-C72 对外 ingest 只收 {runKey, claims}：带 pipelineRelations:true 仍按 subject-predicate-missing 丢弃', () => {
+  // R3 M2/P25：内部开关不得被调用方透传——抽取器给的关系一律按不可信校验（relations.mjs 单一实现）
+  const events = new Map([
+    ['S1-m001', { eventId: 'S1-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: '日志采样率是 10%' }],
+    ['S1-m002', { eventId: 'S1-m002', role: 'user', ts: '2026-11-19T00:01:00Z', text: '明天发版' }],
+  ]);
+  const fixture = baseFixture();
+  fixture.events = events;
+  fixture.snapshots = createSnapshotStore();
+  for (const e of events.values()) fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: e.eventId, text: e.text });
+  const p = createPipeline(fixture);
+  p.seedTruthRecord({ claim: '日志采样率是 10%', scope: 'repo:demo', assertion: { speechAct: 'state', about: '日志', condition: null } });
+  const bare = claimOf({ claim: '明天发版', eventId: 'S1-m002', quote: '明天发版', extra: { relations: [{ kind: 'supersedes', targetRecordId: 'tr-1' }] } });
+  bare.assertion = { speechAct: 'state', negated: false, about: '发版', condition: null };
+  const c = p.ingest({ runKey: 'r1', claims: [bare], pipelineRelations: true });
+  assert.equal(p.get(c[0].candidateId).meta.relations.length, 0, '外部 ingest 带 pipelineRelations 不得放行关系');
+  assert.equal(p.get(c[0].candidateId).droppedRelations[0]?.reason, 'subject-predicate-missing');
+  const d = p.decide(c[0].candidateId);
+  assert.notEqual(d.reason, 'correction-applied');
+  const k = p.commit(c[0].candidateId, { opId: 'op-1', expected: expectedFor(p, c[0].candidateId) });
+  assert.equal(k.kind, 'committed');
+  assert.equal(p.truthRecords().find((t) => t.recordId === 'tr-1').superseded, undefined, '无关记录不得被顶掉');
+});
+
+test('T-C73 批量「先全部 decide、再逐个 commit」：互不冲突的合法候选全部 committed（单次重评）', () => {
+  // R3 M3：r3.2 的循环刷新 + 决策版本核对会让第二条起全部 hold 并永久 E_HOLD_UNRESOLVED；
+  // r3.3 相符四项 / 单次重评后，决策时刻 expected 的批量提交全部落库
+  const texts = ['事实甲成立', '事实乙成立', '事实丙成立'];
+  const events = new Map(texts.map((t, i) => [`S1-m00${i + 1}`, { eventId: `S1-m00${i + 1}`, role: 'user', ts: `2026-11-19T00:0${i}:00Z`, text: t }]));
+  const fixture = baseFixture();
+  fixture.events = events;
+  fixture.snapshots = createSnapshotStore();
+  for (const e of events.values()) fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: e.eventId, text: e.text });
+  const p = createPipeline(fixture);
+  const claims = texts.map((t, i) => claimOf({ claim: t, subject: `s${i}`, predicate: 'p', value: String(i), eventId: `S1-m00${i + 1}`, quote: t }));
+  const cs = p.ingest({ runKey: 'r1', claims });
+  const ds = cs.map((c) => p.decide(c.candidateId));
+  assert.deepEqual(ds.map((d) => d.decision), ['accept', 'accept', 'accept']);
+  const kinds = cs.map((c, i) =>
+    p.commit(c.candidateId, { opId: `op-${i}`, expected: { candidateVersion: ds[i].candidateVersion, evidenceHash: ds[i].evidenceHash, expectedTruthRevision: ds[i].expectedTruthRevision } }),
+  );
+  assert.deepEqual(kinds.map((k) => k.kind), ['committed', 'committed', 'committed']);
+  assert.equal(p.truthRecords().length, 3);
+});
+
+test('T-C74 cas-conflict hold 的候选重评 accept 后 hold 清空，可用新决策时刻 expected 提交', () => {
+  // R3 M3①：合法候选一旦交错提交不再永久无法提交（accept 清 hold；holds 数组留痕供审计）
+  const p = createPipeline(baseFixture());
+  const c = p.ingest({ runKey: 'r1', claims: [claimOf()] });
+  p.decide(c[0].candidateId);
+  p.seedTruthRecord({ claim: '别的记录', scope: 'repo:demo' }); // 交错提交推进 truthRevision
+  const bad = p.commit(c[0].candidateId, { opId: 'op-bad', expected: { candidateVersion: 1, evidenceHash: null, expectedTruthRevision: 0 } });
+  assert.equal(bad.kind, 'hold');
+  assert.equal(bad.reason, 'cas-conflict');
+  assert.equal(p.get(c[0].candidateId).hold?.reason, 'cas-conflict');
+  const d2 = p.decide(c[0].candidateId);
+  assert.equal(d2.decision, 'accept');
+  assert.equal(p.get(c[0].candidateId).hold, null, 'accept 必须清除未消解 hold');
+  assert.equal(p.holdAnnotations().some((h) => h.reason === 'cas-conflict'), true, 'holds 数组保留历史');
+  const ok = p.commit(c[0].candidateId, { opId: 'op-1', expected: { candidateVersion: d2.candidateVersion, evidenceHash: d2.evidenceHash, expectedTruthRevision: d2.expectedTruthRevision } });
+  assert.equal(ok.kind, 'committed');
+});
+
+test('T-C75 重评后候选内容被改写（版本变化）→ hold/cas-conflict 不落库，注解带明细', () => {
+  // R3 M3②/P22：重评 accept 只豁免「真相版本一维陈旧」；候选本身被改写必须拦下
+  const p = createPipeline(baseFixture());
+  const c = p.ingest({ runKey: 'r1', claims: [claimOf()] });
+  const d = p.decide(c[0].candidateId);
+  p.seedTruthRecord({ claim: '别的记录', scope: 'repo:demo' });
+  p.mutateCandidate(c[0].candidateId, (rec) => { rec.meta.version += 1; }); // 模拟决策后候选被改写
+  const r = p.commit(c[0].candidateId, { opId: 'op-1', expected: { candidateVersion: d.candidateVersion, evidenceHash: d.evidenceHash, expectedTruthRevision: d.expectedTruthRevision } });
+  assert.equal(r.kind, 'hold');
+  assert.equal(r.reason, 'cas-conflict');
+  assert.equal(r.refreshed, 1);
+  assert.ok(r.detail.mismatched.includes('candidateVersion'), JSON.stringify(r.detail));
+  assert.equal(r.detail.expected.candidateVersion, d.candidateVersion);
+  assert.equal(r.detail.actual.candidateVersion, d.candidateVersion + 1);
+  assert.equal(p.truthRecords().filter((t) => t.opId === 'op-1').length, 0);
+  const ann = p.holdAnnotations().find((h) => h.reason === 'cas-conflict');
+  assert.ok(ann.mismatched.includes('candidateVersion') && ann.expected && ann.actual);
+});
+
+test('T-C76 纠正目标并列 → hold(correction-target-ambiguous)，不产候选、真相层无新增、注解带候选 id', () => {
+  // R3 m1：「端口和超时都说错了，端口应为 9090、超时应为 60」不得退化成只带 60 的无关系新记录
+  const fixture = baseFixture();
+  const events = new Map([
+    ['S1-m001', { eventId: 'S1-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: '端口是 8080' }],
+    ['S1-m002', { eventId: 'S1-m002', role: 'user', ts: '2026-11-19T00:01:00Z', text: '超时是 30 秒' }],
+    ['S1-m003', { eventId: 'S1-m003', role: 'user', ts: '2026-11-19T00:02:00Z', text: '端口和超时都说错了，端口应为 9090、超时应为 60' }],
+  ]);
+  fixture.events = events;
+  fixture.snapshots = createSnapshotStore();
+  for (const e of events.values()) fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: e.eventId, text: e.text });
+  const p = createPipeline(fixture);
+  for (const [ev, claim, subj, pred, val, op] of [
+    ['S1-m001', '端口是 8080', 'deploy-service', 'port', '8080', 'op-1'],
+    ['S1-m002', '超时是 30 秒', 'deploy-service', 'timeout', '30', 'op-2'],
+  ]) {
+    const c = p.ingest({ runKey: ev, claims: [claimOf({ claim, subject: subj, predicate: pred, value: val, eventId: ev, quote: claim })] });
+    p.decide(c[0].candidateId);
+    p.commit(c[0].candidateId, { opId: op, expected: expectedFor(p, c[0].candidateId) });
+  }
+  const text = '端口和超时都说错了，端口应为 9090、超时应为 60';
+  const r = p.correct({ text, scope: 'repo:demo', evidence: [{ eventId: 'S1-m003', quote: text }] });
+  assert.equal(r.kind, 'correction');
+  assert.equal(r.decision, 'hold');
+  assert.equal(r.reason, 'unresolved');
+  assert.equal(r.detail, 'correction-target-ambiguous');
+  assert.deepEqual(r.candidateIds, ['tr-1', 'tr-2']);
+  assert.equal(p.truthRecords().length, 2, '真相层无新增');
+  const ann = p.holdAnnotations().find((h) => h.kind === 'correction-target-ambiguous');
+  assert.ok(ann, '必须落 correction-target-ambiguous 注解');
+  assert.deepEqual(ann.candidateIds, ['tr-1', 'tr-2']);
+  assert.equal(ann.reason, 'unresolved');
+});
+
+test('T-C77 撤回式并列 → hold，不撤回任何记录', () => {
+  const fixture = baseFixture();
+  const events = new Map([
+    ['S1-m001', { eventId: 'S1-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: '主库端口是 8080' }],
+    ['S1-m002', { eventId: 'S1-m002', role: 'user', ts: '2026-11-19T00:01:00Z', text: '备库端口是 8081' }],
+    ['S1-m003', { eventId: 'S1-m003', role: 'user', ts: '2026-11-19T00:02:00Z', text: '端口先别改，撤销这次变更' }],
+  ]);
+  fixture.events = events;
+  fixture.snapshots = createSnapshotStore();
+  for (const e of events.values()) fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: e.eventId, text: e.text });
+  const p = createPipeline(fixture);
+  for (const [ev, claim, val, op] of [['S1-m001', '主库端口是 8080', '8080', 'op-1'], ['S1-m002', '备库端口是 8081', '8081', 'op-2']]) {
+    const c = p.ingest({ runKey: ev, claims: [claimOf({ claim, subject: val === '8080' ? 'db-primary' : 'db-replica', predicate: 'port', value: val, eventId: ev, quote: claim })] });
+    p.decide(c[0].candidateId);
+    p.commit(c[0].candidateId, { opId: op, expected: expectedFor(p, c[0].candidateId) });
+  }
+  const r = p.correct({ text: '端口先别改，撤销这次变更', scope: 'repo:demo', evidence: [{ eventId: 'S1-m003', quote: '端口先别改，撤销这次变更' }] });
+  assert.equal(r.kind, 'retraction');
+  assert.equal(r.decision, 'hold');
+  assert.equal(r.detail, 'correction-target-ambiguous');
+  assert.equal(p.truthRecords().filter((t) => t.status === 'retracted').length, 0, '不撤回任何记录');
+  assert.equal(p.truthRecords().length, 2);
+});
+
+test('T-C78 纠正目标唯一 → 照常 correction-applied（并列判定不误伤单目标）', () => {
+  const fixture = baseFixture();
+  const correctionText = '端口说错了，应为 9090';
+  fixture.events.set('S1-m003', { eventId: 'S1-m003', role: 'user', ts: '2026-11-19T00:02:00Z', text: correctionText });
+  fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: 'S1-m003', text: correctionText });
+  const p = createPipeline(fixture);
+  const a = p.ingest({ runKey: 'r1', claims: [claimOf()] });
+  p.decide(a[0].candidateId);
+  p.commit(a[0].candidateId, { opId: 'op-1', expected: expectedFor(p, a[0].candidateId) });
+  const r = p.correct({ text: correctionText, scope: 'repo:demo', evidence: [{ eventId: 'S1-m003', quote: correctionText }], opId: 'op-2' });
+  assert.equal(r.kind, 'correction');
+  assert.equal(r.decision, 'accept');
+  assert.equal(r.reason, 'correction-applied');
+  assert.equal(r.targetRecordId, 'tr-1');
+  const k = p.commit(r.candidateId, { opId: 'op-2', expected: expectedFor(p, r.candidateId) });
+  assert.equal(k.kind, 'committed');
+  assert.equal(p.truthRecords().find((t) => t.recordId === 'tr-1').superseded, true);
+});
+
+test('T-C79 纠正无候选（真相层没有该维度记录）→ 照常作为新事实落库', () => {
+  // 旧值从未入账时，更正就是新事实（09 §7 r3.3：无候选 tie=false，维持现状）
+  const fixture = baseFixture();
+  const correctionText = '超时说错了，应为 60';
+  fixture.events.set('S1-m003', { eventId: 'S1-m003', role: 'user', ts: '2026-11-19T00:02:00Z', text: correctionText });
+  fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: 'S1-m003', text: correctionText });
+  const p = createPipeline(fixture);
+  const a = p.ingest({ runKey: 'r1', claims: [claimOf()] });
+  p.decide(a[0].candidateId);
+  p.commit(a[0].candidateId, { opId: 'op-1', expected: expectedFor(p, a[0].candidateId) });
+  const r = p.correct({ text: correctionText, scope: 'repo:demo', evidence: [{ eventId: 'S1-m003', quote: correctionText }], opId: 'op-2' });
+  assert.equal(r.kind, 'correction');
+  assert.equal(r.decision, 'accept');
+  assert.equal(r.reason, 'policy-accept', '无目标 → 无关系新记录，首次接纳是 policy-accept');
+  assert.equal(r.targetRecordId, null);
+  const k = p.commit(r.candidateId, { opId: 'op-2', expected: expectedFor(p, r.candidateId) });
+  assert.equal(k.kind, 'committed');
+  assert.equal(p.truthRecords().length, 2, '新事实落库');
+  assert.equal(p.truthRecords()[1].relations.length, 0, '无目标 → 无 supersedes 关系');
+  assert.ok(p.holdAnnotations().every((h) => h.kind !== 'correction-target-ambiguous'));
+});
+
+test('T-C80 纠正 matcher 只在未被取代的记录里选目标（R3 变异 P10）', () => {
+  // matcher 若把已取代记录放进候选池，「数据库端口」的词面会让旧记录 tr-1 胜出——
+  // 关系指向已取代目标被丢弃后再经异议改指，白增版本、目标错报；排除已取代记录后必须直接命中 tr-2
+  const fixture = baseFixture();
+  const events = new Map([
+    ['S1-m001', { eventId: 'S1-m001', role: 'user', ts: '2026-11-19T00:00:00Z', text: '数据库端口是 8080' }],
+    ['S1-m002', { eventId: 'S1-m002', role: 'user', ts: '2026-11-19T00:01:00Z', text: '端口说错了，应该是 8081' }],
+    ['S1-m003', { eventId: 'S1-m003', role: 'user', ts: '2026-11-19T00:02:00Z', text: '数据库端口改成 9090' }],
+  ]);
+  fixture.events = events;
+  fixture.snapshots = createSnapshotStore();
+  for (const e of events.values()) fixture.snapshots.put({ sourceId: 'src-1', sourceEpoch: 1, eventId: e.eventId, text: e.text });
+  const p = createPipeline(fixture);
+  const a = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '数据库端口是 8080', subject: 'db', predicate: 'port', value: '8080', eventId: 'S1-m001', quote: '数据库端口是 8080' })] });
+  p.decide(a[0].candidateId);
+  p.commit(a[0].candidateId, { opId: 'op-1', expected: expectedFor(p, a[0].candidateId) });
+  const r1 = p.correct({ text: '端口说错了，应该是 8081', scope: 'repo:demo', evidence: [{ eventId: 'S1-m002', quote: '端口说错了，应该是 8081' }], opId: 'op-2' });
+  assert.equal(r1.decision, 'accept');
+  p.commit(r1.candidateId, { opId: 'op-2', expected: expectedFor(p, r1.candidateId) });
+  assert.equal(p.truthRecords()[0].supersededBy, 'tr-2');
+
+  const r2 = p.correct({ text: '数据库端口改成 9090', scope: 'repo:demo', evidence: [{ eventId: 'S1-m003', quote: '数据库端口改成 9090' }], opId: 'op-3' });
+  assert.equal(r2.kind, 'correction');
+  assert.equal(r2.decision, 'accept');
+  assert.equal(r2.reason, 'correction-applied');
+  assert.equal(r2.targetRecordId, 'tr-2', '必须命中当前有效记录，而不是词面更重的已取代记录 tr-1');
+  assert.equal(p.get(r2.candidateId).droppedRelations.length, 0, '不得先选已取代目标再丢弃');
+  assert.equal(p.get(r2.candidateId).meta.version, 1, '一次 decide 内直接命中，不得靠异议路径改指（版本不变）');
+  const k = p.commit(r2.candidateId, { opId: 'op-3', expected: expectedFor(p, r2.candidateId) });
+  assert.equal(k.kind, 'committed');
+  assert.equal(p.truthRecords()[1].supersededBy, 'tr-3');
+  assert.deepEqual(
+    p.truthRecords().filter((t) => !t.superseded).map((t) => `${t.recordId}=${t.assertion.value}`),
+    ['tr-3=9090'],
   );
 });

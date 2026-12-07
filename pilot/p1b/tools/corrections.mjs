@@ -80,15 +80,16 @@ function targetScore(record, { cleanedText, textDigits }) {
   return overlap + (valueHit ? 2 : 0);
 }
 
-// 在候选池里取唯一最高分（≥ TARGET_MIN_SCORE）；并列最高分 → 不选目标（fail-closed）。
-// 返回 { hit, blocked }：blocked=true 表示池内并列最高且达到阈值——上层应 fail-closed，不再退化到别的池。
+// 在候选池里取唯一最高分（≥ TARGET_MIN_SCORE）；三种结果（r3.3，09 §7）：
+// 唯一最高分 → hit；并列最高分（≥2 条且达到阈值）→ tie=true 并带并列记录 id 列表（fail-closed，上层判 hold）；
+// 最高分 < 阈值 → 无候选（tie=false）。
 function pickBest(records, ctx) {
   const scored = records.map((t) => ({ t, score: targetScore(t, ctx) }));
   const bestScore = scored.reduce((m, { score }) => Math.max(m, score), 0);
-  if (bestScore < TARGET_MIN_SCORE) return { hit: null, blocked: false };
+  if (bestScore < TARGET_MIN_SCORE) return { hit: null, tie: false, tiedRecordIds: [] };
   const top = scored.filter(({ score }) => score === bestScore);
-  if (top.length !== 1) return { hit: null, blocked: true };
-  return { hit: { target: top[0].t, matcher: ctx.matcher }, blocked: false };
+  if (top.length !== 1) return { hit: null, tie: true, tiedRecordIds: top.map(({ t }) => t.recordId) };
+  return { hit: { target: top[0].t, matcher: ctx.matcher }, tie: false, tiedRecordIds: [] };
 }
 
 function pickTarget(truth, { text, scope }) {
@@ -98,19 +99,22 @@ function pickTarget(truth, { text, scope }) {
 
   // 精确：有 predicate 的记录按极大公共子串 + 值数字命中打分
   const exact = pickBest(sameScope.filter((t) => t.assertion?.predicate), { cleanedText, textDigits, matcher: 'exact' });
-  if (exact.hit) return exact.hit;
-  if (exact.blocked) return { target: null, matcher: 'exact' };
+  if (exact.hit) return { ...exact.hit, tie: false, tiedRecordIds: [] };
+  // r3.3：精确路径并列 → 直接 fail-closed，**不得**退化到缺 predicate 池（P17）
+  if (exact.tie) return { target: null, matcher: 'exact', tie: true, tiedRecordIds: exact.tiedRecordIds };
 
   // 退化：缺 predicate 时用同一套计分（r3.2），标 matcher=degraded
   const degraded = pickBest(sameScope.filter((t) => !t.assertion?.predicate), { cleanedText, textDigits, matcher: 'degraded' });
-  if (degraded.hit) return degraded.hit;
-  return { target: null, matcher: 'exact' };
+  if (degraded.hit) return { ...degraded.hit, tie: false, tiedRecordIds: [] };
+  if (degraded.tie) return { target: null, matcher: 'degraded', tie: true, tiedRecordIds: degraded.tiedRecordIds };
+  return { target: null, matcher: 'exact', tie: false, tiedRecordIds: [] };
 }
 
 /**
  * matchCorrection({ text, truth, scope, role }) →
- *   { kind, targetRecordId, newValue, matcher, reason }
+ *   { kind, targetRecordId, newValue, matcher, reason, tie, tiedRecordIds }
  * kind ∈ CORRECTION_KINDS ∪ {null}
+ * tie（r3.3）：目标定位并列最高分时 true（附 tiedRecordIds）；唯一命中 / 无候选为 false。
  */
 // M4：newValue 只在更正标记之后的窗口内取数，并剔除被否定/被对照的值与旧值本身
 export const CORRECTION_WINDOW = 40;
@@ -167,25 +171,25 @@ export function pickNewValue(t, existingValue) {
 
 export function matchCorrection({ text, truth = [], scope = null, role = 'user' } = {}) {
   const t = String(text ?? '');
-  if (!t.trim()) return { kind: null, targetRecordId: null, newValue: null, matcher: 'exact', reason: '空文本' };
+  if (!t.trim()) return { kind: null, targetRecordId: null, newValue: null, matcher: 'exact', tie: false, tiedRecordIds: [], reason: '空文本' };
 
-  const { target, matcher } = pickTarget(truth, { text: t, scope });
+  const { target, matcher, tie, tiedRecordIds } = pickTarget(truth, { text: t, scope });
   // m3：目标须有足够置信（打分 ≥2），否则视为无目标（避免 supersede 同名错记录）
   const targetRecordId = target?.recordId ?? null;
   const existingValue = target?.assertion?.value != null ? String(target.assertion.value) : null;
   // N3 补：文本声明「保持/不变/仍用 <既有值>」时不得覆盖该记录（无人值守 fail-closed，交人工复核）
   if (existingValue && isKept(t, existingValue)) {
     if (RETRACTION_RE.test(t)) {
-      return { kind: 'retraction', targetRecordId, newValue: null, matcher, confidence: 0.9, reason: '撤回式：既有值保持不变' };
+      return { kind: 'retraction', targetRecordId, newValue: null, matcher, tie, tiedRecordIds, confidence: 0.9, reason: '撤回式：既有值保持不变' };
     }
     // 非撤回式但显式保持 → 不覆盖、不产候选（交人工复核）
-    return { kind: null, targetRecordId: null, newValue: null, matcher: 'exact', confidence: 0.5, reason: '既有值被显式保持' };
+    return { kind: null, targetRecordId: null, newValue: null, matcher: 'exact', tie: false, tiedRecordIds: [], confidence: 0.5, reason: '既有值被显式保持' };
   }
   const newValue = pickNewValue(t, existingValue);
 
   // m5：确定性置信度（exact 依赖 predicate/值精确命中，degraded 走 text+about 退化）
   const confidence = matcher === 'exact' ? 0.9 : 0.6;
-  const base = { targetRecordId, newValue, matcher, confidence };
+  const base = { targetRecordId, newValue, matcher, confidence, tie, tiedRecordIds };
 
   // 1) retraction：撤回式且没有可用的新值
   if (RETRACTION_RE.test(t) && newValue === null) {

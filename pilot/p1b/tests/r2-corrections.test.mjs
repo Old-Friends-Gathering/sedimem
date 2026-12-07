@@ -196,6 +196,10 @@ test('T-C71 目标定位：同时提及两条记录 → 并列判空；与任何
   ];
   const r = matchCorrection({ text: '端口和超时都说错了', truth, scope: 'repo:demo' });
   assert.equal(r.targetRecordId, null, JSON.stringify(r));
+  // r3.3：并列带 tie 标记与并列记录 id 列表（correct() 据此判 hold，不产候选）
+  assert.equal(r.tie, true, JSON.stringify(r));
+  assert.deepEqual(r.tiedRecordIds, ['tr-port', 'tr-timeout']);
   const r2 = matchCorrection({ text: '改好了，已经没问题了', truth, scope: 'repo:demo' });
   assert.equal(r2.targetRecordId, null, JSON.stringify(r2));
+  assert.equal(r2.tie, false, JSON.stringify(r2));
 });

@@ -182,7 +182,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 **纠正 matcher（B7.5 落地）**：输入是新事件文本 + 现有真相层，输出 `{kind, targetRecordId, newValue, confidence}`，`kind` 取上表七类的闭集：`correction` / `retraction` / `quote` / `assistant-claim` / `cross-scope` / `tool-failure` / `disputed`。判定顺序固定：`retraction`（撤回式且无新值）→ **`cross-scope` 守卫**（出现「另一个项目/其他项目/other project」等跨项目表述时，一律不得作为本 scope 记录的纠正，先于其它类判定）→ `correction`（更正式且新值可解析）→ `quote`（引用标记）→ `assistant-claim`（角色=assistant 自称完成）→ `tool-failure`（退出码非 0/失败词）→ `disputed`（两来源冲突且不可判定）→ 不命中则 `null`（不是纠正）。
 
 - `disputed` 的落地语义：**只落 hold 注解**（`holdAnnotations()` 记 `{kind:'disputed', reason:'unresolved'}`），不产生候选、不写真相层——不可判定不是「可消解异议」，不得进入行 8。
-- 目标定位打分：优先 `predicate` 记录，按 claim 词面公共子串 + 值数字命中打分取最高；无 `predicate` 记录时才退化 `scope+文本重合` 并标 `matcher=degraded`（`degraded` 不改变类判定结果，只影响审计口径）。r3.2：计分前做预处理——两侧都去空白与句末标点、**数字整体剔除**（数字碎片 `80`/`08` 不得参与匹配）、常见两字虚词与纠正标记词（已经/不是/应该/说错…）剔除；分值 = 两侧「极大公共子串」的长度之和（**长度 ≥2 才计**，长度 1 的零星重合计 0 分）+（记录旧值的数字出现在纠正文本里 → +2，按数值相等比较），阈值仍 ≥2；精确路径并列最高分 → 不选目标（fail-closed），退化路径用同一套计分。
+- 目标定位打分：优先 `predicate` 记录，按 claim 词面公共子串 + 值数字命中打分取最高；无 `predicate` 记录时才退化 `scope+文本重合` 并标 `matcher=degraded`（`degraded` 不改变类判定结果，只影响审计口径）。r3.2：计分前做预处理——两侧都去空白与句末标点、**数字整体剔除**（数字碎片 `80`/`08` 不得参与匹配）、常见两字虚词与纠正标记词（已经/不是/应该/说错…）剔除；分值 = 两侧「极大公共子串」的长度之和（**长度 ≥2 才计**，长度 1 的零星重合计 0 分）+（记录旧值的数字出现在纠正文本里 → +2，按数值相等比较），阈值仍 ≥2；退化路径用同一套计分，精确路径并列后**不得**退化到缺 predicate 池。r3.3：目标定位有**三种结果**——① **唯一最高分** → 选定该记录；② **并列**（≥2 条同处最高分且达到阈值）→ fail-closed 不选目标，`matchCorrection` 返回 `tie: true` 与并列记录 id 列表；③ **无候选**（最高分 < 阈值）→ 视为无目标（`tie: false`）。`correct()` 对 `correction` / `retraction` 的**并列**不建候选、不写真相层：只落 hold 注解（`reason=unresolved`、`kind=correction-target-ambiguous`、带候选记录 id 列表）并返回 `hold`——「端口和超时都说错了，端口应为 9090、超时应为 60」不得退化成只带一个新值的无关系新记录（旧值 8080 与 30 继续有效）；撤回式并列同样 hold（不撤回任何记录）；其余 kind 不受并列影响；**无候选**时维持「作为新事实落库」——旧值从未入账时，更正就是新事实。
 - 落地用例：`pilot/p1b/tests/corrections.test.mjs`（C-1..C-9）+ `pilot/p1b/tests/pipeline.test.mjs` 的 T-C27（`correct()` 全链）/T-C28（`disputed` 只 hold）。
 
 - 匹配键优先 `scope+subject+predicate`；缺 `predicate` 时退化为 `scope+about+归一文本`，并在 run 事件标 `correctionMatcher=degraded`（本批落地后仍为 degraded，因为 01 的 `predicate` 是 planned 扩展）。
@@ -216,6 +216,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 
 - `noop`/`merge` 必须留持久收据（`opId → 目标记录`），重放不得产生第二条事实。
 - **提交必带 CAS、写前复核（r3.1，独立审核修订）**：`commit` 不允许省略 `expected`（三元组缺失即 `E_EXPECTED_REQUIRED`，否则两条互斥候选可以先后落库而不过 CAS）；通过 CAS 之后、追加真相层之前再核对三项，任一不符即抛错且不写——`scope` 仍等于来源绑定 `scope`（`E_SCOPE_MISMATCH`）、候选的语义键未变（`E_CANDIDATE_MUTATED`）、按当前事件重新解析得到的 `evidenceHash` 等于决策时的值（`E_EVIDENCE_CHANGED`）。管线的读取接口（候选、真相层、hold 注解、审计日志、隔离队列）一律返回深拷贝；`ingest` 的入参在进入管线时深拷贝，管线不持有调用方的对象——外部改不动内部状态，也改不了已经过矩阵的断言。不经决策矩阵直接写真相层的入口只有 `seedTruthRecord` 一种，且只在显式开启 `testHooks` 的管线上挂载——生产管线对象上没有这个入口，测试夹具必须显式声明才拿得到；它只用于铺测试的初始真相层，不得用于生产写入。**r3.2 补充**：CAS 多核对一维——`expected.expectedTruthRevision` 必须**同时等于**当前真相版本与**决策时刻**的版本（`lastDecision.expectedTruthRevision`，随 `decide()` 返回值携带），只对「提交时刻」拼接的 expected 视为冲突，走刷新重评（重评后仍对不上 → `hold/cas-conflict`）——否则两条互斥候选用「提交时刻」的版本拼 CAS 会先后落库；候选带的关系目标在锁内**再查一次**，决策后已被取代 → 不写，返回 `hold/unresolved/relation-target-superseded` 并把候选置回 `pending`；`events` 进入管线即**深拷贝**（调用方后续改动自己的事件表不影响已决策的结论），快照仓是带方法的对象、**按引用持有**——它是证据防篡改比对的依据，调用方后续 `put` 只会让写前复核抛 `E_EVIDENCE_CHANGED`，不会放行；故障注入与测试接口（`failAuditOnOp` / `clearAuditPending` / `forceReceiptDrift` / `mutateCandidate` / `seedTruthRecord`）只在 `testHooks` 下挂载，生产管线对象上不存在（`reconcile`、`revokeEpoch` 是生产接口）；`ingest` 入参**整批先深拷贝**，任一条不可克隆 → `E_INVALID_ARG`（消息写明第几条、哪个字段）且不留半批。
+- **提交的重评语义（r3.3，独立审核 R3 修订）**：CAS「相符」= **四项全等**——`expected.candidateVersion === 候选当前版本`、`expected.evidenceHash` 非空且等于候选证据 hash、`expected.expectedTruthRevision === 当前真相版本`、`expected.expectedTruthRevision === 决策时刻的版本`。相符 → 不重评，直接走写前复核（正常路径耗时不变）。任一不符 → **重评一次**（`decide(candidateId, {opId})`；不循环、不盲写、**不改候选版本**——r3.2 的「刷新递增版本」废弃，`maxCasRefresh` 仅作配置兼容保留，注释标明 r3.3 起单次重评，返回值 `refreshed ∈ {0,1}`）：重评结论非 accept → 原样返回（hold / rejected，带原因）；重评仍 accept → 候选本身必须没被改写——`expected.candidateVersion === 候选当前版本` 且 `expected.evidenceHash`（非空）`=== 候选证据 hash`，即**只有真相版本一维陈旧、而重评已确认当前真相下仍可接纳** → 继续写前复核并落库；对不上 → `hold/cas-conflict`（`refreshed=1`），候选回 pending。「先全部 decide、再逐个 commit」的批量用法由此不再把后续合法候选永久卡死（重评 accept 后可落库，不会带着未消解 hold 抛 `E_HOLD_UNRESOLVED`）。配套三条：① `decide` 得到 accept 时**清除候选上的未消解 hold**（`holds` 数组保留历史，供 `holdAnnotations()` 审计）；② `decide` 开头对候选已有的每条 `supersedes` 关系用同一实现（`validateRelation`）**复校验**——目标已被取代 / 不存在 / scope 不符 → 从 `relations` 移除并记入 `droppedRelations`（reason 用校验函数给的那个），陈旧关系不再带入提交，纠正可经异议路径改指向当前有效记录（同一纠正重新 ingest 为 noop 时也不再永久无法进入）；③ `cas-conflict` 与 `relation-target-superseded` 两种 hold 的注解（`holdAnnotations()` 可见）必须带明细——`mismatched`（哪几维不符）、`expected` / `actual`（四元组 candidateVersion / evidenceHash / expectedTruthRevision / decisionExpectedTruthRevision 的值）、关系目标被取代时的 `targetRecordId` 与 `supersededBy`。`E_HOLD_UNRESOLVED`（带未消解 hold 不得提交）、`E_EXPECTED_REQUIRED`、`E_CANDIDATE_MUTATED`、`E_SCOPE_MISMATCH`、`E_EVIDENCE_CHANGED` 与**锁内关系目标复查**全部保留。**对外 `ingest` 只收 `{runKey, claims}` 两个字段**，内部开关（`pipelineRelations`，仅 `correct()` 可设）不得被调用方透传。
 
 ## 9. R8：事件、用量与降级（接 [07](07-benefits-observability.md)）
 
@@ -291,6 +292,19 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | T-C65..T-C71 | 聊天纠正：matcher 生成的取代关系不做 subject/predicate 校验（抽取器自带的照旧丢弃）；目标定位计分——数字整体剔除（数字碎片不参与匹配）、虚词与纠正标记词剔除、极大公共子串长度和（≥2 才计）、精确路径并列最高分 → 不选目标、中英文纠正各自选到对应记录；链式纠正逐条取代当前有效记录 |
 | R6-16 | CORPUS 相对仓库根解析（绝对路径），从任意 cwd 调用 `loadCorpus(CORPUS)` 都能读到（子进程验证） |
 | R6-17..R6-19 | `runReference` 的 `contentDigest` 分别随 `totals`、`rowHistogram`、`scenarioCount` 变化而变化 |
+
+**r3.3 新增 / 修订（管线层，独立审核 R3 修订；载体 `pilot/p1b/tests/pipeline.test.mjs` / `pilot/p1b/tests/corrections.test.mjs` / `pilot/p1b/tests/r2-corrections.test.mjs`）**：
+
+| ID | 断言（一句话） |
+|---|---|
+| T-C72 | 对外 `ingest` 只收 `{runKey, claims}`：带 `pipelineRelations: true` 的外部 ingest 仍按 `subject-predicate-missing` 丢弃关系（内部开关不得透传） |
+| T-C73 | 批量「先全部 decide、再逐个 commit」：互不冲突的合法候选在决策时刻 expected 下全部 committed（真相层 n 条） |
+| T-C74 | cas-conflict hold 的候选重评 accept 后 hold 清空（`holds` 留痕），用新决策时刻 expected 可提交（不再永久 `E_HOLD_UNRESOLVED`） |
+| T-C75 | 重评后候选内容被改写（testHooks 注入版本变化）→ `hold/cas-conflict` 不落库，注解带 `mismatched` / `expected` / `actual` |
+| T-C76..T-C79 | 纠正目标并列 → `hold`（注解 `correction-target-ambiguous` 带候选 id 列表，真相层无新增）；撤回式并列 → hold 不撤回任何记录；唯一目标 → 照常 correction-applied；无候选 → 照常作为新事实落库 |
+| T-C13（r3.3 改） | CAS 冲突 → 单次重评后仍不符 → `hold/cas-conflict`：`refreshed >= 1`、**候选版本不变**（r3.2 的「刷新递增版本」废弃）、注解 `mismatched` 含 `evidenceHash` |
+| T-C60（r3.3 改） | decide 复校验既有关系：决策时目标已被取代 → 关系移入 `droppedRelations`、`relations` 清空；锁内关系目标复查经测试注入通道可达 → `hold(unresolved, relation-target-superseded)`，注解带 `targetRecordId` / `supersededBy` |
+| C-15 / C-16 | matcher 并列判定：并列返回 `tie: true` 与并列记录 id 列表、无候选 `tie: false`；精确路径并列后不退化到缺 predicate 池 |
 
 ### 10.1 桩通过 ≠ 放行（反「桩绿灯」）
 
