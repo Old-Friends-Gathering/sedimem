@@ -11,10 +11,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { captureTask } from '../../src/session/capture.js';
+import { cwdToSessionSlug } from '../../src/session/transcript.js';
 import {
   decodeProtobuf, agyStepToTurn, readAgyConversation, findAgyConversationById,
-  findLatestAgyConversation, agyConversationsRoot, agySummariesDb, cwdToSessionSlug,
-} from '../../src/session/transcript.js';
+  findLatestAgyConversation, agyConversationsRoot, agySummariesDb,
+} from '../../src/session/transcript-agy.js';
 import { readSegments } from '../../src/session/ledger.js';
 
 // postToolAutoCapture / rememberSession 用模块常量 MEMO_HOME（import 时固化）：

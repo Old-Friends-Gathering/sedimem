@@ -17,10 +17,9 @@ import { newId } from '../core/ids.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
 import { appendSegment, coveredSeqs, SEGMENT_LIMITS } from './ledger.js';
-import {
-  compactTranscript, findAgyConversationById, readAgyConversation,
-  readClaudeSession, readCodexSession, readDshTranscript,
-} from './transcript.js';
+import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
+import { readClaudeSession } from './transcript-claude.js';
+import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
 const SUMMARY_EDGE_CHARS = 120;

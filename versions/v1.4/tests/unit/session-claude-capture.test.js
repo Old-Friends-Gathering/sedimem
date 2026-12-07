@@ -7,10 +7,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { captureTask } from '../../src/session/capture.js';
+import { cwdToSessionSlug } from '../../src/session/transcript.js';
 import {
   cwdToClaudeSlug, claudeRecordToTurn, findClaudeTranscriptById,
-  findLatestClaudeTranscript, readClaudeSession, cwdToSessionSlug,
-} from '../../src/session/transcript.js';
+  findLatestClaudeTranscript, readClaudeSession,
+} from '../../src/session/transcript-claude.js';
 import { readSegments } from '../../src/session/ledger.js';
 
 // postToolAutoCapture / rememberSession 用模块常量 MEMO_HOME（import 时固化）：
@@ -364,4 +365,102 @@ test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，�
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+// ── 10. wrapper: 宿主注入的伪用户行过滤（B4）───────────────────────
+// 真实 Claude Code 转录里约一半「user 发言」是宿主自己注入的（system-reminder / 命令回显 /
+// 任务通知），不是用户说的话。以下全部现场构造合成记录，不含任何真实会话内容。
+const W_TS = '2026-12-01T10:00:00.000Z';
+const userRec = (content) => ({ type: 'user', timestamp: W_TS, message: { role: 'user', content } });
+
+test('wrapper:claudeRecordToTurn — 字符串正文整段是 system-reminder → null（允许首尾空白）', () => {
+  assert.equal(claudeRecordToTurn(userRec('<system-reminder>\nxxx\n</system-reminder>')), null);
+  assert.equal(claudeRecordToTurn(userRec('  <system-reminder>带首尾空白</system-reminder>\n')), null);
+  // 多段 reminder 拼在一条里，删完为空同样不成 turn
+  assert.equal(claudeRecordToTurn(userRec('<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>')), null);
+});
+
+test('wrapper:claudeRecordToTurn — reminder 后接真实正文 → text 是删掉 reminder 后的文本', () => {
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('<system-reminder>\na\n</system-reminder>\n把端口改成 8081')),
+    { role: 'user', text: '把端口改成 8081', ts: W_TS },
+  );
+  // 夹在中间的 reminder 片段也删（全局替换），前后正文保留
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('先说结论。<system-reminder>别删这句以外的</system-reminder>\n再说一句。')),
+    { role: 'user', text: '先说结论。\n再说一句。', ts: W_TS },
+  );
+});
+
+test('wrapper:claudeRecordToTurn — 六种宿主标签开头的正文 → null', () => {
+  for (const tag of ['command-name', 'command-message', 'command-args', 'local-command-stdout', 'local-command-stderr', 'task-notification']) {
+    assert.equal(claudeRecordToTurn(userRec(`<${tag}>/clear</${tag}>`)), null, tag);
+    assert.equal(claudeRecordToTurn(userRec(`<${tag}>第一行\n第二行\n</${tag}>`)), null, `${tag} 跨行`);
+  }
+});
+
+test('wrapper:claudeRecordToTurn — 块数组：整块 reminder 丢弃；块内混排走删片段规则；tool_result 不受影响', () => {
+  const turn = claudeRecordToTurn(userRec([
+    { type: 'text', text: '<system-reminder>x</system-reminder>' },
+    { type: 'text', text: '真实问题' },
+    { type: 'tool_result', tool_use_id: 'toolu_synthetic_009', content: 'x' },
+  ]));
+  assert.deepEqual(turn, { role: 'user', text: '真实问题', ts: W_TS });
+  // 整块判定带首尾空白照样丢弃
+  const pad = claudeRecordToTurn(userRec([
+    { type: 'text', text: '\n<system-reminder>前后有空白</system-reminder> ' },
+    { type: 'text', text: '真正的提问' },
+  ]));
+  assert.equal(pad.text, '真正的提问');
+  // 块内不是「整块 reminder」→ 不整块丢弃；拼接后按字符串规则删片段
+  const mixed = claudeRecordToTurn(userRec([{ type: 'text', text: '<system-reminder>a</system-reminder>\n块内真实正文' }]));
+  assert.deepEqual(mixed, { role: 'user', text: '块内真实正文', ts: W_TS });
+});
+
+test('wrapper:claudeRecordToTurn — 块数组只有 reminder 块 → null；assistant 行不过滤（含整段 reminder）', () => {
+  assert.equal(claudeRecordToTurn(userRec([{ type: 'text', text: '<system-reminder>只有这个</system-reminder>' }])), null);
+  const assistant = {
+    type: 'assistant', timestamp: '2026-12-01T10:00:01.000Z',
+    message: { role: 'assistant', content: [{ type: 'text', text: '回答：即使含 <system-reminder>x</system-reminder> 也不该被过滤。' }] },
+  };
+  assert.deepEqual(
+    claudeRecordToTurn(assistant),
+    { role: 'assistant', text: '回答：即使含 <system-reminder>x</system-reminder> 也不该被过滤。', ts: '2026-12-01T10:00:01.000Z' },
+  );
+  const assistantAll = {
+    type: 'assistant', timestamp: '2026-12-01T10:00:02.000Z',
+    message: { role: 'assistant', content: '<system-reminder>整段也是 assistant 行</system-reminder>' },
+  };
+  assert.deepEqual(
+    claudeRecordToTurn(assistantAll),
+    { role: 'assistant', text: '<system-reminder>整段也是 assistant 行</system-reminder>', ts: '2026-12-01T10:00:02.000Z' },
+  );
+});
+
+test('wrapper:claudeRecordToTurn — 普通用户发言（无包装）照常成 turn', () => {
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('普通用户发言，无任何包装。')),
+    { role: 'user', text: '普通用户发言，无任何包装。', ts: W_TS },
+  );
+  // 只是提到 reminder 这个词、没有标签包裹的正文不受影响
+  assert.deepEqual(
+    claudeRecordToTurn(userRec('请问 system-reminder 这个词是什么意思？')),
+    { role: 'user', text: '请问 system-reminder 这个词是什么意思？', ts: W_TS },
+  );
+});
+
+test('wrapper:readClaudeSession — 合成夹具端到端：伪用户行不进 turns、无以 < 开头的文本且数量正确', () => {
+  const tx = readClaudeSession({ projectsRoot: FIXTURES, file: path.join(FIXTURES, 'wrapper.jsonl') });
+  assert.equal(tx.events, 8, '8 条记录全计入 events');
+  assert.equal(tx.badLines, 0, '夹具无坏行');
+  assert.equal(tx.turns.length, 4, '恰好 4 条成 turn');
+  for (const t of tx.turns) {
+    assert.ok(!t.text.startsWith('<'), `turn 文本不以 < 开头：${t.text.slice(0, 30)}`);
+  }
+  assert.deepEqual(tx.turns.map((t) => t.text), [
+    '把端口改成 8081',
+    '真实问题',
+    '回答：即使含 <system-reminder>x</system-reminder> 也不该被过滤。',
+    '普通用户发言，无任何包装。',
+  ]);
 });

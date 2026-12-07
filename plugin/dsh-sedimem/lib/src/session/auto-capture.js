@@ -20,14 +20,14 @@ import path from 'node:path';
 
 import { defaultPolicy } from '../config/policy.js';
 import { systemClock } from '../core/clock.js';
-import { cwdToSessionSlug } from './transcript.js';
+import { cwdToSessionSlug, findCodexRolloutById, findLatestCodexRollout } from './transcript.js';
 import { readBoundSessionIds, rememberSession } from './ledger.js';
+import { findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
 import {
-  findAgyConversationById, findClaudeTranscriptById, findCodexRolloutById,
-  findLatestAgyConversation, findLatestClaudeTranscript, findLatestCodexRollout,
+  findAgyConversationById, findLatestAgyConversation,
   agyConversationsRoot as defaultAgyConversationsRoot,
   agySummariesDb as defaultAgySummariesDb,
-} from './transcript.js';
+} from './transcript-agy.js';
 import { detectHarnessEnv } from './harnesses.js';
 import { createLlmPort } from '../llm/port.js';
 
