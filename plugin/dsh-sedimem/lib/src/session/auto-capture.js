@@ -22,7 +22,11 @@ import { defaultPolicy } from '../config/policy.js';
 import { systemClock } from '../core/clock.js';
 import { cwdToSessionSlug } from './transcript.js';
 import { readBoundSessionIds, rememberSession } from './ledger.js';
-import { findCodexRolloutById, findLatestCodexRollout } from './transcript.js';
+import {
+  findClaudeTranscriptById, findCodexRolloutById, findLatestClaudeTranscript,
+  findLatestCodexRollout,
+} from './transcript.js';
+import { detectHarnessEnv } from './harnesses.js';
 import { createLlmPort } from '../llm/port.js';
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -148,23 +152,56 @@ export function codexIdFromPath(file) {
   return m ? m[1] : path.basename(String(file)).replace(/^rollout-/, '').replace(/\.jsonl$/, '');
 }
 
+/** Claude Code 转录根（~/.claude/projects；测试可注入）。 */
+function claudeProjectsRoot() {
+  return path.join(process.env.HOME ?? os.homedir(), '.claude', 'projects');
+}
+
+/** 探测 Claude Code 转录的 stat（不存在返回 null）。 */
+export function probeClaudeTranscript({ file } = {}) {
+  if (!file) return null;
+  try {
+    const st = statSync(file);
+    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: claudeSessionIdFromPath(file), file, kind: 'claude' };
+  } catch {
+    return null;
+  }
+}
+
+/** 从转录文件名取 Claude session id（<uuid>.jsonl）；找不到就返回去扩展名的 basename。 */
+export function claudeSessionIdFromPath(file) {
+  const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(String(file));
+  return m ? m[1] : path.basename(String(file)).replace(/\.jsonl$/, '');
+}
+
 /**
- * 解析一个绑定会话的来源：先 DSH，再 Codex。
- * 返回 {kind:'dsh'|'codex', file?} 或 null；不读全文，只做 stat/文件名。
+ * 解析一个绑定会话的来源：先 DSH，再 Codex，最后 Claude Code。
+ * 返回 {kind:'dsh'|'codex'|'claude', file?} 或 null；不读全文，只做 stat/文件名。
  */
-export function resolveSessionSource({ sessionId, cwd, sessionsRoot, codexRoot, lookbackDays = 2, now = Date.now() } = {}) {
+export function resolveSessionSource({ sessionId, cwd, sessionsRoot, codexRoot, claudeRoot, lookbackDays = 2, now = Date.now() } = {}) {
   if (sessionId) {
     const dsh = probeTranscript({ cwd, sessionsRoot, sessionId });
     if (dsh) return { kind: 'dsh', probe: dsh };
-    const file = findCodexRolloutById(codexRoot || codexSessionsRoot(), sessionId);
-    if (file) return { kind: 'codex', file, probe: probeCodexTranscript({ file }) };
+    const codexFile = findCodexRolloutById(codexRoot || codexSessionsRoot(), sessionId);
+    if (codexFile) return { kind: 'codex', file: codexFile, probe: probeCodexTranscript({ file: codexFile }) };
+    const claudeFile = findClaudeTranscriptById(claudeRoot || claudeProjectsRoot(), sessionId);
+    if (claudeFile) return { kind: 'claude', file: claudeFile, probe: probeClaudeTranscript({ file: claudeFile }) };
     return null;
   }
   if (cwd) {
     const dsh = probeTranscript({ cwd, sessionsRoot });
     if (dsh) return { kind: 'dsh', probe: dsh };
-    const file = findLatestCodexRollout({ sessionsRoot: codexRoot || codexSessionsRoot(), cwd, lookbackDays, now });
-    if (file) return { kind: 'codex', file, probe: probeCodexTranscript({ file }), sessionId: codexIdFromPath(file) };
+    const codexFile = findLatestCodexRollout({ sessionsRoot: codexRoot || codexSessionsRoot(), cwd, lookbackDays, now });
+    if (codexFile) return { kind: 'codex', file: codexFile, probe: probeCodexTranscript({ file: codexFile }), sessionId: codexIdFromPath(codexFile) };
+    const claudeFile = findLatestClaudeTranscript({ projectsRoot: claudeRoot || claudeProjectsRoot(), cwd, lookbackDays, now });
+    if (claudeFile) {
+      return {
+        kind: 'claude',
+        file: claudeFile,
+        probe: probeClaudeTranscript({ file: claudeFile }),
+        sessionId: claudeSessionIdFromPath(claudeFile),
+      };
+    }
   }
   return null;
 }
@@ -246,7 +283,7 @@ export function decideAutoCapture({ memoHome, taskId, policy = defaultPolicy, cl
 export async function maybeAutoCapture({
   memoHome, taskId, cwd = CAPTURE_CWD, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
   captureTaskImpl, probe, force = false, requireLedger = true, captureOnClose = false, llmPort,
-  sourceKind, codexFile, codexRoot,
+  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot,
 } = {}) {
   try {
     if (captureOnClose && !captureOnCloseEnabled(policy)) return { ran: false, reason: 'capture-on-close-disabled' };
@@ -254,14 +291,21 @@ export async function maybeAutoCapture({
     // 绑定优先级：显式参数/env（MCP 层注入）→ meta.json.hostSessionId（memo session bind，agent shell
     // 里有 DSH_SESSION_ID 而宿主 spawn 的 server 进程没有——issue #225 后续）。都不在才退 cwd slug。
     const sid = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
-    const resolved = sourceKind
-      ? { kind: sourceKind, file: codexFile }
-      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, now: nowMs(clock) });
+    let resolved = sourceKind
+      ? { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : codexFile }
+      : resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, now: nowMs(clock) });
+    // 显式 sourceKind 但没带转录文件（挂车层只注入 env 会话 id 的形态）：仍按同源把文件解析出来
+    if (sourceKind && !resolved.file) {
+      const found = resolveSessionSource({ sessionId: sid, cwd, sessionsRoot, codexRoot, claudeRoot, now: nowMs(clock) });
+      if (found && found.kind === sourceKind) resolved = found;
+    }
     const kind = resolved?.kind ?? 'dsh';
-    const resolvedFile = resolved?.file ?? codexFile;
+    const resolvedFile = resolved?.file ?? (kind === 'claude' ? claudeFile : codexFile);
     const tx = probe ?? (kind === 'codex'
       ? probeCodexTranscript({ file: resolvedFile })
-      : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
+      : kind === 'claude'
+        ? probeClaudeTranscript({ file: resolvedFile })
+        : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
     const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx, state, force, requireLedger });
     if (!d.ok) return { ran: false, reason: d.reason, ...(d.waitMs !== undefined ? { waitMs: d.waitMs } : {}) };
     const now = nowMs(clock);
@@ -283,6 +327,7 @@ export async function maybeAutoCapture({
       memoHome, taskId, cwd, mode, sessionId: sid,
       sourceKind: kind,
       ...(kind === 'codex' ? { codexFile: resolvedFile, codexSessionsRoot: codexRoot } : {}),
+      ...(kind === 'claude' ? { claudeFile: resolvedFile, claudeProjectsRoot: claudeRoot } : {}),
       ...(port ? { llmPort: port } : {}),
     });
     writeAutoCaptureState(memoHome, taskId, {
@@ -361,17 +406,40 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
     if (!isAutoCaptureCandidateTool(toolName)) return null;
     const taskId = scope.slice('session:'.length);
     // MCP 层负责把宿主环境绑定进来：DSH 会话 id（精确）+ server 进程 cwd（兜底 slug）。
-    // Codex 没有 DSH_SESSION_ID，按「该 cwd 最近活跃的 Codex rollout」兜底；找到后同样自动登记。
-    let sid = overrides.sessionId || process.env.DSH_SESSION_ID || state?.sessionId || undefined;
+    // env 可经 overrides 注入（测试）；宿主判定一律走 detectHarnessEnv（harnesses.js 注册表）。
+    const env = overrides.env && typeof overrides.env === 'object' ? overrides.env : process.env;
+    const harness = detectHarnessEnv(env);
+    // 会话 id 取值顺序：显式注入 → DSH_SESSION_ID → CLAUDE_CODE_SESSION_ID → 之前登记的 state。
+    let sid = overrides.sessionId || env.DSH_SESSION_ID || env.CLAUDE_CODE_SESSION_ID || state?.sessionId || undefined;
     let source = {};
+    // 取到的会话 id 来自 CLAUDE_CODE_SESSION_ID（当前宿主是 Claude Code）→ 按 claude 转录捕获；
+    // 显式注入 / DSH id / state 回落时不在此定 kind，交给 resolveSessionSource 按 DSH→Codex→Claude 解析。
+    if (!overrides.sessionId && harness?.kind === 'claude'
+      && typeof harness.sessionId === 'string' && harness.sessionId !== ''
+      && sid === harness.sessionId) {
+      source = { sourceKind: 'claude' };
+    }
     if (!sid) {
+      // 没有 env 会话 id（Codex / 无宿主标记的进程）：先按「该 cwd 最近活跃的 Codex rollout」，
+      // 找不到再找「该 cwd 最近活跃的 Claude Code 转录」；找到则同样自动登记。
+      // 根目录可经 overrides 注入（测试）；缺省读真实宿主根。
+      const fallbackCwd = (typeof state?.cwd === 'string' && state.cwd) || CAPTURE_CWD;
       const file = findLatestCodexRollout({
-        sessionsRoot: codexSessionsRoot(),
-        cwd: (typeof state?.cwd === 'string' && state.cwd) || CAPTURE_CWD,
+        sessionsRoot: overrides.codexRoot || codexSessionsRoot(),
+        cwd: fallbackCwd,
       });
       if (file) {
         sid = codexIdFromPath(file);
         source = { sourceKind: 'codex', codexFile: file };
+      } else {
+        const claudeFile = findLatestClaudeTranscript({
+          projectsRoot: overrides.claudeRoot || claudeProjectsRoot(),
+          cwd: fallbackCwd,
+        });
+        if (claudeFile) {
+          sid = claudeSessionIdFromPath(claudeFile);
+          source = { sourceKind: 'claude', claudeFile };
+        }
       }
     }
     // agent 一旦在任务库上调用候选工具，就把当前会话登记进 meta.hostSessionIds：

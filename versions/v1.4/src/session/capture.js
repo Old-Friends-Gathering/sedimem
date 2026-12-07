@@ -17,7 +17,7 @@ import { newId } from '../core/ids.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
 import { appendSegment, coveredSeqs, SEGMENT_LIMITS } from './ledger.js';
-import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
+import { compactTranscript, readClaudeSession, readCodexSession, readDshTranscript } from './transcript.js';
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
 const SUMMARY_EDGE_CHARS = 120;
@@ -434,20 +434,22 @@ export function extractSegment({
 }
 
 /**
- * 捕获任务：读宿主转录（DSH / Codex）→ plan → 逐段 extract → append。
- * sourceKind='dsh'（默认）读 ~/.dsh/sessions；sourceKind='codex' 读 ~/.codex/sessions 的 rollout。
+ * 捕获任务：读宿主转录（DSH / Codex / Claude Code）→ plan → 逐段 extract → append。
+ * sourceKind='dsh'（默认）读 ~/.dsh/sessions；sourceKind='codex' 读 ~/.codex/sessions 的 rollout；
+ * sourceKind='claude' 读 ~/.claude/projects 的 JSONL 转录。
  * sessionId 省略即取该 cwd 下最新会话；Codex 需要 codexFile 或 sessionId。
  * dryRun=true 时只返回将写入的段，不落盘。无新 turn → {created:0, skipped:1, segments:[]}。
  * @param {{memoHome: string, taskId: string, cwd: string, mode?: string, llmPort?: object,
  *          dryRun?: boolean, sessionId?: string, sessionsRoot?: string, policy?: object,
- *          clock?: object, maxTurnsPerSegment?: number, sourceKind?: 'dsh'|'codex',
- *          codexSessionsRoot?: string, codexFile?: string}} args
+ *          clock?: object, maxTurnsPerSegment?: number, sourceKind?: 'dsh'|'codex'|'claude',
+ *          codexSessionsRoot?: string, codexFile?: string,
+ *          claudeProjectsRoot?: string, claudeFile?: string}} args
  * @returns {Promise<{created: number, skipped: number, segments: object[]}>}
  */
 export async function captureTask({
   memoHome, taskId, cwd, mode = 'rules', llmPort, dryRun = false,
   sessionId, sessionsRoot, policy, clock = systemClock, maxTurnsPerSegment,
-  sourceKind = 'dsh', codexSessionsRoot, codexFile,
+  sourceKind = 'dsh', codexSessionsRoot, codexFile, claudeProjectsRoot, claudeFile,
 } = {}) {
   if (typeof memoHome !== 'string' || memoHome === '') {
     throw err('E_INVALID_ARG', 'captureTask: memoHome 必填');
@@ -466,6 +468,11 @@ export async function captureTask({
       ? codexSessionsRoot
       : path.join(process.env.HOME ?? '', '.codex', 'sessions');
     tx = readCodexSession({ sessionsRoot: root, file: codexFile, sessionId });
+  } else if (sourceKind === 'claude') {
+    const root = typeof claudeProjectsRoot === 'string' && claudeProjectsRoot !== ''
+      ? claudeProjectsRoot
+      : path.join(process.env.HOME ?? '', '.claude', 'projects');
+    tx = readClaudeSession({ projectsRoot: root, file: claudeFile, sessionId, cwd });
   } else {
     const root = typeof sessionsRoot === 'string' && sessionsRoot !== ''
       ? sessionsRoot
@@ -490,7 +497,9 @@ export async function captureTask({
     const anchor = { path: tx.file, fromSeq: plan.fromSeq, toSeq: plan.toSeq };
     const source = sourceKind === 'codex'
       ? { kind: 'codex', path: tx.file, sessionId: tx.sessionId, events: tx.events }
-      : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
+      : sourceKind === 'claude'
+        ? { kind: 'claude', path: tx.file, sessionId: tx.sessionId, events: tx.events }
+        : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
     let extracted = extractSegment({
       turns: plan.turns,
       fromSeq: plan.fromSeq,
