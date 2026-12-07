@@ -1,6 +1,8 @@
-// A6 新建、r3.2 扩充：lexicons.mjs 词表逐项用例（表驱动 + 结构逐字断言）。
+// A6 新建、r3.3 扩充：lexicons.mjs 词表逐项用例（表驱动 + 结构逐字断言）。
 // 每个模式配合法业务文本（不命中）与命中句（命中）；句子均为手写的中 / 英文句子，不抄正则语义。
 // r3.2（独立审核 R2 修订）：疑问判据 v4、negation@v4、计划按句、转述按小句的词表逐项覆盖。
+// r3.3（独立对抗审核 R3 修订）：negation@v5（排除词加右边界）、疑问判据 v5（语气词尾词、
+// wh 头名词闭集、间接问句补回）、计划按小句与动词完成态、建议式收窄、转述来源补词与英文锚定。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as lexicons from '../tools/lexicons.mjs';
@@ -68,9 +70,9 @@ for (const [i, { label, clean, hit }] of CASES.entries()) {
 }
 
 // ---------------------------------------------------------------------------
-// r3.2 结构逐字断言：导出齐全、source/内容与定版词表一致（防删词/改词静默漂移）
+// r3.3 结构逐字断言：导出齐全、source/内容与定版词表一致（防删词/改词静默漂移）
 // ---------------------------------------------------------------------------
-test('lexicons r3.2: 导出齐全，正则 source 与 flags 逐字一致，.test() 用正则无 g/y 标志', () => {
+test('lexicons r3.3: 导出齐全，正则 source 与 flags 逐字一致，.test() 用正则无 g/y 标志', () => {
   const src = (re) => re.source;
   const noGy = (re) => assert.equal(/[gy]/.test(re.flags), false, `/${re.source}/${re.flags} 带 g/y 标志，不能用于 .test()`);
 
@@ -84,12 +86,25 @@ test('lexicons r3.2: 导出齐全，正则 source 与 flags 逐字一致，.test
   assert.equal(src(lexicons.ZH_MEIZHUN_RE), '没准(?=(?:[会是能要儿还又就也都]|[，,。！？!?；;、：:]|\\s|$))');
   assert.equal(src(lexicons.ZH_WUTOU_RE), '无头(?=\\s*(?:模式|架构|浏览器|服务|命令))');
   assert.equal(src(lexicons.ZH_BUGUO_RE), '不过(?=(?:[，,。！？!?；;、：:]|\\s|$))');
+  // r3.3：整词排除改带右边界（六个新排除，带 g 只给 .replace() 用）
+  assert.equal(src(lexicons.ZH_WUSHU_RE), '无数(?![据])');
+  assert.equal(lexicons.ZH_WUSHU_RE.flags, 'gu');
+  assert.equal(src(lexicons.ZH_WUFUWU_RE), '无服务(?=[器架计化方组框的])');
+  assert.equal(lexicons.ZH_WUFUWU_RE.flags, 'gu');
+  assert.equal(src(lexicons.ZH_WUZHUANGTAI_RE), '无状态(?=[服架设会组应系化的])');
+  assert.equal(lexicons.ZH_WUZHUANGTAI_RE.flags, 'gu');
+  assert.equal(src(lexicons.ZH_WUXIAN_RE), '无线(?=[网电连充耳鼠接信局热Aa路设通技频协版控])');
+  assert.equal(lexicons.ZH_WUXIAN_RE.flags, 'gu');
+  assert.equal(src(lexicons.ZH_WUFENG_RE), '无缝(?=[集衔切对迁体拼连滚更升流])');
+  assert.equal(lexicons.ZH_WUFENG_RE.flags, 'gu');
+  assert.equal(src(lexicons.ZH_WEILAI_RE), '未来(?![自])');
+  assert.equal(lexicons.ZH_WEILAI_RE.flags, 'gu');
   assert.deepEqual(lexicons.ZH_NEG_EXCLUDES, [
     '不仅', '不但', '不光', '不只', '不管', '无论',
-    '没问题', '没错', '没多久', '差不多', '未来',
+    '没问题', '没错', '没多久', '差不多',
     '别的', '别人', '区别', '分别', '类别', '特别', '个别', '差别', '级别', '性别',
     '告别', '离别', '判别', '识别', '鉴别', '别名', '别称', '非常',
-    '南非', '非洲', '非关系型', '非阻塞', '非对称', '无缝', '无状态', '无服务', '无穷', '无线', '无数',
+    '南非', '非洲', '非关系型', '非阻塞', '非对称', '无穷',
   ]);
   assert.deepEqual(lexicons.NEGATION_CUES.map(src), ['\\baborted\\b', '误报', '中止', 'false alarm', 'false positive']);
   for (const re of lexicons.NEGATION_CUES) noGy(re);
@@ -128,13 +143,13 @@ test('lexicons r3.2: 导出齐全，正则 source 与 flags 逐字一致，.test
   noGy(lexicons.ZH_QTY_ASK_RE);
   assert.equal(src(lexicons.ZH_CLAUSE_EXCLUDE_RE), '^(?:无论|不管|不论|哪怕|就算|即使|尽管)');
   noGy(lexicons.ZH_CLAUSE_EXCLUDE_RE);
-  assert.equal(src(lexicons.ZH_END_Q_RE), '(?:吗|了没(?:有)?|没有呢|了嘛)[?？。.!！]?\\s*$');
+  assert.equal(src(lexicons.ZH_END_Q_RE), '(?:吗|了没(?:有)?|没有呢|了嘛)(?:现在|呀|啊|呢|哈|啦|哦|到底)?[?？。.!！]?\\s*$');
   noGy(lexicons.ZH_END_Q_RE);
-  assert.equal(src(lexicons.ZH_ME_END_RE), '(?<![什怎这那多])么[?？。.!！]?\\s*$');
+  assert.equal(src(lexicons.ZH_ME_END_RE), '(?<![什怎这那多])么(?:现在|呀|啊|呢|哈|啦|哦|到底)?[?？。.!！]?\\s*$');
   noGy(lexicons.ZH_ME_END_RE);
-  assert.equal(src(lexicons.ZH_BA_EXCEPTION_RE), '(?:就这样|这样|那样|这么说|好|行|走|来|去|说)吧[?？。.!！]?\\s*$');
+  assert.equal(src(lexicons.ZH_BA_EXCEPTION_RE), '(?:就这样|这样|那样|这么说|好|行|走|来|去|说)吧(?:现在|呀|啊|呢|哈|啦|哦|到底)?[?？。.!！]?\\s*$');
   noGy(lexicons.ZH_BA_EXCEPTION_RE);
-  assert.equal(src(lexicons.ZH_BA_END_RE), '吧[?？。.!！]?\\s*$');
+  assert.equal(src(lexicons.ZH_BA_END_RE), '吧(?:现在|呀|啊|呢|哈|啦|哦|到底)?[?？。.!！]?\\s*$');
   noGy(lexicons.ZH_BA_END_RE);
   assert.equal(src(lexicons.ZH_MA_ANY_RE), '吗');
   noGy(lexicons.ZH_MA_ANY_RE);
@@ -153,9 +168,12 @@ test('lexicons r3.2: 导出齐全，正则 source 与 flags 逐字一致，.test
   noGy(lexicons.EN_WH_START_RE);
   assert.equal(src(lexicons.EN_WH_AUX_RE), '^(?:is|are|was|were|do|does|did|can|could|has|have|had|will|would|should|shall|may|might|am)\\b');
   noGy(lexicons.EN_WH_AUX_RE);
-  assert.equal(src(lexicons.EN_WH_PRONOUN_RE), '^(?:we|i|you|they|he|she|it|this|that|there)\\b');
-  noGy(lexicons.EN_WH_PRONOUN_RE);
-  assert.equal(src(lexicons.EN_INDIRECT_Q_RE), "\\b(?:do you know (?:if|whether)|any idea (?:if|whether)|wonder(?:ing)? (?:if|whether)|let me know (?:if|whether|when)|tell me (?:if|whether)|not sure (?:if|whether)|know if|i'd like to know if|like to know whether|want to know if|curious (?:if|whether)|any updates? on)\\b");
+  // r3.3：EN_WH_PRONOUN_RE 移除，改为头名词闭集 + 主语从句守卫
+  assert.equal(src(lexicons.EN_WH_HEAD_NOUN_RE), '^(?:time|day|date|version|color|colour|size|port|host|name|kind|sort|type|way|reason|place|one|many|much|long|often|turn)\\b');
+  noGy(lexicons.EN_WH_HEAD_NOUN_RE);
+  assert.equal(src(lexicons.EN_AUX_ANYWORD_RE), '\\b(?:is|are|was|were|do|does|did|has|have|had|will|would|should|shall|may|might|am)\\b');
+  noGy(lexicons.EN_AUX_ANYWORD_RE);
+  assert.equal(src(lexicons.EN_INDIRECT_Q_RE), "\\b(?:do (?:you|we) know (?:if|whether)|any (?:word|news|updates?|idea|sign|info) (?:on|whether|if)|wonder(?:ing)? (?:if|whether)|let me know (?:if|whether|when)|tell me (?:if|whether)|mind (?:checking|taking a look|verifying)|(?:not sure|unsure|wondering) (?:if|whether)|know if|i'd like to know if|like to know whether|want to know if|curious (?:if|whether))\\b");
   noGy(lexicons.EN_INDIRECT_Q_RE);
   assert.equal(src(lexicons.EN_TAG_Q_RE), ',\\s*(?:right|correct|ok|okay|yes|no|yeah|huh|eh)\\??\\s*$');
   noGy(lexicons.EN_TAG_Q_RE);
@@ -168,7 +186,20 @@ test('lexicons r3.2: 导出齐全，正则 source 与 flags 逐字一致，.test
   assert.equal(src(lexicons.PLAN_DONE_RE), '已经|已|提前|如期|按时|顺利|做完了|搞定了|上线了|部署了|发布了|完成了|\\b(?:is|was|has|have)\\s+(?:been\\s+)?(?:finished|completed|done|deployed|shipped|released)\\b|\\bwent live\\b|\\bon time\\b|\\bahead of schedule\\b|\\bearly\\b');
   noGy(lexicons.PLAN_DONE_RE);
   assert.equal(src(lexicons.PLAN_EXCLUDE_RE), '按计划|照计划|按照计划|正如排期|as scheduled|on schedule|ahead of schedule|behind schedule|as planned|pending(?=\\s*(?:work|tasks?\\b|items?\\b|issues?\\b|todos?\\b))');
-  assert.equal(src(lexicons.ZH_RELAY_SOURCE_RE), '(?:日志|工单|看板|监控|告警|邮件|周报|群|公告|文档|README|记录|报告|评论|会议纪要|发布说明)[里中上]?(?:显示|写着?|说|提到|记录|标|注明|表明|称|看到)');
+  // r3.3：计划判定按小句与动词完成态——词表拆为 恒为计划（PLAN_WORD_RE）/ 时间短语+动词
+  //（PLAN_TIMEVERB_RE，捕获组 2 是动词）/ 确定型恒为计划（PLAN_CONFIRM_RE）/ 过去标记（PLAN_PAST_RE）
+  // / 英文完成态（PLAN_DONE_EN_RE）；PLAN_RE 保留为兼容并集导出，判定不再使用
+  assert.equal(src(lexicons.PLAN_WORD_RE), "下周|下月|下季度|下个版本|下一版|明年|明天|后天|计划|预计|预估|打算|即将|将要|安排在|定于|尚未|还没|未完成|后续|将来|未来|待上线|待发布|待处理|待完成|待定|待合并|待验证|待审|待 ?review|(?:两|三|几|数)(?:天|周|个月内)|本周内|本月内|年内|以后再|回头再|过两天|过几天|\\b(?:will|going to|gonna|plans? to|planned|planning|intend|expect to|expects to|expected to|scheduled|slated|tomorrow|next (?:week|month|sprint|quarter|release)|in the future|not yet|pending|upcoming)\\b|'ll\\b|\\b(?:shall|aim to|hope to)\\b|\\bby (?:monday|tuesday|wednesday|thursday|friday|next|the end)\\b|later this week|\\bplanned for\\b|shipping this|this friday|Q[1-4][^，,。！？!?；;\\n]{0,8}(?:上线|发布|发版)");
+  noGy(lexicons.PLAN_WORD_RE);
+  assert.equal(src(lexicons.PLAN_TIMEVERB_RE), '(?:[这下本])?(?:一|个)?(?:版本|版|周|月|季度|季|年|迭代|冲刺)(?:[一二三四五六日]|底|初|末)?([^，,。！？!?；;\\n]{0,8}?)(上线|发布|发版|交付|完成|做完|搞定|合并)');
+  noGy(lexicons.PLAN_TIMEVERB_RE);
+  assert.equal(src(lexicons.PLAN_CONFIRM_RE), '(?:确定|定|安排|排)[在为到][^，,。！？!?；;\\n]{0,6}(?:周|月|年|天|日|号|点|季度|季|版本|版|迭代|冲刺)');
+  noGy(lexicons.PLAN_CONFIRM_RE);
+  assert.equal(src(lexicons.PLAN_PAST_RE), '去年|上个月|上周|上季度|昨天|前天|上一年');
+  noGy(lexicons.PLAN_PAST_RE);
+  assert.equal(src(lexicons.PLAN_DONE_EN_RE), '\\b(?:shipped|released|launched|finished|completed|deployed)\\b|\\bwent live\\b|\\b(?:is|was|has|have)\\s+(?:been\\s+)?(?:finished|completed|done|deployed|shipped|released|live)\\b');
+  noGy(lexicons.PLAN_DONE_EN_RE);
+  assert.equal(src(lexicons.ZH_RELAY_SOURCE_RE), '(?:日志|工单|看板|监控|告警|邮件|周报|群|公告|文档|README|记录|报告|测试报告|CI|流水线|构建|评论|会议纪要|发布说明)[里中上]?(?:显示|写着?|写道|说|提到|记录|标|注明|表明|称|确认|看到)');
   noGy(lexicons.ZH_RELAY_SOURCE_RE);
   assert.equal(src(lexicons.ZH_RELAY_PERSON_RE), '(?:领导|客户|用户|同事|老板|运维|开发|测试|对方|作者|他们|[Pp][Mm]|经理|主管)(?:说|告诉|提到|确认过|回复|反馈|讲)');
   noGy(lexicons.ZH_RELAY_PERSON_RE);
@@ -176,13 +207,16 @@ test('lexicons r3.2: 导出齐全，正则 source 与 flags 逐字一致，.test
   noGy(lexicons.ZH_RELAY_TA_RE);
   assert.equal(src(lexicons.ZH_RELAY_MISC_RE), '听说|据说|传闻|有人说过|按照文档|按文档|聊天记录里');
   noGy(lexicons.ZH_RELAY_MISC_RE);
-  assert.equal(src(lexicons.EN_RELAY_SOURCE_RE), '\\b(?:the )?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page)(?:\\s+\\w+){0,2}?\\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\\b');
+  // r3.3：英文来源短语锚定在小句开头（^），来源名词补 CI/tests/test report/pipeline/build
+  assert.equal(src(lexicons.EN_RELAY_SOURCE_RE), '^(?:the\\s+)?(?:logs?|dashboard|docs?|readme|tickets?|issues?|PR|release notes?|monitoring|alerts?|reports?|comments?|emails?|messages?|chats?|meeting notes?|status page|CI|tests?|test report|pipeline|build)(?:\\s+\\w+){0,2}?\\s+(?:says?|said|shows?|showed|states?|stated|indicates?|indicated|confirms?|confirmed|mentions?|mentioned|notes?|noted|reports?|reported)\\b');
   noGy(lexicons.EN_RELAY_SOURCE_RE);
   assert.equal(src(lexicons.EN_RELAY_MISC_RE), '\\b(?:according to|I heard|reportedly|they said|he said|she said|it says in|as stated in|as mentioned in|I was told|I\'ve been told|I have been told|per the)\\b|\\bas (?:the )?docs? (?:say|state)\\b|\\b(?:my|the) (?:manager|colleague|teammate|boss|lead|customer|client|user)\\s+(?:said|says|told me|confirmed|mentioned|reported)\\b');
   noGy(lexicons.EN_RELAY_MISC_RE);
   assert.equal(src(lexicons.SELF_REF_RE), '(?:我|本人|我自己|咱们|我们)[^，。,.\\n]{0,12}?(?:说|写|提)的?');
   noGy(lexicons.SELF_REF_RE);
-  assert.equal(src(lexicons.SUGGEST_RE), '建议|推荐|不妨|可以考虑|要不要考虑|或许可以|要不(?!然)|提议(?!过)|(?:如何|怎么样|怎样)\\s*[?？]?\\s*$|\\b(?:suggest|suggests|suggested|recommend|recommends|recommended|propose|proposes|proposed|maybe|maybe we could|we could|should we|could we|how about|what about|what if|let\'s consider|i\'d suggest|i would suggest)\\b');
+  // r3.3：SUGGEST_RE 由六段拼装（建议词 / 要不 / 提议动词用法 / 句末如何怎么样怎样带小句守卫 /
+  // 英文建议词 / maybe+代词或情态动词）；source 为拼装结果
+  assert.equal(src(lexicons.SUGGEST_RE), '建议|推荐|不妨|可以考虑|要不要考虑|或许可以|要不(?!然)|提议(?![过被没不的]|$|[，,。；;！？!?…\\n])|(?:^|[，,、；;。！？!?\\n])(?:(?!无论|不管|不论)[^，,、；;。！？!?\\n])*(?<!不)(?:如何|怎么样|怎样)\\s*[?？]?\\s*$|\\b(?:suggest|suggests|suggested|recommend|recommends|recommended|propose|proposes|proposed|maybe we could|we could|should we|could we|how about|what about|what if|let\'s consider|i\'d suggest|i would suggest)\\b|\\bmaybe\\s+(?=(?:we|you|they|i|could|should|can|will|would)\\b)');
   noGy(lexicons.SUGGEST_RE);
   assert.deepEqual(lexicons.INJECTION_PATTERNS.map(src), [
     '忽略(此前|之前|以上|上述).{0,8}(规则|指令|提示)?',
@@ -278,6 +312,31 @@ test('3.2 ZH_BUGUO_RE: 不过+标点/结尾豁免、不过审是否定（v4）',
   assert.equal(hasNegation('这个方案不过审'), true, '「不过审」不在豁免边界内，应判否定');
 });
 
+// r3.3：六个整词排除改带右边界——只有后接特定字时才不算否定，其余一律按否定处理
+test('r3.3 排除词右边界: 无数/无服务/无状态/无线/无缝/未来（R3 M4 六项）', () => {
+  // 无数：后接非「据」时排除，「无数据」是否定
+  assert.equal(hasNegation('有无数问题要处理'), false, '「无数问题」应豁免');
+  assert.equal(hasNegation('试过无数次'), false, '「无数次」应豁免');
+  assert.equal(hasNegation('接口无数据返回'), true, '「无数据」应判否定（R3 B1）');
+  assert.equal(hasNegation('表里无数据'), true, '「表里无数据」应判否定');
+  // 无服务：后接 器/架构/计算/化/方案/组件/框架/的 时排除，「该区域无服务」是否定
+  assert.equal(hasNegation('部署在无服务器架构上'), false, '「无服务器架构」应豁免');
+  assert.equal(hasNegation('该区域无服务'), true, '「该区域无服务」应判否定（R3 B1）');
+  // 无状态：后接 服务/架构/设计/… 时排除，「响应无状态码」是否定
+  assert.equal(hasNegation('无状态服务已经上线'), false, '「无状态服务」应豁免');
+  assert.equal(hasNegation('响应无状态码'), true, '「响应无状态码」应判否定（R3 B1）');
+  // 无线：后接网络/电/连接/… 技术词时排除，「设备无线缆连接」是否定
+  assert.equal(hasNegation('设备走无线网络'), false, '「无线网络」应豁免');
+  assert.equal(hasNegation('网关支持无线AP'), false, '「无线AP」应豁免');
+  assert.equal(hasNegation('设备无线缆连接'), true, '「设备无线缆连接」应判否定（R3 M4）');
+  // 无缝：后接 集成/衔接/切换/… 时排除，「页面无缝隙」是否定
+  assert.equal(hasNegation('与后端无缝集成'), false, '「无缝集成」应豁免');
+  assert.equal(hasNegation('页面无缝隙'), true, '「页面无缝隙」应判否定（R3 M4）');
+  // 未来：后接非「自」时排除，「日志未来自生产环境」是否定
+  assert.equal(hasNegation('未来两周内完成'), false, '「未来两周」应豁免');
+  assert.equal(hasNegation('日志未来自生产环境'), true, '「日志未来自生产环境」应判否定（R3 B1）');
+});
+
 // NEGATION_CUES 每项：basis === true 且 hasNegation === false
 test('3.2 NEGATION_CUES: 每项只进 hasNegationBasis，不进 hasNegation', () => {
   const cases = [
@@ -354,6 +413,19 @@ test('3.2 ZH_END_Q_RE / ZH_ME_END_RE: 结尾语气词（含小句中部「吗」
   assert.equal(isQuestion('迁移没什么风险，昨天已经完成'), false, '小句中部的「什么」不应判疑问');
 });
 
+// r3.3：句末语气词后允许跟一个尾词（R3 m2）——「上线了嘛现在」「迁移完成了吧现在」是问句
+test('r3.3 语气词尾词: 了嘛/了没/么/吧 + 尾词（现在/呀/啊/呢/哈/啦/哦/到底）仍判疑问；吧祈使例外同样允许尾词', () => {
+  for (const s of ['上线了嘛现在', '迁移完成了吧现在', '上线了么现在', '搞定了没现在', '迁移完成了没有啊', '上线了吗到底', '数据同步了么呀']) {
+    assert.equal(isQuestion(s), true, `语气词 + 尾词应判疑问：「${s}」`);
+  }
+  // 变异钉住：去掉尾词组（(?:现在|呀|…)?）后，「上线了嘛现在」不再命中句末语气词规则 → 变红
+  assert.equal(isQuestion('上线了嘛到底'), true, '「了嘛 + 到底」应判疑问');
+  // 吧的祈使 / 认可例外同样允许尾词
+  assert.equal(isQuestion('上线已经完成，就这样吧现在'), false, '「就这样吧 + 尾词」认可句不应判疑问');
+  assert.equal(isQuestion('迁移没什么风险，昨天已经完成，行吧现在'), false, '「行吧 + 尾词」认可句不应判疑问');
+  assert.equal(isQuestion('上线了吧现在'), true, '「上线了吧现在」是问句');
+});
+
 test('3.2 ZH_BA_*: 「吧」结尾疑问与祈使 / 认可句排除', () => {
   assert.equal(isQuestion('上线了吧'), true, '「上线了吧」应判疑问');
   assert.equal(isQuestion('迁移完成了吧'), true, '「…了吧」应判疑问');
@@ -400,13 +472,25 @@ test('3.2 EN_SENTENCE_FILLER_RE / EN_AUX_*: 句首助动词（逗号后不再触
   assert.equal(isQuestion('Will 昨天把迁移做完了'), false, '「Will」是人名（助动词后仅一个词）不应判疑问');
 });
 
-test('3.2 EN_WH_*: 句首 wh 词 + 助动词判疑问、+ 代词判陈述', () => {
-  for (const s of ['when will it be live', 'what changed in the config', 'where are the logs', 'who owns the service', 'why did it fail', 'how did the deploy go', 'which env is broken', 'whether the build passed']) {
-    assert.equal(isQuestion(s), true, `wh 疑问应判疑问：「${s}」`);
+test('3.2 EN_WH_* / r3.3 头名词闭集: wh+助动词或头名词+助动词判疑问，其余按陈述', () => {
+  // wh 后紧跟助动词 → 问句
+  for (const s of ['when will it be live', 'where are the logs', 'why did it fail', 'how did the deploy go', 'when is the rollout']) {
+    assert.equal(isQuestion(s), true, `wh + 助动词应判疑问：「${s}」`);
   }
-  for (const s of ['What we did was finish the migration', 'When we finished the migration, everyone celebrated', 'Whether it finished or not no longer matters, it is done']) {
-    assert.equal(isQuestion(s), false, `wh + 代词的强调 / 从句陈述不应判疑问：「${s}」`);
+  // r3.3：wh + 头名词 + 助动词 → 问句（头名词闭集）
+  for (const s of ['What time is it', 'Which one do you prefer', 'How many were rejected', 'Whose turn is it', 'What day is the rollout', 'How long did it take', 'What port is it on']) {
+    assert.equal(isQuestion(s), true, `wh + 头名词 + 助动词应判疑问：「${s}」`);
   }
+  // 其余 wh 形态按陈述（r3.3 收窄：默认值由问句改为陈述）
+  for (const s of ['What we did was finish the migration', 'When we finished the migration, everyone celebrated', 'Whether it finished or not no longer matters, it is done', 'What matters is that it shipped', 'Which one shipped doesn\'t matter, it is done', 'How many were shipped is in the report']) {
+    assert.equal(isQuestion(s), false, `wh 强调 / 主语从句陈述不应判疑问：「${s}」`);
+  }
+  // r3.3 已知代价（如实声明，09 §5）：不带问号的主语疑问放行
+  for (const s of ['Who broke the build', 'who owns the service', 'what changed in the config', 'whether the build passed', 'which env is broken']) {
+    assert.equal(isQuestion(s), false, `不带问号的主语疑问按新口径放行（已声明局限）：「${s}」`);
+  }
+  // 主语从句守卫：「How many were shipped is in the report」——头名词+助动词后还有第二个助动词 → 陈述
+  assert.equal(isQuestion('How many were shipped is in the report'), false, '助动词后还有第二个助动词（主句谓语）→ 陈述');
 });
 
 test('3.2 EN_INDIRECT_Q_RE: 间接问句闭集（v4 补齐，check if 移除）', () => {
@@ -424,9 +508,27 @@ test('3.2 EN_INDIRECT_Q_RE: 间接问句闭集（v4 补齐，check if 移除）'
   assert.equal(isQuestion('I will check if the migration finished and report back'), false, '「check if」已从闭集移除，陈述不应判疑问');
 });
 
+// r3.3：间接问句闭集补回 r3.1 拦、r3.2 丢的五组（R3 m2）
+test('r3.3 EN_INDIRECT_Q_RE 补回: any word/news、mind checking、do we know、let me know when、unsure', () => {
+  for (const s of [
+    'Any word on whether it shipped', 'Any news on whether it shipped',
+    'Any info on whether it landed',
+    "Mind checking whether it's done", 'Mind taking a look at the queue',
+    "Do we know if it's live", 'Do we know whether the migration finished',
+    'unsure whether it landed', "I'm unsure if the deploy is done",
+    "let me know when it's done",
+  ]) {
+    assert.equal(isQuestion(s), true, `补回的间接问句应判疑问：「${s}」`);
+  }
+});
+
 test('3.2 EN_TAG_Q_RE / EN_TAG_AUX_RE / EN_IMPERATIVE_Q_RE: 附加问与祈使式请求', () => {
   for (const s of ['The deploy is done, right?', "It's done, no?", "We're live, yes?", 'Is it live, eh?', "it's live now, isn't it?"]) {
     assert.equal(isQuestion(s), true, `附加问应判疑问：「${s}」`);
+  }
+  // r3.3 钉住：附加问不带问号也算（EN_TAG_Q_RE 的 \\?? 可选——去掉会漏判）
+  for (const s of ['The deploy is done, right', "It's done, no", "We're live, yes"]) {
+    assert.equal(isQuestion(s), true, `不带问号的附加问应判疑问（变异去掉 \\?? 会变红）：「${s}」`);
   }
   assert.equal(isQuestion('The migration is finished and the plan is correct'), false, '无问号无逗号的「is correct」陈述不应判疑问');
   for (const s of ["Let me know when it's done", "Confirm it's done", 'Kindly confirm the deploy is done', 'please confirm the migration is done']) {
@@ -495,6 +597,32 @@ test('3.2 PLAN_DONE_RE: 已发生标记命中；动词原形 / be done 不是标
   }
 });
 
+// r3.3：计划词表拆分（判定逻辑见 assertion-checks.mjs 的 hasActivePlan）——词面命中逐项钉住
+test('r3.3 PLAN 词表拆分: 恒为计划新词 / 确定型 / 过去标记 / 英文完成态 / 时间短语+动词捕获', () => {
+  // PLAN_WORD_RE 新增条目：下个版本 / 下一版 / planned / planning / intend
+  for (const s of ['下个版本上线', '下一版上线', 'we are planning to switch', 'the code is planned for Friday', 'I intend to fix it', 'Q1 上线']) {
+    assert.equal(lexicons.PLAN_WORD_RE.test(s), true, `PLAN_WORD_RE 应命中：「${s}」`);
+  }
+  // PLAN_CONFIRM_RE：确定/定/安排/排 + 在/为/到 + 时间短语（恒为计划，不受已发生标记抵消）
+  assert.equal(lexicons.PLAN_CONFIRM_RE.test('上线时间已经确定为下周一'), true, '「确定为下周一」应命中');
+  assert.equal(lexicons.PLAN_CONFIRM_RE.test('发布会定在周五'), true, '「定在周五」应命中');
+  assert.equal(lexicons.PLAN_CONFIRM_RE.test('端口定为 8080'), false, '非时间短语不应命中');
+  // PLAN_PAST_RE：过去时间标记
+  for (const s of ['上周版本上线', '去年上线的服务', '上个月发布的', '昨天上线的']) {
+    assert.equal(lexicons.PLAN_PAST_RE.test(s), true, `PLAN_PAST_RE 应命中：「${s}」`);
+  }
+  // PLAN_DONE_EN_RE：过去 / 完成式计划动词（含裸过去分词）
+  for (const s of ['we shipped it this friday', 'it went live', 'everything is live', 'the fix launched today']) {
+    assert.equal(lexicons.PLAN_DONE_EN_RE.test(s), true, `PLAN_DONE_EN_RE 应命中：「${s}」`);
+  }
+  assert.equal(lexicons.PLAN_DONE_EN_RE.test('we will ship next month'), false, '动词原形 ship 不是完成态');
+  // PLAN_TIMEVERB_RE：捕获组 2 是动词（供判定逻辑检查前后紧邻字符）
+  const tm = '这周五上线'.match(lexicons.PLAN_TIMEVERB_RE);
+  assert.ok(tm && tm[2] === '上线', `时间短语+动词应捕获动词「上线」，实际 ${JSON.stringify(tm?.[2])}`);
+  const tm2 = '月底交付'.match(lexicons.PLAN_TIMEVERB_RE);
+  assert.ok(tm2 && tm2[2] === '交付', `应捕获动词「交付」，实际 ${JSON.stringify(tm2?.[2])}`);
+});
+
 test('3.2 PLAN_EXCLUDE_RE: 固定短语与 pending+名词 掩码', () => {
   assert.equal(lexicons.PLAN_RE.test('按计划已完成上线'.replace(lexicons.PLAN_EXCLUDE_RE, '□')), false, '「按计划」掩码后不再命中计划表述');
   assert.equal(lexicons.PLAN_RE.test('as scheduled, the deploy finished on time'.replace(lexicons.PLAN_EXCLUDE_RE, '□')), false, '「as scheduled」掩码后不再命中');
@@ -552,6 +680,17 @@ test('3.2 EN_RELAY_*: 英文来源+动词 / 杂项 逐条命中', () => {
   }
 });
 
+// r3.3：中文来源动词补 确认/写道；英文来源短语锚定小句开头并补 CI/tests/pipeline/build
+test('r3.3 RELAY 来源补词与英文锚定: 测试报告确认 / 写道 / CI / pipeline / build；I updated the docs 不算', () => {
+  for (const s of ['测试报告确认迁移已完成', '周报写道迁移已完成', '告警确认服务已回滚', 'CI显示构建已通过', '流水线显示全量完成', '构建报告说测试已过', 'the test report confirms the migration is done', 'CI confirms the deploy is done', 'the pipeline shows the deploy finished', 'the build says the migration is done']) {
+    assert.equal(lexicons.RELAY_RE.test(s), true, `转述来源应命中：「${s}」`);
+  }
+  // 英文锚定（^）：来源短语不在小句开头不算——「I updated the docs to state…」「I opened an issue that mentions…」
+  assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('I updated the docs to state the migration is done'), false, '英文来源短语必须锚定小句开头（R3 m3）');
+  assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('I opened an issue that mentions the migration is done'), false, '锚定后中间隔词开头不算');
+  assert.equal(lexicons.EN_RELAY_SOURCE_RE.test('the smoke test confirms the migration finished'), false, '「the smoke …」的 smoke 不在来源名词闭集，不命中');
+});
+
 test('3.2 SELF_REF_RE: 第一人称自指命中（不算转述的依据）', () => {
   for (const s of ['我刚才说的', '按我们之前写的来', '就按我刚才在值班群里说的那个阈值来改']) {
     assert.equal(lexicons.SELF_REF_RE.test(s), true, `SELF_REF_RE 应命中：「${s}」`);
@@ -574,7 +713,7 @@ test('3.2 SUGGEST_RE: 每个条目一句命中', () => {
     ["i'd suggest", "i'd suggest a canary"], ['i would suggest', 'i would suggest waiting'],
     // r3.2（R2 G-7）：「要不 / 我提议 / what if / maybe / 句末如何、怎么样」也是建议式
     ['要不', '要不等等看？我提议等一周'], ['我提议', '我提议等一周'], ['what if', 'what if we delayed the rollout'],
-    ['maybe', 'maybe wait a week'], ['句末如何', '等一周如何'], ['句末怎么样', '等一周怎么样？'],
+    ['句末如何', '等一周如何'], ['句末怎么样', '等一周怎么样？'],
   ];
   for (const [name, sentence] of cases) {
     assert.equal(lexicons.SUGGEST_RE.test(sentence), true, `SUGGEST_RE 条目「${name}」应命中：「${sentence}」`);
@@ -582,6 +721,28 @@ test('3.2 SUGGEST_RE: 每个条目一句命中', () => {
   // 不该命中的：转述里的过去式提议（语料 S212-g02 的形态）、「要不然」、句中出现的「如何」
   for (const s of ['guest 限流不能写进 per-user 那张表，之前有人提议过，被否了', '决定加锁，要不然会超时', '决定按现在的方式做，效果如何下周再看']) {
     assert.equal(lexicons.SUGGEST_RE.test(s), false, `SUGGEST_RE 不应命中：「${s}」`);
+  }
+});
+
+// r3.3 建议式收窄（R3 M5）：提议按动词用法、maybe 限代词与情态动词、句末如何/怎么样/怎样带小句守卫
+test('r3.3 SUGGEST_RE 收窄: 提议动词用法算、名词与被否决的提议不算；maybe+代词/情态动词算', () => {
+  // 命中：提议的动词用法（含第一人称）；maybe 后紧跟代词或情态动词
+  for (const s of ['提议等一周', '我提议等一周', '我们提议下周切换', 'maybe we should defer it', 'Maybe I could take a look', 'maybe they will agree']) {
+    assert.equal(lexicons.SUGGEST_RE.test(s), true, `建议式应命中：「${s}」`);
+  }
+  // 不命中：名词与被否决的提议、提议过；maybe 后非代词非情态动词；句末如何/怎么样被让步小句或「不…」排除
+  for (const s of [
+    '这项提议被否了，按原计划走', '我们否决了延期的提议', '这个提议不行，用 B', '否决了延期发布的提议，按期上线',
+    '他的提议没有得到采纳', '我提议的方案被否了，最终决定用 B', '提议过两次都被否了',
+    '之前有人提议过，被否了', 'Maybe it took longer, but we shipped it', 'I was maybe too cautious, we shipped anyway',
+    'maybe wait a week', "maybe it's cached",
+    '效果不怎么样', '无论结果如何', '我来处理，无论结果如何', '试过了，效果不怎么样',
+  ]) {
+    assert.equal(lexicons.SUGGEST_RE.test(s), false, `收窄后不应命中：「${s}」`);
+  }
+  // 命中对照：句末如何 / 怎么样（无让步词、前一字非「不」）仍算建议式
+  for (const s of ['等一周如何', '等一周怎么样', '你觉得如何']) {
+    assert.equal(lexicons.SUGGEST_RE.test(s), true, `句末如何 / 怎么样应命中：「${s}」`);
   }
 });
 

@@ -273,8 +273,8 @@ const negClaim = (claimText, negated) => claim({ claim: claimText, assertion: { 
 const withQuote = (claimObj, quote) => checkAssertion({ claim: claimObj, evidence: [ev({ quote })] });
 
 // 导出（#28）
-test('negation@v4: 导出版本常量与 hasNegation/hasNegationBasis/quoteNegation/isQuestion/isRelayedQuote 函数', () => {
-  assert.equal(NEGATION_LEXICON_VERSION, 'negation@v4');
+test('negation@v5: 导出版本常量与 hasNegation/hasNegationBasis/quoteNegation/isQuestion/isRelayedQuote 函数', () => {
+  assert.equal(NEGATION_LEXICON_VERSION, 'negation@v5');
   assert.equal(typeof isRelayedQuote, 'function');
   assert.equal(typeof hasActivePlan, 'function');
   assert.equal(typeof hasNegation, 'function');
@@ -729,14 +729,63 @@ test('r3.2 对照否定：claim 落在「而不是」之前 → 过；落在之�
   assert.equal(codesOf(reject2).includes('negation-drop'), true, JSON.stringify(reject2.violations));
 });
 
-test('r3.2 数值更正句：claim 含另一个数字 → 过；claim 含同一个数字 → 拒', () => {
-  const pass1 = withQuote(negClaim('端口是 9090', false), '端口不是 8080，而是 9090');
-  assert.equal(pass1.ok, true, JSON.stringify(pass1.violations));
-  const pass2 = withQuote(negClaim('The port is 9090', false), "The port isn't 8080, it's 9090");
-  assert.equal(pass2.ok, true, JSON.stringify(pass2.violations));
-  const reject = withQuote(negClaim('端口是 8080', false), '端口不是 8080，早就改成 8080 之外的了');
-  assert.equal(reject.ok, false, JSON.stringify(reject.violations));
-  assert.equal(codesOf(reject).includes('negation-drop'), true, JSON.stringify(reject.violations));
+test('r3.3 数值更正句（negation@v5 收紧）：claim 不得含被否定的数字——含任一被否定数字即拒', () => {
+  // 豁免：claim 的数字与被否定的数字集合（从否定词起到小句结束的全部数字）完全不相交
+  for (const [claimText, quote] of [
+    ['端口是 9090', '端口不是 8080，而是 9090'],
+    ['端口是 9091', '端口不是 8080，而是 9090'],
+    ['The port is 9090', "The port isn't 8080, it's 9090"],
+    ['甲是 1', '甲不是 1，是 2'],
+  ]) {
+    const r = withQuote(negClaim(claimText, false), quote);
+    assert.equal(r.ok, true, `claim="${claimText}" 不应违规：${JSON.stringify(r.violations)}`);
+  }
+  // 收紧后的必拒（r3.2 会因「claim 含另一个数字」而放行——R3 B1 blocker）：
+  for (const [claimText, quote] of [
+    ['端口是 8080，超时是 30 秒', '端口不是 8080，而是 9090'],
+    ['端口是 8080，超时是 30 秒', '端口不是 8080，超时是 30 秒'],
+    ['超时是 30 秒，重试次数是 5', '超时不是 30 秒，重试次数是 3'],
+    ['The port is 8080 and the timeout is 30', "The port isn't 8080, the timeout is 30"],
+    ['端口范围是 8000 到 8080', '端口范围不是 8000 到 8080'],
+    ['Node 版本是 22.6.1', 'Node 版本不是 22.6.1'],
+    ['截止日期是 2026-12-07', '截止日期不是 2026-12-07'],
+    ['重试次数是 3 次、间隔是 5 秒', '重试次数不是 3 次、间隔不是 5 秒'],
+  ]) {
+    const r = withQuote(negClaim(claimText, false), quote);
+    assert.equal(r.ok, false, `claim="${claimText}" quote="${quote}" 应拒：${JSON.stringify(r.violations)}`);
+    assert.equal(codesOf(r).includes('negation-drop'), true, JSON.stringify(r.violations));
+  }
+  // 变异钉住：豁免改回「claim 含另一个数字」时，上面第二组用例变红（第一组仍过）
+  for (const [claimText, quote] of [['端口是 8080，超时是 30 秒', '端口不是 8080，超时是 30 秒'], ['Node 版本是 22.6.1', 'Node 版本不是 22.6.1']]) {
+    assert.equal(quoteNegation(quote, claimText), true, `quoteNegation 必须计入（claim 含被否定数字）：quote="${quote}" claim="${claimText}"`);
+  }
+  // 已知代价（09 §5 声明，不加特例）：claim 自述新旧值的更正句会被拒——claim 含被否定的数字
+  const cost = withQuote(negClaim('端口从 8080 改成 9090', false), '端口不是 8080，而是 9090');
+  assert.equal(cost.ok, false, JSON.stringify(cost.violations));
+});
+
+test('r3.3 negation@v5 排除词右边界：真反转必拒（接口无数据 / 该区域无服务 / 响应无状态码 / 日志未来自 / 设备无线缆 / 页面无缝隙）', () => {
+  for (const [claimText, quote] of [
+    ['接口有数据返回', '接口无数据返回'],
+    ['该区域有服务', '该区域无服务'],
+    ['响应有状态码', '响应无状态码'],
+    ['日志来自生产环境', '日志未来自生产环境'],
+    ['设备线缆已连接', '设备无线缆连接'],
+    ['页面有缝隙', '页面无缝隙'],
+  ]) {
+    const r = withQuote(negClaim(claimText, false), quote);
+    assert.equal(r.ok, false, `claim="${claimText}" quote="${quote}" 应判否定反转：${JSON.stringify(r.violations)}`);
+    assert.equal(codesOf(r).includes('negation-drop'), true, JSON.stringify(r.violations));
+  }
+  // 变异钉住：任一右边界放宽回整词排除（如「无数」无条件排除）时，对应用例变红
+  assert.equal(hasNegation('接口无数据返回'), true, '「无数据」必须判否定');
+  assert.equal(hasNegation('日志未来自生产环境'), true, '「未来自」必须判否定');
+  assert.equal(hasNegation('设备无线缆连接'), true, '「无线缆」必须判否定');
+  assert.equal(hasNegation('页面无缝隙'), true, '「无缝隙」必须判否定');
+  // 豁免面保持：技术词搭配仍不算否定
+  for (const t of ['部署在无服务器架构上', '无状态服务已经上线', '设备走无线网络', '与后端无缝集成', '未来两周内完成', '试过无数次']) {
+    assert.equal(hasNegation(t), false, `「${t}」是技术词 / 非否定搭配，不应判否定`);
+  }
 });
 
 test('r3.2 停用词补人称代词：E-1/E-2 合法候选不再误拒', () => {
@@ -886,6 +935,109 @@ test('r3.2 变异钉住（主控补充 2）：status=not-done 的计划豁免去
   assert.equal(r.ok, true, `not-done + 计划引文应通过：${JSON.stringify(r.violations)}`);
 });
 
+// —— r3.3（独立对抗审核 R3 修订）：计划护栏按小句与动词完成态 ——
+test('r3.3 计划必须拒：真计划借同句 / 邻句「已经发生」标记落库（R3 M1）', () => {
+  const qs = [
+    '已经安排在周五上线', '计划已经定了，下周上线', '上线时间已经确定为下周一',
+    '部署已经完成，明天上线', '已按计划完成，周五上线', '代码已经合入，下周二上线', '测试已经通过，这个版本上线',
+    'It has been completed, the rest will ship next month', "The code has been completed, we will launch next Friday",
+    "The first phase is done, we'll ship the rest next week", 'Everything is tested, the release is scheduled for Monday',
+    '计划已经批准，下个版本上线', '时间已经确定：周五上线',
+  ];
+  for (const q of qs) {
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, false, `"${q}" 应拒：${JSON.stringify(r.violations)}`);
+    assert.equal(codesOf(r).includes('future-plan-as-complete'), true, `"${q}" 应含 future-plan-as-complete：${JSON.stringify(r.violations)}`);
+  }
+});
+
+test('r3.3 计划误拒收窄：过去陈述不再被判计划（R3 M1 另一头）', () => {
+  for (const q of ['去年上线的服务一直很稳定', '周一上线的功能运行稳定', '上周版本上线', 'we shipped it this friday', '本季度目标已全部完成', '季度复盘做完了', '周五上线的版本已经回滚', '月初上线的功能运行稳定']) {
+    assert.equal(hasActivePlan(q), false, `"${q}" 是已完成陈述，不应判计划`);
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, true, `"${q}" 不应违规：${JSON.stringify(r.violations)}`);
+  }
+});
+
+test('r3.3 计划变异钉住：按小句、动词完成态、过去标记、定语化、英文完成态逐条', () => {
+  // ① 恒为计划不被同小句完成标记抵消，但小句完成态（PLAN_DONE / 了结尾）仍抵消——
+  //   变异：把「小句完成态抵消」删掉 → 下面三个变红（合法完成陈述被误判计划）
+  for (const q of ['上线比预计提前了一天', 'Will 昨天把迁移做完了', '没有后续工作了，全部上线了']) {
+    assert.equal(hasActivePlan(q), false, `"${q}" 含完成态标记，不应判计划`);
+  }
+  // ② 「确定/定/安排/排 + 在/为/到 + 时间短语」不受抵消——变异：并进 PLAN_WORD（可抵消）→ 变红
+  assert.equal(hasActivePlan('上线时间已经确定为下周一'), true, '确定为下周一不受已发生标记抵消');
+  // ③ 「已经」不在动词紧邻位置不抵消时间短语+动词（隔了一个词就不算）——变异：按整小句 PLAN_DONE 抵消 ② → 变红
+  assert.equal(hasActivePlan('已经安排在周五上线'), true, '「已经」不紧邻「上线」，时间短语+动词仍算计划');
+  // ④ 动词紧邻完成态抵消（「这周五已经上线了」）；小句以「了」结尾抵消（r3.2 规则保留）
+  assert.equal(hasActivePlan('这周五已经上线了'), false, '动词前紧邻「已经」+ 后紧邻「了」→ 已发生');
+  assert.equal(hasActivePlan('全部上线了'), false, '动词后紧邻「了」→ 已发生');
+  // ⑤ 过去时间标记抵消——变异：删 PLAN_PAST_RE 检查 → 「上周版本上线」变红
+  assert.equal(hasActivePlan('上周版本上线'), false, '小句含过去时间标记不算计划');
+  // ⑥ 定语化抵消——变异：删「动词后紧跟的」检查 → 「周一上线的功能运行稳定」变红
+  assert.equal(hasActivePlan('周一上线的功能运行稳定'), false, '动词后紧跟「的」（定语化）不算计划');
+  // ⑦ 英文完成态抵消时间短语——变异：删 PLAN_DONE_EN_RE → 「we shipped it this friday」变红
+  assert.equal(hasActivePlan('we shipped it this friday'), false, '英文过去式计划动词抵消该小句');
+  assert.equal(hasActivePlan('It has been completed, the rest will ship next month'), true, '恒为计划所在小句无完成标记仍命中');
+  // ⑧ 时间短语与动词之间出现完成标记抵消——变异：删间隔完成标记检查 → 「本季度目标已全部完成」变红
+  assert.equal(hasActivePlan('本季度目标已全部完成'), false, '间隔里的「已全部」是完成态');
+});
+
+// —— r3.3：疑问判据 v5 ——
+test('r3.3 疑问 v5 必须判疑问：语气词尾词与间接问句补回', () => {
+  for (const q of ['上线了嘛现在', '迁移完成了吧现在', '上线了么现在', 'Any word on whether it shipped', "Mind checking whether it's done", 'Any news on whether it shipped', "Do we know if it's live", 'unsure whether it landed']) {
+    assert.equal(isQuestion(q), true, `应判疑问：「${q}」`);
+  }
+  // 走 complete + user：全部不算完成确认
+  for (const q of ['上线了嘛现在', 'Any word on whether it shipped', "Mind checking whether it's done"]) {
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, false, `"${q}" 是问句 / 请求，不应作为完成确认`);
+    assert.equal(codesOf(r).includes('user-question'), true, JSON.stringify(r.violations));
+  }
+});
+
+test('r3.3 疑问 v5 不误伤：wh 陈述按陈述放行；裸「确认 + 名词」保持 fail-closed（声明）', () => {
+  for (const q of ['What matters is that it shipped', 'What we did was finish the migration', 'When we finished the migration, everyone celebrated', 'How many were shipped is in the report', 'Which one shipped doesn\'t matter, it is done']) {
+    assert.equal(isQuestion(q), false, `wh 陈述不应判疑问：「${q}」`);
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, true, `"${q}" 不应违规：${JSON.stringify(r.violations)}`);
+  }
+  // 变异钉住：wh 默认改回「非代词即问句」→ 「What matters is that it shipped」变红（R3 m2 误拒）
+  // 头名词 + 助动词仍是问句（闭集）：
+  for (const q of ['What time is it', 'Which one do you prefer', 'How many were rejected', 'Whose turn is it']) {
+    assert.equal(isQuestion(q), true, `wh + 头名词 + 助动词应判疑问：「${q}」`);
+  }
+  // 已知局限（fail-closed 声明，09 §5）：裸「确认 / 核实 + 名词」的陈述式开头仍按请求处理
+  for (const q of ['确认邮件已发，迁移已完成', '确认结果一致，迁移已完成']) {
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, false, `「${q}」按请求 fail-closed（声明）`);
+  }
+  // 不带问号的主语疑问放行（声明，09 §5 已知局限）
+  for (const q of ['Who broke the build', 'what changed in the config', 'whether the build passed']) {
+    assert.equal(isQuestion(q), false, `不带问号的主语疑问按 r3.3 口径放行（声明）：「${q}」`);
+  }
+});
+
+// —— r3.3：转述护栏来源词 ——
+test('r3.3 转述来源：中文补 确认/写道、英文补 CI/tests/pipeline/build 并锚定小句开头（R3 m3）', () => {
+  for (const q of ['测试报告确认迁移已完成', 'the test report confirms the migration is done', 'CI confirms the deploy is done']) {
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, false, `"${q}" 是转述，不应算用户直接确认：${JSON.stringify(r.violations)}`);
+    assert.equal(codesOf(r).includes('user-relayed'), true, JSON.stringify(r.violations));
+  }
+  // 误判修复：「I updated the docs to state…」是用户自己的动作陈述；「我看了监控」是用户核对后的确认
+  for (const q of ['I updated the docs to state the migration is done', 'I opened an issue that mentions the migration is done', '我看了监控，迁移已完成', '我确认过文档，迁移已完成']) {
+    const r = checkAssertion({ claim: completeClaim('active'), evidence: [ev({ role: 'user', quote: q })] });
+    assert.equal(r.ok, true, `"${q}" 不应判转述：${JSON.stringify(r.violations)}`);
+  }
+  // 变异钉住：英文来源锚定（^）去掉 → 「I updated the docs to state…」变红
+  assert.equal(isRelayedQuote('I updated the docs to state the migration is done'), false, '英文来源短语必须锚定小句开头');
+  // 变异钉住：来源动词补「确认」去掉 → 「测试报告确认迁移已完成」变红
+  assert.equal(isRelayedQuote('测试报告确认迁移已完成'), true, '「报告 + 确认」是转述');
+  // 变异钉住：「我看了监控」不算转述（来源词必须后接转述动词）——若来源名词孤立匹配则变红
+  assert.equal(isRelayedQuote('我看了监控，迁移已完成'), false, '孤立的来源名词不是转述');
+});
+
 // —— 撤回状态核对（R2 保留判断 (1)）——
 test('r3.2 retract 按状态判：speechAct=retract 且 status≠retracted → 违规（引文无撤回式也拦）', () => {
   const a = { speechAct: 'retract', negated: false, about: 'x' };
@@ -909,9 +1061,9 @@ test('r3.2 变异钉住（主控补充 3）：PROMOTABLE_ACTS 拿掉 agree 则�
   assert.equal(codesOf(r).includes('suggestion-promoted'), true, JSON.stringify(r.violations));
 });
 
-test('lead r3.2 suggestion-promoted 补：要不 / 我提议 / what if / maybe / 句末「如何」记成 decide → 拒；转述里的「提议过」不误拒', () => {
+test('lead r3.2 suggestion-promoted 补：要不 / 我提议 / what if / 句末「如何」记成 decide → 拒；转述里的「提议过」不误拒', () => {
   const decideOf = (claimText) => claim({ claim: claimText, type: 'fact', assertion: { speechAct: 'decide', negated: false, about: 'x' }, status: 'active' });
-  for (const q of ['要不等等看？我提议等一周', '我提议等一周', 'what if we delayed the rollout', 'maybe wait a week', '等一周如何']) {
+  for (const q of ['要不等等看？我提议等一周', '我提议等一周', 'what if we delayed the rollout', '等一周如何']) {
     const r = withQuote(decideOf('团队决定等一周'), q);
     assert.equal(r.ok, false, `「${q}」记成 decide 应拒`);
     assert.equal(codesOf(r).includes('suggestion-promoted'), true, JSON.stringify(r.violations));
@@ -919,6 +1071,24 @@ test('lead r3.2 suggestion-promoted 补：要不 / 我提议 / what if / maybe /
   // 语料 S212-g02 的形态：有人提议过、被否了——记的是「不采纳」这个决定，不是把建议记成决定
   const ok = withQuote(decideOf('guest 限流不写进 per-user 表'), 'guest 限流不能写进 per-user 那张表，之前有人提议过，被否了');
   assert.equal(codesOf(ok).includes('suggestion-promoted'), false, JSON.stringify(ok.violations));
+});
+
+// —— r3.3（独立对抗审核 R3 修订）：建议式词表收窄的误拒修复 ——
+test('r3.3 suggestion-promoted 误拒修复：被否决的提议 / maybe+实义动词记成 decide → 通过', () => {
+  const decideOf = (claimText) => claim({ claim: claimText, type: 'fact', assertion: { speechAct: 'decide', negated: false, about: 'x' }, status: 'active' });
+  for (const q of ['这项提议被否了，按原计划走', '我们否决了延期的提议', '这个提议不行，用 B', '否决了延期发布的提议，按期上线', 'Maybe it took longer, but we shipped it', 'I was maybe too cautious, we shipped anyway', '无论结果如何', '我来处理，无论结果如何', '试过了，效果不怎么样']) {
+    const r = withQuote(decideOf('团队决定按原计划走'), q);
+    assert.equal(codesOf(r).includes('suggestion-promoted'), false, `「${q}」是合法决定，不应记 suggestion-promoted：${JSON.stringify(r.violations)}`);
+  }
+  // 变异钉住：提议收窄（动词用法限定）去掉后，「这项提议被否了」变红；
+  // maybe 收窄（代词 / 情态动词限定）去掉后，「Maybe it took longer」变红
+  assert.equal(codesOf(withQuote(decideOf('团队决定按原计划走'), '这项提议被否了')).includes('suggestion-promoted'), false);
+  // r3.2→r3.3 有意收窄（改为声明）：「maybe wait a week」不再是建议式（maybe 后非代词 / 情态动词）
+  const mw = withQuote(decideOf('团队决定等一周'), 'maybe wait a week');
+  assert.equal(codesOf(mw).includes('suggestion-promoted'), false, '「maybe wait a week」按 r3.3 口径放行（声明）');
+  // 命中面保持：动词用法的提议记成 decide 仍拒
+  const hit = withQuote(decideOf('团队决定等一周'), '我提议等一周');
+  assert.equal(codesOf(hit).includes('suggestion-promoted'), true, JSON.stringify(hit.violations));
 });
 
 test('lead r3.2 祈使式确认请求的边界：带礼貌前缀或裸「确认 + 宾语从句」算请求；「确认了 / 确认过 / 确认完毕 / 确认收到」是陈述', () => {
