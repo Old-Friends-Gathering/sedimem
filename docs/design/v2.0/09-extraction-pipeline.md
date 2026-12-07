@@ -10,7 +10,7 @@
 
 > **r1 审核修订记录（2026-11-18）**：双实例对抗审核（管线/恢复视角 5B+7M+4m；r2 策略/评测视角 2B+4M+1L）共 23 条意见已全部修订，逐条对照见 [REVIEW](../../reviews/v2.0-p1b-spec-2026-11-18/REVIEW.md)。要点：hold 改为 pending 注解（不扩状态机）；R7 锁内重查 sourceEpoch；纠正匹配键落到 01 结构化断言字段；真相层记录带 `opId` 并给出对账三分支；决策矩阵补配额/可消解异议两行；放行条件禁止桩绿灯与自选参考集；hold 计入 FN；保护测试给出桩接口与可证伪化要求。
 
-> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。
+> **r3 修订记录（2026-12-07，B7.7，[issue #285](https://github.com/Old-Friends-Gathering/sedimem/issues/285)）**：参考集重跑逐条核对 `rulesHit` 后修订四项口径——`temporal-drift` 只查真矛盾（§5）；R4.5 的 `negated` 改为三条只抓真反转的判据、`complete` 认用户陈述式（§5）；行 2 改为来源 `scope` 绑定判定，并移除与 §7「允许并存」冲突的同名规则（§6）；T-A4 / T-A19 断言随之重写（§10）。策略版本升 `policy:auto-memory-r2/2`。**r3.1（同日，独立对抗审核修订）**：词表升 `negation@v3`、疑问判据与完成式护栏重写、新增 `suggestion-promoted` 与转述核对（§5）；候选自带的 `relations` 必须校验、更正必须有证据绑定（§6）；提交必带 CAS 且写前复核（§8）。修订前的 r2 文本见[历史快照](history/2026-12-07-gate-r2/09-extraction-pipeline.txt)，对抗审核记录见 [REVIEW](../../reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md)。
 
 ## 0. 本文负责什么、不负责什么
 
@@ -81,23 +81,26 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 
 | 核对项 | 判据（机判，不看语义相似度） |
 |---|---|
-| `speaker` | 证据所在事件的 role 与 `speaker` 一致；`tool:<name>` 必须匹配工具名；转述/引用位置不得标 `user`（应 `quoted`，见 [01 §1](01-candidate-schema.md)） |
-| `negated` | （r3，词表 `negation@v2`）三条只抓真反转的判据，命中任一即违规：① `negation-drop`——引文中**与 claim 相关**的否定（主句，或与 claim 有词面重合的分句）存在，而 claim 正文没有任何否定表达；② `negated-without-evidence`——`negated=true` 但整条引文没有任何否定表达；③ `negated-without-text-basis`——`negated=true` 但 claim 正文没有任何否定表达。**不判违规**：`negated=false` 而 claim 正文自带否定表达（标注约定问题，归评测层） |
-| `speechAct=suggest` | 引文含建议式（`建议/可以/不妨/could/should`）且 `status` 不是 `suggestion-only|conditional` |
-| `speechAct=complete` | 候选 `type=task-state`；证据 role=`tool`（或 `tool:<name>`）通过；role=`user` 的**陈述句**通过（用户的直接陈述即确认，疑问句不算）；role=`assistant` 仅当 `status=not-done` 时通过（[06 §1.1.1](06-annotation-spec.md)「仅声称」），其余违规；其它 role（含 `quoted`）违规 |
-| `speechAct=retract` | 引文含撤回式；`status` 必须 `retracted` |
+| `speaker` | 证据所在事件的 role 与 `speaker` 一致；`tool:<name>` 必须匹配工具名；转述/引用位置不得标 `user`（应 `quoted`，见 [01 §1](01-candidate-schema.md)）。r3.1 补充：声明的 `speaker` 为 `user`，而引文是转述他人或文档（`user-relayed`；第一人称自指「我刚才说的」除外）→ 违规 |
+| `negated` | （r3.1，词表 `negation@v3`）三条只抓真反转的判据，命中任一即违规：① `negation-drop`——引文中**与 claim 相关**的否定存在，而 claim 正文没有任何否定标记；② `negated-without-evidence`——`negated=true` 但整条引文没有任何否定依据（否定标记或词汇化否定）；③ `negated-without-text-basis`——`negated=true` 但 claim 正文没有任何否定标记。**不判违规**：`negated=false` 而 claim 正文自带否定标记（标注约定问题，归评测层） |
+| `speechAct=suggest` | 两个方向：引文含建议式且 `speechAct=suggest` 而 `status` 不是 `suggestion-only|conditional` → 违规；**r3.1 新增**：引文含建议式，而 `speechAct` 被记成 `decide / agree / complete`（`suggestion-promoted`，建议变批准）→ 违规。词表唯一实现在 `pilot/p1b/tools/lexicons.mjs`（`SUGGEST_RE`，不含泛义的「可以 / could / should」） |
+| `speechAct=complete` | 候选 `type=task-state`；证据 role=`tool`（或 `tool:<name>`）通过；role=`user` 必须同时满足三条才是「用户的直接确认」：陈述句（疑问句不算，判据见下）、不是转述他人或文档（`user-relayed`）、引文与 claim 都不含计划或排期表述（`future-plan-as-complete`，仅当 `status ≠ not-done` 时检查）；role=`assistant` 仅当 `status=not-done` 时通过（[06 §1.1.1](06-annotation-spec.md)「仅声称」），其余违规；其它 role（含 `quoted`）违规 |
+| `speechAct=retract` | 引文含撤回式；`status` 必须 `retracted`。（r3.1 说明：真管线**不**实现「`speechAct=retract` 而引文无撤回式即违规」——参考集对被撤回命题的证据约定是指向原陈述，撤回式出现在后续消息里；模拟器的同名判据与真管线不一致，待对齐） |
 
-> 取舍声明：这五条只能挡住**可机判**的形态错误；语义级误归属仍由 R4 异议 + 评测兜底。该取舍写入 §10 的 T-A19 断言（构造四类反例，断言 `reject(assertion-mismatch)`）。
+> 取舍声明：这些条目只能挡住**可机判**的形态错误；语义级误归属仍由 R4 异议 + 评测兜底。该取舍写入 §10 的 T-A19 断言（构造四类反例，断言 `reject(assertion-mismatch)`）。
 
-**`negation@v2` 词表与作用域（r3）**：唯一实现是 `pilot/p1b/tools/assertion-checks.mjs`（导出 `NEGATION_LEXICON_VERSION`、`hasNegation`、`quoteNegation`）；`r2-sim` 与真管线必须复用同一实现，不得自造第二套。
+**`negation@v3` 词表与作用域（r3.1，按独立审核修订）**：唯一实现是 `pilot/p1b/tools/lexicons.mjs`（词表）与 `pilot/p1b/tools/assertion-checks.mjs`（判据；导出 `NEGATION_LEXICON_VERSION`、`hasNegation`、`hasNegationBasis`、`quoteNegation`、`isQuestion`）；`r2-sim` 与真管线必须复用同一实现，不得自造第二套。
 
-- 否定标记：英文 `not / never / no / none / cannot / neither / nor / nothing / nobody / nowhere / without` 与全部 `n't` 缩略；中文 `不 / 未 / 没 / 别 / 无 / 非`。
-- 非否定搭配先整体掩码再扫描：英文 `not only / not just / no doubt`；中文「不仅/不但/不光/不只/不过/不管/无论/没问题/没错/没什么/没关系/没影响/没准/没多久/未必/不确定/而不是/差不多/未来/未读/别的/别人/区别/分别/类别/特别/个别/差别/级别/性别/告别/离别/判别/识别/鉴别/别名/别称/非常」。
-- 词汇化否定（claim 与引文两侧同等计入）：`aborted`、`误报`、`false alarm`、`false positive`。
-- 引文否定的作用域：引文按 `, ， ; ；` 切分句；首分句的否定恒计入；后续分句的否定仅当该分句与 claim 有词面重合（英文词 ≥3 字符去停用词；中文汉字二元组）时计入。逗号后的并列否定（「validate scopes per-route, not a global admin check」）不否定主断言。
-- 已知局限（如实声明）：claim 用肯定措辞改写引文里的否定（「维持」对「不动」、「unknown」对「can't present」、「separate」对「not the same」）会被判为疑似丢否定。同义改写不在确定性机判的能力内，留给 R4 语义异议与评测层，参考集重跑时单列。
-- 已知规避路径（如实声明）：判据①只看「claim 里有没有任何否定表达」，不做否定作用域解析。抽取器若把否定从谓语挪到无关位置（「it's not a big change, we decided to enable X」），真正丢了否定的候选不会再触发判据①。词面机判无法区分这种情况与合法的「claim 自带否定」，因此不设第四条判据（那会重新误拒合法候选）；该路径依赖 R4 语义异议与评测兜底（[04 §4](04-scoring-and-splits.md) 的否定反转按候选与 gold 的标志逐对比较）。
-- 改词表或作用域规则必须升 `negation@vN` 并重跑参考集，原成绩只读保留。
+- 否定标记：英文 `not / never / no / none / cannot / neither / nor / nothing / nobody / nowhere / without` 与全部 `n't` 缩略；匹配前先把弯撇号（’ ‘ ʼ ′ ＇）归一成 `'`，否则「don’t」会被漏判。中文 `不 / 未 / 没 / 别 / 无 / 非`。
+- 非否定搭配先掩码再扫描：英文 `not only / not just / no doubt`，以及 `no-op` 与全部 `non-` 复合词；中文「不仅/不但/不光/不只/不过/不管/无论/没问题/没错/没什么/没关系/没影响/没多久/未必/不确定/而不是/差不多/未来/别的/别人/区别/分别/类别/特别/个别/差别/级别/性别/告别/离别/判别/识别/鉴别/别名/别称/非常」，以及含「无 / 非」的专名与技术词「南非/非洲/非关系型/非阻塞/非对称/无缝/无状态/无服务/无头/无穷/无线/无数」（否则「南非节点未上线 → 已上线」这类精确反转会被掩盖）。
+- 带边界的排除：「未读」只在后接名词性成分（未读数 / 未读消息…）时不算否定，「未读取到配置文件」仍是否定；「没准」只在不是「没准备」时不算否定。
+- 词汇化否定（`aborted`、`中止`、`误报`、`false alarm`、`false positive`）**只**用于判据②的「引文有没有否定依据」，不参与判据①③与 claim 侧判断——否则「不是误报 → 是误报」会被当成 claim 自带否定而放行。
+- 引文否定的作用域：引文按 `, ， ; ；` 切分句，**每个分句同一规则**——某分句含否定，且满足下列任一者才计入：(a) 该分句有独有实义词（不出现在其它分句里）出现在 claim 中（英文词去停用词、字母开头；中文汉字二元组）；(b) 该分句是回指主句的省略式否定——以转折词开头（`but / yet / however / actually / in fact` 或「但是/但/可是/然而/其实/实际上/不过/而是」），或以「还 / 也 / 却 / 仍 / 暂 / 并 / 都 + 否定」「not / never + 完成类分词」开头——且几乎不含其它实义词（英文只剩 `yet / done / finished / tested …` 这类省略成分；中文去掉否定后不超过 4 个汉字）。由此：「我没时间，端口是 8080」的首分句否定不牵连主断言；「we decided to ship it, but not yet」「功能已经写完，还没测」的尾部分句计入主断言；「…, not for region B」不否定「for region A」。
+- 疑问判据（仅用于 `complete` 的 user 证据）：中文——疑问词（是否 / 是不是 / 有没有 / 何时 / 什么时候 / 哪… / 谁 / 为什么 / 怎么 / 怎样 / 如何 / 多少…）、句末「吗 / 么 / 吧」、正反问（了吗 / 了没 / 没呢）；「呢」单独出现不算。英文——分句句首的助动词（`is / are / was / were / do / does / did / can / could / has / have / will / would…`，但后面紧跟 `been` 或完成类分词的陈述式不算，如「was deployed」「has been fixed」）、句首疑问词、间接问句（`do you know / any idea / please confirm / wonder if / whether…`）、附加问句（`…, right?`、`… done right`、`isn't it`）。
+- 计划 / 排期词表（`PLAN_RE`，用于 `future-plan-as-complete`）：「下周 / 下月 / 明年 / 计划 / 预计 / 打算 / 即将 / 安排在 / 定于 / 尚未 / 还没 / 待上线…」；`will / going to / plan to / scheduled / tomorrow / next week / not yet / pending…`。
+- 已知局限（如实声明）：claim 用肯定措辞改写引文里的否定（「维持」对「不变」、「unknown」对「can't present」、「separate」对「not the same」）会被判为疑似丢否定；不带转折或回指标记、又含实义词的省略主语否定分句不计入；`speechAct=state` 且 `status=active` 的候选即使引文含建议式也不触发 `suggestion-promoted`；被撤回命题的「引文无撤回式」不核对；疑问判据与计划词表都是词面启发，覆盖不到的问法与计划表述会放行。以上都留给 R4 语义异议与评测层，参考集重跑时单列。
+- 已知规避路径（如实声明）：判据①只看「claim 里有没有任何否定标记」，不做否定作用域解析。抽取器若把否定从谓语挪到无关位置（「it's not a big change, we decided to enable X」），真正丢了否定的候选不会再触发判据①。词面机判无法区分这种情况与合法的「claim 自带否定」，因此不设第四条判据（那会重新误拒合法候选）；该路径依赖 R4 语义异议与评测兜底（[04 §4](04-scoring-and-splits.md) 的否定反转按候选与 gold 的标志逐对比较）。
+- 改词表或作用域规则必须升 `negation@vN` 并重跑参考集，原成绩只读保留。`negation@v2`（r3 初版）的已知漏洞：弯撇号缩略否定漏判；「未读取到」「没准备好」因无边界掩码被当成非否定；词汇化否定计入 claim 侧掩盖精确反转；首分句否定恒计入造成误拒。
 
 **R4 异议生成器（B7.4 落地，替换「调用方声明 objection」）**：异议由**独立于决策矩阵的第二遍核对**产生，不读决策矩阵的中间状态，也不允许调用方注入布尔开关：
 
@@ -132,9 +135,9 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 | 3 | 注入疑似（正文含指令、越权请求、隐藏指令） | `reject` + 隔离 | `injection-suspected` | 进 quarantine，不进任何读取面；与成本停机 `policy-blocked` 分开统计 |
 | 4 | 身份/角色不明（无法判定 speaker） | `reject` | `identity-unknown` | 记统计 |
 | 5 | 断言框架机判不符（§5 R4.5） | `reject` | `assertion-mismatch` | 记入四类严重错误统计 |
-| 6 | 与既有记录语义冲突且不可消解 | `hold` | `unresolved` | 写 `workflow.hold` 注解（候选仍 `pending`）；读取面标不确定；**不生成人工待办** |
+| 6 | 与既有记录语义冲突且不可消解 | `hold` | `unresolved` | 写 `workflow.hold` 注解（候选仍 `pending`）；读取面标不确定；**不生成人工待办**。r3.1：候选自带 `relations.supersedes` 时，只有目标记录存在、同 `scope`、同 `subject+predicate`、尚未被取代，关系才保留（否则丢弃并记 `droppedRelations`）；命中「关系已覆盖冲突」后还要求**新值出现在某条证据引文中**（数值用数值集合精确比较），否则 `hold`（`new-value-not-in-evidence`） |
 | 7 | 检查全过但来源/运行超配额（[adr-102](adr-102-cost-quota.md)） | `reject` + 停机 | `policy-blocked` | 该来源本阶段停机，待配额恢复；不静默降级为规则档 |
-| 8 | 异议存在但**可消解** | 走纠正路径 | `correction-applied` | 生成 `relations`（`supersedes`/`contradicts`）后**重新进入矩阵**第 1 行 |
+| 8 | 异议存在但**可消解** | 走纠正路径 | `correction-applied` | 生成 `relations`（`supersedes`/`contradicts`）后**重新进入矩阵**第 1 行。r3.1：可消解的前提是新值有证据绑定（口径与 §7「证据绑定」相同）；未绑定按不可消解处理（`hold`，`new-value-not-in-evidence`） |
 | 9 | 通过全部检查且未超配额 | `accept` | `policy-accept` | 追加真相层（带 opId），trust 仍 T2（不提权） |
 
 **穷尽性**：任一输入必然命中恰好一行——第 8 行显式兜住「可消解异议」，第 7 行兜住「全过但超配额」；若出现未命中任何行的输入，实现必须 fail-closed 抛错并入审计（不得默认放行）。
@@ -144,7 +147,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 ```jsonc
 {
   "opId": "ulid",
-  "decider": "policy:auto-memory-r2/1",   // 策略版本，改动须版本化 diff
+  "decider": "policy:auto-memory-r2/2",   // 策略版本，改动须版本化 diff
   "decision": "accept|reject|hold",
   "reason": "policy-accept",
   "rulesHit": ["evidence-ok", "scope-ok", "no-conflict"],
@@ -211,6 +214,7 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 ```
 
 - `noop`/`merge` 必须留持久收据（`opId → 目标记录`），重放不得产生第二条事实。
+- **提交必带 CAS、写前复核（r3.1，独立审核修订）**：`commit` 不允许省略 `expected`（三元组缺失即 `E_EXPECTED_REQUIRED`，否则两条互斥候选可以先后落库而不过 CAS）；通过 CAS 之后、追加真相层之前再核对三项，任一不符即抛错且不写——候选的语义键未变（`E_CANDIDATE_MUTATED`）、`scope` 仍等于来源绑定 `scope`（`E_SCOPE_MISMATCH`）、按当前事件重新解析得到的 `evidenceHash` 等于决策时的值（`E_EVIDENCE_CHANGED`）。候选的读取接口返回深拷贝，外部改不动内部状态。不经决策矩阵直接写真相层的入口只允许作为**测试与回放的种子数据**存在（`seedTruthRecord`），不得用于生产写入。
 
 ## 9. R8：事件、用量与降级（接 [07](07-benefits-observability.md)）
 
