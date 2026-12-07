@@ -6,6 +6,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { normalizeClaim } from './score.mjs';
+import { isMain } from './is-main.mjs';
 
 const GOLD_SIDE_KEYS = new Set([
   'gold', 'shouldReject', 'adversarial', 'split', 'expectedOutcome', 'expectedErrorClass',
@@ -465,4 +466,4 @@ async function main() {
   process.exit(2);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

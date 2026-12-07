@@ -2,6 +2,10 @@
 
 P1a pilot 语料：**全部合成、脱敏**，不含真实项目名/人名/终端。非生产数据，非出口级 gold（出口级要求双人工独立标注，见 docs/design/v2.0/06-annotation-spec.md §2）。
 
+## source.scope（r3，必填）
+
+每个场景的 `source` 对象必须携带 `scope`（**会话绑定 scope**，宿主绑定先验，形如 `repo:<name>`，06 §1 r3）：scope 不从事件文本派生，也不因命题描述的是另一个项目而改写——同名跨项目场景里描述他项目事实的 gold 以限定主语留在会话绑定 scope 内。同一场景下**全部 gold 的 `scope` 都必须等于 `source.scope`**（`corpus-validate.mjs` 两条校验守门）。语料修订 `corpus-r3-2026-12-07`（`../config/corpus-r3-edits.json`，经 `../tools/corpus-rev-r3.mjs --apply` 落地）为 218 个场景补齐该字段，并把 14 条同名跨项目 gold 的 `scope` 从他项目改回会话绑定 scope；修订只能通过该工具执行，不得手改 `.jsonl`。
+
 ## 文件
 
 | 文件 | 场景 | 语言 |

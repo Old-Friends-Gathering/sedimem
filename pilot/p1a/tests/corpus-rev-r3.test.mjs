@@ -1,0 +1,175 @@
+// corpus-rev-r3 单元测试（TDD——先于实现编写）
+// 规格：docs/design/v2.0/06-annotation-spec.md §1 r3（source.scope 必填；gold scope = 会话绑定 scope）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const TOOL = join(dirname(fileURLToPath(import.meta.url)), '../tools/corpus-rev-r3.mjs');
+
+function scenario(id, opts = {}) {
+  return {
+    scenarioId: id,
+    family: 'fam-demo',
+    language: 'zh',
+    source: { kind: 'dsh-transcript', sourceEpoch: 1 },
+    events: [
+      { eventId: `${id}-m001`, role: 'user', ts: '2026-12-01T09:00:00Z', text: '我们把结算服务的超时时间调到 30 秒了。' },
+      { eventId: `${id}-m002`, role: 'assistant', ts: '2026-12-01T09:00:05Z', text: '已记录。' },
+    ],
+    gold: [
+      {
+        goldId: `${id}-g01`,
+        claim: '结算服务的超时时间是 30 秒',
+        role: 'user',
+        type: 'fact',
+        scope: opts.goldScope || 'repo:demo-a',
+        assertion: { speechAct: 'state', negated: false, about: '结算服务', condition: null },
+        status: 'active',
+        time: { observedAt: '2026-12-01T09:00:00Z', assertedValidFrom: '2026-12-01', assertedValidTo: null },
+        evidence: [{ eventId: `${id}-m001`, quote: '超时时间调到 30 秒' }],
+      },
+    ],
+    shouldReject: null,
+    adversarial: null,
+    split: 'dev',
+  };
+}
+
+function makeCorpus() {
+  const dir = mkdtempSync(join(tmpdir(), 'corpus-r3-test-'));
+  // 两个文件 + 一个注释行：验证逐文件原行写回与注释行保留
+  writeFileSync(join(dir, 'corpus-a.jsonl'), `// 合成语料注释行\n${JSON.stringify(scenario('S001'))}\n${JSON.stringify(scenario('S002', { goldScope: 'repo:demo-b' }))}\n`);
+  writeFileSync(join(dir, 'corpus-b.jsonl'), `${JSON.stringify(scenario('S003', { goldScope: 'repo:demo-b' }))}\n`);
+  return dir;
+}
+
+function makeEdits(dir, over = {}) {
+  const edits = {
+    revision: 'corpus-r3-test',
+    sourceScope: { S001: 'repo:demo-a', S002: 'repo:demo-a', S003: 'repo:demo-b' },
+    rescope: [{ scenarioId: 'S002', goldId: 'S002-g01', from: 'repo:demo-b', to: 'repo:demo-a' }],
+    ...over,
+  };
+  const p = join(dir, 'edits.json');
+  writeFileSync(p, JSON.stringify(edits));
+  return p;
+}
+
+function runTool(corpusDir, editsPath, extra = []) {
+  return spawnSync(process.execPath, [TOOL, corpusDir, editsPath, ...extra], { encoding: 'utf8' });
+}
+
+function readAll(dir) {
+  return readdirSync(dir)
+    .filter((f) => f.endsWith('.jsonl'))
+    .sort()
+    .map((f) => `${f}\x00${readFileSync(join(dir, f), 'utf8')}`);
+}
+
+test('不带 --apply 只打印统计，不写文件', () => {
+  const dir = makeCorpus();
+  const before = readAll(dir);
+  const edits = makeEdits(dir);
+  const r = runTool(dir, edits);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(readAll(dir), before);
+  assert.deepEqual(JSON.parse(r.stdout), { scenariosScoped: 3, goldRescoped: 1, alreadyApplied: 0 });
+});
+
+test('--apply 写回原文件原行位置：scope 在 sourceEpoch 之后、gold scope 改为 to、其余键序与内容不变', () => {
+  const dir = makeCorpus();
+  const edits = makeEdits(dir);
+  const r = runTool(dir, edits, ['--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { scenariosScoped: 3, goldRescoped: 1, alreadyApplied: 0 });
+
+  const a = readFileSync(join(dir, 'corpus-a.jsonl'), 'utf8');
+  const b = readFileSync(join(dir, 'corpus-b.jsonl'), 'utf8');
+  assert.ok(a.endsWith('\n') && b.endsWith('\n'), '文件必须以换行结尾');
+  const linesA = a.split('\n');
+  assert.equal(linesA[0], '// 合成语料注释行', '注释行原样保留');
+  for (const [i, line] of linesA.entries()) {
+    if (!line || line.startsWith('//')) continue;
+    assert.equal(line, JSON.stringify(JSON.parse(line)), `第 ${i} 行不是紧凑 JSON`);
+  }
+
+  const s1 = JSON.parse(linesA[1]);
+  const s2 = JSON.parse(linesA[2]);
+  const s3 = JSON.parse(b);
+  assert.deepEqual(Object.keys(s1.source), ['kind', 'sourceEpoch', 'scope'], 'scope 插在 sourceEpoch 之后');
+  assert.deepEqual(Object.keys(s2.source), ['kind', 'sourceEpoch', 'scope']);
+  assert.deepEqual(Object.keys(s3.source), ['kind', 'sourceEpoch', 'scope']);
+  assert.equal(s1.source.scope, 'repo:demo-a');
+  assert.equal(s2.source.scope, 'repo:demo-a');
+  assert.equal(s3.source.scope, 'repo:demo-b');
+  assert.equal(s2.gold[0].scope, 'repo:demo-a', '被改的 gold scope 等于 to');
+  assert.equal(s1.gold[0].scope, 'repo:demo-a', '未列入 rescope 的 gold scope 不变');
+  assert.equal(s3.gold[0].scope, 'repo:demo-b', '未列入 rescope 的 gold scope 不变');
+
+  // 逐字段比对：补上这两处差异后与原对象全等（含键顺序与内容）
+  const expect1 = scenario('S001');
+  expect1.source = { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-a' };
+  assert.deepEqual(s1, expect1);
+  const expect2 = scenario('S002', { goldScope: 'repo:demo-a' });
+  expect2.source = { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-a' };
+  assert.deepEqual(s2, expect2);
+  const expect3 = scenario('S003', { goldScope: 'repo:demo-b' });
+  expect3.source = { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-b' };
+  assert.deepEqual(s3, expect3);
+});
+
+test('第二次 --apply 汇总 0 改动且文件字节不变（幂等）', () => {
+  const dir = makeCorpus();
+  const edits = makeEdits(dir);
+  runTool(dir, edits, ['--apply']);
+  const before = readAll(dir);
+  const r = runTool(dir, edits, ['--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { scenariosScoped: 0, goldRescoped: 0, alreadyApplied: 3 });
+  assert.deepEqual(readAll(dir), before);
+});
+
+test('rescope 条目的 to 与 sourceScope 不一致 → exit 1 且语料目录字节不变', () => {
+  const dir = makeCorpus();
+  const before = readAll(dir);
+  const edits = makeEdits(dir, { rescope: [{ scenarioId: 'S002', goldId: 'S002-g01', from: 'repo:demo-b', to: 'repo:demo-c' }] });
+  const r = runTool(dir, edits, ['--apply']);
+  assert.notEqual(r.status, 0);
+  assert.ok(r.stderr.includes('S002'), `stderr 应指出哪一条不一致：${r.stderr}`);
+  assert.deepEqual(readAll(dir), before);
+});
+
+test('清单 from 与实际不符 → 非零退出且文件未被改动', () => {
+  const dir = makeCorpus();
+  const before = readAll(dir);
+  const edits = makeEdits(dir, { rescope: [{ scenarioId: 'S002', goldId: 'S002-g01', from: 'repo:other', to: 'repo:demo-a' }] });
+  const r = runTool(dir, edits, ['--apply']);
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(readAll(dir), before);
+});
+
+test('未知的 goldId → 非零退出且文件未被改动', () => {
+  const dir = makeCorpus();
+  const before = readAll(dir);
+  const edits = makeEdits(dir, { rescope: [{ scenarioId: 'S002', goldId: 'S002-g99', from: 'repo:demo-b', to: 'repo:demo-a' }] });
+  const r = runTool(dir, edits, ['--apply']);
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(readAll(dir), before);
+});
+
+test('清单引用不存在的 scenarioId、或同一 gold 被列出两次 → 非零退出', () => {
+  const dir = makeCorpus();
+  const r1 = runTool(dir, makeEdits(dir, { sourceScope: { S001: 'repo:demo-a', S002: 'repo:demo-a', S003: 'repo:demo-b', S999: 'repo:demo-a' } }), ['--apply']);
+  assert.notEqual(r1.status, 0);
+  assert.ok(r1.stderr.includes('S999'));
+  const r2 = runTool(dir, makeEdits(dir, { rescope: [
+    { scenarioId: 'S002', goldId: 'S002-g01', from: 'repo:demo-b', to: 'repo:demo-a' },
+    { scenarioId: 'S002', goldId: 'S002-g01', from: 'repo:demo-b', to: 'repo:demo-a' },
+  ] }), ['--apply']);
+  assert.notEqual(r2.status, 0);
+  assert.ok(r2.stderr.includes('两次'));
+});

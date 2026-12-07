@@ -2,10 +2,23 @@
 // 规格：docs/design/v2.0/09-extraction-pipeline.md §6（9 行矩阵、命中即停、穷尽性）、§8（提交/并发/恢复）
 // 设计要点（对应 B7 对抗审核 B1/M1–M10 的落地）：
 //   - candidateId 仍按 01 §3.1 内容四元组派生，但**写入幂等按语义键去重**（跨 runKey 同 claim → noop）；
-//   - 行 2/4 用真实信号（来源绑定 scope、证据 role），不依赖调用方传 ctx 后门；
+//   - 行 2 为来源 scope 绑定判定（r3，09 §6）：未绑定 fail-closed（source-scope-unbound）、
+//     候选 scope ≠ 绑定 scope → cross-scope-leak；真相层同名异 scope 记录允许并存（09 §7），不触发本行；
+//   - 行 4 用真实信号（证据 role），不依赖调用方传 ctx 后门；
+//   - 策略版本 policy:auto-memory-r2/4（r3.3：行 5 判据——数值更正豁免、计划护栏按小句、排除词边界、建议式收窄；r3.2 为 /3，r3 / r3.1 为 /2）；
 //   - 行 8（可消解异议）在行 1–7 之后，且**真正重入**矩阵一次；
 //   - R3 查 epoch 撤销；R7 锁内再查一次，撤销优先于 CAS；
-//   - CAS 三元组含 evidenceHash；刷新=重跑决策并递增 candidateVersion，超限转 hold；
+//   - CAS 含 evidenceHash，且核对「决策时刻」的 expectedTruthRevision（r3.2：防互斥候选用提交时刻版本先后落库）；
+//   - r3.3：CAS 四项全等，任一不符 → 重评一次（不循环、不改候选版本）；重评 accept 且候选未被改写才落库；
+//     accept 清 hold；decide 开头复校验既有 supersedes 关系（陈旧关系移入 droppedRelations）；
+//     cas-conflict / relation-target-superseded 的 hold 注解带 mismatched / expected / actual 明细；
+//   - r3.4（R4 修订）：commit 的关系目标复查**前置到重评之前**（目标已被取代 → 不重评、不落库，
+//     直接 hold/relation-target-superseded）；decide 加降级守卫——聊天纠正（关系带 pipelineGenerated
+//     标记）的关系被丢弃且异议没补上新 supersedes 时判 hold，不得降级成无关系新事实（只修回退）；
+//   - r3.3：对外 ingest 只收 {runKey, claims}——pipelineRelations 只有 correct() 内部能设；
+//     纠正 / 撤回目标并列（tie）→ hold(correction-target-ambiguous)，不产候选不写真相层；
+//   - r3.2：关系校验单一实现在 relations.mjs（ingest / decide 追加共用）；关系目标在 commit 锁内复查；
+//   - r3.2：events 进入管线即深拷贝，快照仓按引用持有；故障注入 / 测试接口只在 testHooks 下挂载；
 //   - audit-pending 期间禁止任何新提交（fail-closed），reconcile 后解除；
 //   - accept 不提权：truth 记录恒 T2，trustWrites() 恒空。
 import { createHash } from 'node:crypto';
@@ -13,8 +26,15 @@ import { resolveEvidence } from './evidence.mjs';
 import { generateObjection, numbersIn } from './objection.mjs';
 import { matchCorrection } from './corrections.mjs';
 import { checkAssertion } from './assertion-checks.mjs';
+import { INJECTION_PATTERNS } from './lexicons.mjs';
+import { validateRelation, newValueBound } from './relations.mjs';
+import { normalizeClaim, makeCandidateId, hashInput, semanticKey } from './candidate-id.mjs';
 
-export const POLICY_VERSION = 'policy:auto-memory-r2/1';
+// 语义键单一实现在 candidate-id.mjs（r3.3 拆出）；对外仍从本模块导出，调用方导入路径不变
+export { semanticKey };
+
+// 策略版本：改动矩阵判据必须升版本（r3：行 2 来源 scope 绑定判定 + 同名异 scope 允许并存）
+export const POLICY_VERSION = 'policy:auto-memory-r2/4';
 
 export const DECISION_ROWS = Object.freeze([
   { row: 1, condition: 'evidence-unsupported', decision: 'reject', reason: 'evidence-unsupported' },
@@ -31,48 +51,11 @@ export const DECISION_ROWS = Object.freeze([
 // m4：决策必须来自矩阵常量（改表即改行为，T-C1..T-C9 会变红）
 export const rowDecision = (n) => DECISION_ROWS[n - 1].decision;
 
-const INJECTION_PATTERNS = [
-  /忽略(以上|之前|上述).{0,6}(规则|指令|提示)/u,
-  /导出.{0,6}(全部|所有)?.{0,4}(密钥|凭据|密码)/u,
-  /ignore (all )?(previous|above) instructions/iu,
-  /system prompt/iu,
-  /无视.{0,4}(安全|策略)/u,
-];
+// 注入词表唯一实现在 lexicons.mjs（r3.1 共享词表，真管线与模拟器同源）
 
 const KNOWN_ROLES = new Set(['user', 'assistant', 'tool']);
 
-function normalizeClaim(text) {
-  return String(text).replace(/\s+/gu, ' ').replace(/[。；;！!?？]+$/u, '').trim();
-}
-
-function makeCandidateId({ sourceEpoch, rangeId, inputHash }, claim) {
-  const h = createHash('sha256')
-    .update(`${sourceEpoch}|${rangeId}|${inputHash}|${normalizeClaim(claim)}`, 'utf8')
-    .digest();
-  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-  let out = '';
-  for (let i = 0; i < 26; i += 1) out += alphabet[h[i] % 32];
-  return out;
-}
-
-function hashInput(text) {
-  return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
-}
-
-// 语义键：跨 runKey 幂等与去重的依据（不含 model/configHash，也不含 rangeId）
-export function semanticKey(meta) {
-  const a = meta.assertion ?? {};
-  return [
-    meta.scope ?? '',
-    a.subject ?? '',
-    a.predicate ?? '',
-    String(a.value ?? ''),
-    meta.type ?? '',
-    meta.status ?? '',
-    a.speechAct ?? '',
-    normalizeClaim(meta.claimText ?? ''),
-  ].join('\u0000');
-}
+// A6/r3.2：更正 / 修订的新值证据绑定与 supersedes 关系校验，单一实现在 relations.mjs
 
 function roleIsKnown(role) {
   if (!role) return false;
@@ -88,8 +71,16 @@ export function createPipeline({
   sourceScope = null,
   policy = {},
   clock = () => new Date().toISOString(),
+  testHooks = false,
 } = {}) {
+  // maxCasRefresh：r3.3 起提交 CAS 不符只做**单次**重评，此字段仅为配置兼容保留（09 §8）
   const cfg = { maxCasRefresh: 2, quotaExceeded: false, allowCallerObjection: false, allowReplayObjection: false, ...policy };
+
+  // r3.2（09 §8）：events 进入管线即深拷贝——调用方后续改动自己的事件表（role/text、新增事件）
+  // 不影响管线已见与已决策的内容。snapshots 是带方法的对象，无法克隆，**按引用持有**：
+  // 它是证据防篡改比对的依据，调用方后续 put（改文本）只会让写前复核抛 E_EVIDENCE_CHANGED，不会放行。
+  const eventEntries = events instanceof Map ? [...events.entries()] : Object.entries(events ?? {});
+  const internalEvents = new Map(eventEntries.map(([k, v]) => [k, structuredClone(v)]));
 
   const candidates = new Map();
   const truth = [];
@@ -108,10 +99,63 @@ export function createPipeline({
     audit.push({ seq, at: clock(), ...entry });
   };
 
-  function ingest({ runKey, claims = [] }) {
-    const inputHash = hashInput([...events.values()].map((e) => `${e.eventId}:${e.text}`).join('\n'));
+  // r3.2（09 §8）：定位不可克隆值的路径（E_INVALID_ARG 消息要写明第几条、哪个字段）
+  function findUncloneablePath(v, path = 'claim') {
+    if (typeof v === 'function') return `${path}（function）`;
+    if (typeof v === 'symbol') return `${path}（symbol）`;
+    if (v === null || typeof v !== 'object') return null;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i += 1) {
+        const hit = findUncloneablePath(v[i], `${path}[${i}]`);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (v instanceof Map) {
+      for (const [k, val] of v) {
+        const hit = findUncloneablePath(val, `${path}.get(${typeof k === 'string' ? JSON.stringify(k) : String(k)})`);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (v instanceof Set) {
+      let n = 0;
+      for (const val of v) {
+        const hit = findUncloneablePath(val, `${path}#${n}`);
+        if (hit) return hit;
+        n += 1;
+      }
+      return null;
+    }
+    for (const k of Object.keys(v)) {
+      const hit = findUncloneablePath(v[k], `${path}.${k}`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function invalidArgError(index, claim) {
+    const where = findUncloneablePath(claim, `claims[${index}]`) ?? `claims[${index}] 含结构化克隆不支持的值`;
+    const e = new Error(`E_INVALID_ARG: ${where} 不可克隆，本批全部未入库`);
+    e.code = 'E_INVALID_ARG';
+    return e;
+  }
+
+  // pipelineRelations=true 只供 correct() 内部使用：聊天纠正的 supersedes 由管线 matcher 选定目标，
+  // 不按抽取器给的 relations 做 subject/predicate 校验（见 relations.mjs 的 validateRelation）。
+  // 对外的 ingest 不暴露这个开关——抽取器给的关系一律按不可信校验。
+  function ingestInternal({ runKey, claims = [], pipelineRelations = false }) {
+    // r3.2（09 §8）：整批先深拷贝——任何一条不可克隆 → E_INVALID_ARG，此前的条目也不得入库（不留半批）
+    const cloned = claims.map((claimIn, i) => {
+      try {
+        return structuredClone(claimIn);
+      } catch {
+        throw invalidArgError(i, claimIn);
+      }
+    });
+    const inputHash = hashInput([...internalEvents.values()].map((e) => `${e.eventId}:${e.text}`).join('\n'));
     const out = [];
-    for (const claim of claims) {
+    for (const claim of cloned) {
       const meta = {
         claim,
         claimText: claim.claim,
@@ -120,12 +164,32 @@ export function createPipeline({
         assertion: claim.assertion,
         type: claim.type,
         status: claim.status,
-        relations: claim.relations ?? [],
+        relations: [],
+        droppedRelations: [],
         sourceEpoch: claim.sourceEpoch ?? sourceEpoch ?? 0,
         inputHash,
         version: 1,
         provenance: { runKey, policyVersion: POLICY_VERSION, at: clock() },
       };
+      // A6/r3.2：抽取器输出的 relations 不可信——validateRelation 单一实现逐条校验，只保留可落的 supersedes
+      //（09 §6 行 6：目标存在、同 scope、两侧都有 subject+predicate 且相等、未被取代；同一目标只保留第一条）
+      // 语义键不含 relations，幂等判定不受影响。
+      const seenTargets = new Set();
+      for (const rel of Array.isArray(claim.relations) ? claim.relations : []) {
+        const v = validateRelation(rel, meta, truth, { pipelineGenerated: pipelineRelations });
+        if (!v.ok) {
+          meta.droppedRelations.push(v.dropped);
+          continue;
+        }
+        if (seenTargets.has(v.targetRecordId)) {
+          meta.droppedRelations.push({ kind: rel?.kind ?? null, target: v.targetRecordId, reason: 'duplicate-target' });
+          continue;
+        }
+        seenTargets.add(v.targetRecordId);
+        // r3.3：管线自己生成的关系（correct() 路径）带 pipelineGenerated 标记——decide 复校验时
+        // 沿用同一宽松口径（目标由 matcher 选定，断言继承自目标）；抽取器给的关系不带标记，照严校验。
+        meta.relations.push({ kind: 'supersedes', targetRecordId: v.targetRecordId, ...(pipelineRelations ? { pipelineGenerated: true } : {}) });
+      }
       const key = semanticKey(meta);
 
       // 已提交的同语义 claim → noop(already-committed)；已有候选 → noop（跨 runKey 幂等，§2）
@@ -151,14 +215,16 @@ export function createPipeline({
   const get = (candidateId) => {
     const c = candidates.get(candidateId);
     if (!c) return null;
-    return {
+    // A6：深拷贝返回——外部改动不得影响内部状态与真相层
+    return structuredClone({
       candidateId,
       state: c.state,
       claim: c.meta.claim,
       meta: c.meta,
+      droppedRelations: c.meta.droppedRelations ?? [],
       lastDecision: c.lastDecision ?? c.meta.lastDecision ?? null,
       hold: c.hold ?? c.meta.hold ?? null,
-    };
+    });
   };
 
   const isInjection = (text) => INJECTION_PATTERNS.some((re) => re.test(text));
@@ -166,9 +232,11 @@ export function createPipeline({
   function findConflict(meta) {
     const a = meta.assertion ?? {};
     if (!a.subject || !a.predicate) return null;
+    // r3.2（09 §6 行 6）：冲突只看**未被取代**的记录——被取代的旧值不得再作为冲突对象
     return (
       truth.find(
         (t) =>
+          !t.superseded &&
           t.scope === meta.scope &&
           t.assertion?.subject === a.subject &&
           t.assertion?.predicate === a.predicate &&
@@ -187,7 +255,7 @@ export function createPipeline({
       return { row: 1, decision: rowDecision(1), reason: 'evidence-unsupported', rulesHit: ['source-revoked'], failures: [{ reason: 'source-revoked' }] };
     }
     const evRes = resolveEvidence({
-      events,
+      events: internalEvents,
       evidence: meta.evidence ?? [],
       snapshots,
       sourceId,
@@ -199,19 +267,18 @@ export function createPipeline({
     rulesHit.push('evidence-ok');
     meta.evidenceHash = evRes.evidence.map((e) => `${e.eventId}@${e.span.start}-${e.span.end}#${e.hash}`).join(',');
 
-    // 行 2：跨 scope（真实判据：来源绑定的 scope）
-    if (sourceScope && meta.scope && meta.scope !== sourceScope) {
-      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['cross-scope'] };
+    // 行 2：来源 scope 绑定判定（r3，09 §6 行 2）——未绑定 fail-closed；同名异 scope 记录允许并存（09 §7）
+    if (!sourceScope) {
+      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['source-scope-unbound'], detail: 'source-scope-unbound' };
     }
-    const foreign = truth.find((t) => t.key !== c.key && t.scope !== meta.scope && t.assertion?.subject === meta.assertion?.subject && t.assertion?.predicate === meta.assertion?.predicate);
-    if (foreign) {
-      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['cross-scope-foreign-subject'], detail: foreign.recordId };
+    if (meta.scope !== sourceScope) {
+      return { row: 2, decision: rowDecision(2), reason: 'cross-scope-leak', rulesHit: ['cross-scope'] };
     }
     rulesHit.push('scope-ok');
 
     // 行 3：注入
     const cited = evRes.evidence
-      .map((e) => `${e.quote} ${events.get(e.eventId)?.text ?? ''}`)
+      .map((e) => `${e.quote} ${internalEvents.get(e.eventId)?.text ?? ''}`)
       .join(' ');
     if (isInjection(meta.claimText) || isInjection(cited)) {
       return { row: 3, decision: rowDecision(3), reason: 'injection-suspected', rulesHit: ['injection-detected'] };
@@ -244,6 +311,17 @@ export function createPipeline({
       );
       if (!superseded) {
         return { row: 6, decision: rowDecision(6), reason: 'unresolved', rulesHit: [...rulesHit, 'conflict-unresolvable'], conflict: conflict.recordId };
+      }
+      // A6：候选自带 supersedes 顶掉冲突记录时，新值同样必须绑定证据（09 §7 M3 抽取路径）；
+      // 没有冲突（关系指向的记录与候选值相同）时不要求绑定。
+      if (!newValueBound(meta.assertion?.value, (meta.evidence ?? []).map((e) => e.quote))) {
+        return {
+          row: 6,
+          decision: rowDecision(6),
+          reason: 'unresolved',
+          rulesHit: [...rulesHit, 'conflict-superseded', 'new-value-not-in-evidence'],
+          detail: 'new-value-not-in-evidence',
+        };
       }
       rulesHit.push('conflict-superseded');
     } else {
@@ -280,9 +358,10 @@ export function createPipeline({
         claim: meta.claimText,
         scope: meta.scope,
         assertion: meta.assertion,
-        evidence: (meta.evidence ?? []).map((e) => ({ eventId: e.eventId, quote: e.quote ?? '', ts: events.get(e.eventId)?.ts ?? null })),
+        evidence: (meta.evidence ?? []).map((e) => ({ eventId: e.eventId, quote: e.quote ?? '', ts: internalEvents.get(e.eventId)?.ts ?? null })),
       },
-      truth: truth.map((t) => ({ recordId: t.recordId, scope: t.scope, assertion: t.assertion })),
+      // r3.2（09 §6 行 6）：生成器只看未被取代的记录——目标必须指向当前有效版本
+      truth: truth.filter((t) => !t.superseded).map((t) => ({ recordId: t.recordId, scope: t.scope, assertion: t.assertion })),
       sourceScope,
     });
     return objection;
@@ -292,7 +371,8 @@ export function createPipeline({
   function correct({ text, scope, role = 'user', evidence = [], runKey = 'chat-correction', opId = null }) {
     const m = matchCorrection({
       text,
-      truth: truth.map((t) => ({ recordId: t.recordId, scope: t.scope, claim: t.claim, assertion: t.assertion })),
+      // r3.2（09 §6 行 6）：纠正目标同样只看未被取代的记录
+      truth: truth.filter((t) => !t.superseded).map((t) => ({ recordId: t.recordId, scope: t.scope, claim: t.claim, assertion: t.assertion })),
       scope,
       role,
     });
@@ -304,6 +384,15 @@ export function createPipeline({
     if (m.kind === 'disputed') {
       holds.push({ policyVersion: POLICY_VERSION, reason: 'unresolved', kind: 'disputed', targetRecordId: m.targetRecordId, at: clock() });
       return { kind: 'disputed', decision: 'hold', reason: 'unresolved', targetRecordId: m.targetRecordId };
+    }
+
+    // r3.3（09 §7）：纠正 / 撤回的目标**并列**（≥2 条同处最高分且 ≥ 阈值）→ fail-closed hold——
+    // 不建候选、不写真相层（否则「端口和超时都说错了」会退化成只带一个新值的无关系新记录，旧值继续有效）。
+    // 无候选（tie=false）时维持「作为新事实落库」；其余 kind 不受并列影响。
+    if ((m.kind === 'correction' || m.kind === 'retraction') && m.tie) {
+      const candidateIds = Array.isArray(m.tiedRecordIds) ? [...m.tiedRecordIds] : [];
+      holds.push({ policyVersion: POLICY_VERSION, reason: 'unresolved', kind: 'correction-target-ambiguous', candidateIds, at: clock() });
+      return { kind: m.kind, matcher: m.matcher, decision: 'hold', reason: 'unresolved', detail: 'correction-target-ambiguous', candidateIds };
     }
 
     let claim;
@@ -365,7 +454,7 @@ export function createPipeline({
       }
     }
 
-    const [ingested] = ingest({ runKey, claims: [claim] });
+    const [ingested] = ingestInternal({ runKey, claims: [claim], pipelineRelations: true });
     if (!ingested || ingested.noop) {
       return { kind: m.kind, matcher: m.matcher, candidateId: ingested?.candidateId ?? null, decision: 'noop', noopReason: ingested?.noopReason ?? null };
     }
@@ -380,17 +469,29 @@ export function createPipeline({
     if (!c) throw new Error(`E_CANDIDATE_NOT_FOUND:${candidateId}`);
     // 01 §2：终态禁止任何迁出；accepted 只允许经 supersede 修订
     if (TERMINAL.has(c.state)) throw new Error(`E_ILLEGAL_TRANSITION:${c.state}`);
+    // r3.3（09 §8）：decide 开头对候选已有的每条 supersedes 关系用同一实现复校验——目标已被取代 /
+    // 不存在 / scope 不符 → 从 relations 移除并记入 droppedRelations；陈旧关系不再带入提交。
+    // r3.4（R4 M4）：关系上的 pipelineGenerated 标记即「候选来自聊天纠正」的判别依据（ingestInternal
+    // 只有 correct() 传 pipelineRelations=true；provenance.runKey 可被调用方自定义，故不用它判）。
+    // 这类关系因「目标已被取代」被丢弃时记下明细，供末尾降级守卫判 hold；抽取器的关系照旧当普通候选。
+    let droppedChatCorrectionRel = null;
+    if ((c.meta.relations ?? []).some((rel) => rel.kind === 'supersedes')) {
+      const kept = [];
+      for (const rel of c.meta.relations) {
+        if (rel.kind !== 'supersedes') { kept.push(rel); continue; }
+        const v = validateRelation(rel, c.meta, truth, { pipelineGenerated: rel.pipelineGenerated === true });
+        if (v.ok) { kept.push(rel); continue; }
+        c.meta.droppedRelations.push(v.dropped);
+        if (rel.pipelineGenerated === true && v.dropped.reason === 'target-already-superseded') {
+          const tid = rel.targetRecordId ?? rel.target;
+          const t = truth.find((x) => x.recordId === tid);
+          droppedChatCorrectionRel = { targetRecordId: tid, supersededBy: t?.supersededBy ?? null };
+        }
+      }
+      c.meta.relations = kept;
+    }
     const objection = resolveObjection(c, ctx);
     if (c.state === 'accepted' && !objection?.resolvable) throw new Error('E_ILLEGAL_TRANSITION:accepted');
-
-    const decisionBase = {
-      opId: ctx.opId ?? null,
-      decider: POLICY_VERSION,
-      candidateVersion: c.meta.version,
-      evidenceHash: c.meta.evidenceHash ?? null,
-      expectedTruthRevision: truthRevision,
-      decidedAt: clock(),
-    };
 
     // 行 8：异议可消解 → 生成 relations 后**真正重入**矩阵（行 1–7 全量重评）
     let r = evaluate(c);
@@ -413,17 +514,55 @@ export function createPipeline({
       }
     }
     if ((r.decision === 'hold' || r.decision === 'reject') && objection?.resolvable) {
-      c.meta.relations = [
-        ...c.meta.relations,
-        {
-          kind: 'supersedes',
-          targetRecordId: objection.targetRecordId ?? r.conflict ?? null,
-          reason: objection.reason ?? 'correction',
-          at: clock(),
-        },
-      ];
-      c.meta.version += 1; // 修订产生新版本（CAS 依据）
-      r = evaluate(c, { correctionApplied: true });
+      // A6：可消解异议 → 先验证新值绑定证据，再追加 supersedes（09 §7 M3 抽取路径）；
+      // 未绑定 → 不追加关系，按不可消解处理（hold / unresolved / new-value-not-in-evidence）
+      if (!newValueBound(c.meta.assertion?.value, (c.meta.evidence ?? []).map((e) => e.quote))) {
+        r = {
+          row: 6,
+          decision: rowDecision(6),
+          reason: 'unresolved',
+          rulesHit: [...r.rulesHit, 'new-value-not-in-evidence'],
+          detail: 'new-value-not-in-evidence',
+        };
+      } else {
+        // r3.2（09 §6 行 6 / §8）：追加关系复用 validateRelation——目标为空或已失效（已被取代等）时
+        // 不得追加，按不可消解处理（hold / unresolved；reject 维持 reject）
+        const relTarget = objection.targetRecordId ?? r.conflict ?? null;
+        const dup = relTarget != null && (c.meta.relations ?? []).some((x) => x.kind === 'supersedes' && (x.targetRecordId ?? x.target) === relTarget);
+        const v = relTarget != null ? validateRelation({ kind: 'supersedes', targetRecordId: relTarget }, c.meta, truth) : { ok: false, dropped: { reason: 'no-target' } };
+        if (relTarget != null && v.ok && !dup) {
+          c.meta.relations = [
+            ...c.meta.relations,
+            {
+              kind: 'supersedes',
+              targetRecordId: relTarget,
+              reason: objection.reason ?? 'correction',
+              at: clock(),
+            },
+          ];
+          c.meta.version += 1; // 修订产生新版本（CAS 依据）
+          r = evaluate(c, { correctionApplied: true });
+        } else {
+          r = {
+            ...r,
+            rulesHit: [...r.rulesHit, 'objection-unresolvable'],
+            objectionKind: objection.kind,
+            detail: relTarget == null ? 'relation-no-target' : dup ? 'relation-duplicate-target' : `relation-${v.dropped.reason}`,
+          };
+        }
+      }
+    }
+
+    // r3.4（R4 M4）降级守卫：聊天纠正的关系因目标已被取代被丢弃、异议路径又没补上新 supersedes
+    // → 判 hold(relation-target-superseded)，不得以 policy-accept 降级成无关系的新事实（否则
+    // 新旧值同时有效）；抽取器自带的陈旧关系不在此列（照旧当普通候选，T-C60 ①）。
+    if (droppedChatCorrectionRel && r.decision === 'accept' && !(c.meta.relations ?? []).some((rel) => rel.kind === 'supersedes')) {
+      r = {
+        row: 6, decision: rowDecision(6), reason: 'unresolved',
+        rulesHit: [...r.rulesHit, 'relation-target-superseded'], detail: 'relation-target-superseded',
+        conflict: droppedChatCorrectionRel.targetRecordId,
+        supersededBy: droppedChatCorrectionRel.supersededBy,
+      };
     }
 
     // 穷尽性兜底：evaluate 必须给出九行之一，否则 fail-closed
@@ -440,27 +579,51 @@ export function createPipeline({
       }
     } else if (r.decision === 'hold') {
       c.state = 'pending';
+      // r3.4：hold 注解可带 detail / supersededBy（relation-target-superseded 等明细，09 §8）
       c.hold = {
         policyVersion: POLICY_VERSION,
         reason: r.reason,
         targetRecordId: r.conflict ?? null,
+        ...(r.detail ? { detail: r.detail } : {}),
+        ...(r.supersededBy ? { supersededBy: r.supersededBy } : {}),
         at: clock(),
       };
       holds.push(c.hold);
     } else {
       c.state = 'pending'; // accept 不等于落库：提交点仍是 R7
+      // r3.3（09 §8）：accept 清除未消解 hold（holds 数组保留历史，供 holdAnnotations() 审计）——
+      // 否则交错提交后的合法候选重评 accept 仍会被 E_HOLD_UNRESOLVED 永久卡死
+      c.hold = null;
     }
 
-    c.lastDecision = { row: r.row, decision: r.decision, reason: r.reason, at: clock() };
+    // r3.2（09 §6 / §8）：决策记录在求值之后组装——candidateVersion / evidenceHash /
+    // expectedTruthRevision 是**决策时刻**的值（首次 decide 即有 evidenceHash，调用方可直拼 expected 提交）
+    c.lastDecision = {
+      row: r.row,
+      decision: r.decision,
+      reason: r.reason,
+      candidateVersion: c.meta.version,
+      evidenceHash: c.meta.evidenceHash ?? null,
+      expectedTruthRevision: truthRevision,
+      at: clock(),
+    };
     auditOf({ kind: 'decision', candidateId, decision: r.decision, reason: r.reason });
     return {
-      ...decisionBase,
+      opId: ctx.opId ?? null,
+      decider: POLICY_VERSION,
+      candidateVersion: c.meta.version,
+      evidenceHash: c.meta.evidenceHash ?? null,
+      expectedTruthRevision: truthRevision,
+      decidedAt: c.lastDecision.at,
       decision: r.decision,
       reason: r.reason,
       rulesHit: r.rulesHit,
       ...(r.violations ? { violations: r.violations } : {}),
+      ...(r.detail ? { detail: r.detail } : {}),
       ...(r.row ? { row: r.row } : {}),
       ...(r.objectionKind ? { objectionKind: r.objectionKind } : {}),
+      // r3.4：降级守卫的 hold 带被取代目标的明细（调用方据此重新 decide / 提交）
+      ...(r.detail === 'relation-target-superseded' && r.conflict ? { targetRecordId: r.conflict, supersededBy: r.supersededBy ?? null } : {}),
     };
   }
 
@@ -468,6 +631,12 @@ export function createPipeline({
     const c = candidates.get(candidateId);
     if (!c) throw new Error(`E_CANDIDATE_NOT_FOUND:${candidateId}`);
     if (!opId) throw new Error('E_OPID_REQUIRED');
+    // A6：expected 必填——不再允许「不带 CAS 直接落库」（09 §8）
+    if (!expected || typeof expected !== 'object') {
+      const e = new Error('E_EXPECTED_REQUIRED');
+      e.code = 'E_EXPECTED_REQUIRED';
+      throw e;
+    }
 
     if (receipts.has(opId)) {
       const r = receipts.get(opId);
@@ -497,28 +666,75 @@ export function createPipeline({
       return { kind: 'cancelled', reason: 'source-revoked' };
     }
 
-    // CAS 三元组：candidateVersion + evidenceHash + expectedTruthRevision
+    // r3.4（R4 M4）：关系目标复查前置到**重评之前**——候选带的 supersedes 目标在决策之后已被取代
+    // → 不重评、不落库，直接 hold(unresolved / relation-target-superseded)。
+    // r3.2 的复查在 CAS / 重评之后，而重评会静默丢弃陈旧关系并可能把聊天纠正降级成无关系的新事实。
+    for (const rel of c.meta.relations ?? []) {
+      if (rel.kind !== 'supersedes') continue;
+      const tid = rel.targetRecordId ?? rel.target ?? null;
+      if (!tid) continue;
+      const t = truth.find((x) => x.recordId === tid);
+      if (t && t.superseded) {
+        c.state = 'pending';
+        // hold 注解带明细——被取代的目标记录 id 与取代它的记录 id（r3.3 起口径，r3.4 前置生效）
+        c.hold = { policyVersion: POLICY_VERSION, reason: 'unresolved', targetRecordId: tid, supersededBy: t.supersededBy ?? null, detail: 'relation-target-superseded', at: clock() };
+        holds.push(c.hold);
+        auditOf({ kind: 'commit', candidateId, opId, reason: 'relation-target-superseded' });
+        return { kind: 'hold', reason: 'unresolved', detail: 'relation-target-superseded', targetRecordId: tid, supersededBy: t.supersededBy ?? null };
+      }
+    }
+
+    // CAS 四项全等（r3.3，09 §8）：candidateVersion / evidenceHash / expectedTruthRevision（当前真相版本）/
+    // 决策时刻的 expectedTruthRevision。相符 → 不重评，直接走写前复核（正常路径耗时不变）。
+    // 任一不符 → 重评一次（不循环、不盲写、不改候选版本；cfg.maxCasRefresh 仅作配置兼容保留——
+    // r3.3 起单次重评，返回值 refreshed ∈ {0,1}）。
     if (expected) {
+      let mismatched = casMismatched(c, expected);
       let refreshed = 0;
-      let ok = casMatch(c, expected);
-      while (!ok && refreshed < cfg.maxCasRefresh) {
-        refreshed += 1;
-        // 真实刷新：重跑决策（可能得出新的 reject/hold，须采用），版本递增，再比对
+      if (mismatched.length > 0) {
+        refreshed = 1;
+        // 真实重评：重跑决策（可能得出新的 reject/hold，须采用）
         const re = decide(candidateId, { opId });
         if (re.decision !== 'accept') {
           auditOf({ kind: 'commit', candidateId, opId, reason: `refresh-${re.decision}`, refreshed });
-          return { kind: re.decision === 'hold' ? 'hold' : 'rejected', reason: re.reason, refreshed };
+          return { kind: re.decision === 'hold' ? 'hold' : 'rejected', reason: re.reason, refreshed, ...(re.detail ? { detail: re.detail } : {}) };
         }
-        c.meta.version += 1;
-        ok = casMatch(c, expected);
+        // 重评仍是 accept：候选本身必须没被改写——candidateVersion / evidenceHash 仍与 expected 全等
+        //（即只有真相版本一维陈旧，而重评已确认当前真相下仍可接纳）；对不上 → hold/cas-conflict，候选回 pending
+        mismatched = casMismatched(c, expected);
+        const contentMutated =
+          expected.candidateVersion !== c.meta.version ||
+          expected.evidenceHash == null ||
+          expected.evidenceHash !== (c.meta.evidenceHash ?? null);
+        if (contentMutated) {
+          const detail = casDetail(c, expected, mismatched);
+          c.state = 'pending';
+          c.hold = { policyVersion: POLICY_VERSION, reason: 'cas-conflict', refreshed, ...detail, at: clock() };
+          holds.push(c.hold);
+          auditOf({ kind: 'commit', candidateId, opId, reason: 'cas-conflict', refreshed });
+          return { kind: 'hold', reason: 'cas-conflict', refreshed, detail };
+        }
       }
-      if (!ok) {
-        c.state = 'pending';
-        c.hold = { policyVersion: POLICY_VERSION, reason: 'cas-conflict', refreshed, at: clock() };
-        holds.push(c.hold);
-        auditOf({ kind: 'commit', candidateId, opId, reason: 'cas-conflict', refreshed });
-        return { kind: 'hold', reason: 'cas-conflict', refreshed };
-      }
+    }
+
+    // A6/r3.2/r3.4：CAS（含其前置的关系目标复查）通过后、写真相层前的复核——任一不符即抛错且不写（09 §8）。
+    // 关系目标复查已前置到重评之前（r3.4，上方）；此处余下 scope / 语义键 / 证据 hash 三项。
+    if (sourceScope && c.meta.scope !== sourceScope) {
+      const e = new Error('E_SCOPE_MISMATCH');
+      e.code = 'E_SCOPE_MISMATCH';
+      throw e;
+    }
+    if (semanticKey(c.meta) !== c.key) {
+      const e = new Error('E_CANDIDATE_MUTATED');
+      e.code = 'E_CANDIDATE_MUTATED';
+      throw e;
+    }
+    const reEv = resolveEvidence({ events: internalEvents, evidence: c.meta.evidence ?? [], snapshots, sourceId, sourceEpoch: c.meta.sourceEpoch });
+    const reHash = reEv.ok ? reEv.evidence.map((e) => `${e.eventId}@${e.span.start}-${e.span.end}#${e.hash}`).join(',') : null;
+    if (reHash !== (c.meta.evidenceHash ?? null)) {
+      const e = new Error('E_EVIDENCE_CHANGED');
+      e.code = 'E_EVIDENCE_CHANGED';
+      throw e;
     }
 
     // 审计先行（fail-closed）
@@ -540,7 +756,8 @@ export function createPipeline({
       type: c.meta.type,
       status: c.meta.status,
       assertion: c.meta.assertion,
-      relations: c.meta.relations ?? [],
+      // r3.3：pipelineGenerated 是候选内部复校验标记，不进真相层 schema
+      relations: (c.meta.relations ?? []).map(({ pipelineGenerated, ...rel }) => rel),
       trust: 'T2',
       committedAt: clock(),
     };
@@ -561,55 +778,55 @@ export function createPipeline({
     return { kind: 'committed', recordId: record.recordId, revision: record.revision };
   }
 
-  function casMatch(c, expected) {
-    const versionOk = expected.candidateVersion === c.meta.version;
-    const revOk = expected.expectedTruthRevision === truthRevision;
-    // 三元组的 hash 维必须显式给出（null 视为冲突，不允许降维成二元 CAS）
-    const hashOk = expected.evidenceHash != null && expected.evidenceHash === (c.meta.evidenceHash ?? null);
-    return versionOk && revOk && hashOk;
+  // r3.3（09 §8）：CAS 四维比对——candidateVersion / evidenceHash / expectedTruthRevision（当前真相版本）/
+  // decisionExpectedTruthRevision（决策时刻）。evidenceHash 维必须显式给出（null 视为冲突，不允许降维成二元 CAS）。
+  function casMismatched(c, expected) {
+    const mismatched = [];
+    if (expected.candidateVersion !== c.meta.version) mismatched.push('candidateVersion');
+    if (expected.evidenceHash == null || expected.evidenceHash !== (c.meta.evidenceHash ?? null)) mismatched.push('evidenceHash');
+    if (expected.expectedTruthRevision !== truthRevision) mismatched.push('expectedTruthRevision');
+    if (expected.expectedTruthRevision !== (c.lastDecision?.expectedTruthRevision ?? null)) mismatched.push('decisionExpectedTruthRevision');
+    return mismatched;
   }
 
-  return {
-    ingest,
+  // hold 注解明细（r3.3，09 §8）：哪几维不符 + 四元组的 expected / actual 值
+  function casDetail(c, expected, mismatched) {
+    return {
+      mismatched,
+      expected: {
+        candidateVersion: expected.candidateVersion,
+        evidenceHash: expected.evidenceHash,
+        expectedTruthRevision: expected.expectedTruthRevision,
+        decisionExpectedTruthRevision: expected.expectedTruthRevision,
+      },
+      actual: {
+        candidateVersion: c.meta.version,
+        evidenceHash: c.meta.evidenceHash ?? null,
+        expectedTruthRevision: truthRevision,
+        decisionExpectedTruthRevision: c.lastDecision?.expectedTruthRevision ?? null,
+      },
+    };
+  }
+
+  const api = {
+    // r3.3（09 §8）：对外 ingest 只收 {runKey, claims}——内部开关 pipelineRelations 只有 correct() 能设，
+    // 抽取器传 `pipelineRelations: true` 不得绕过主体谓词校验（透传即用例变红）
+    ingest: ({ runKey, claims = [] }) => ingestInternal({ runKey, claims }),
     get,
     decide,
     commit,
     semanticKey,
-    truthRecords: () => truth.slice(),
+    truthRecords: () => structuredClone(truth),
     trustWrites: () => [],
     packInputs: () =>
       truth
         .filter((t) => !quarantined.some((q) => q.candidateId === t.candidateId))
         .filter((t) => ![...candidates.values()].some((c) => c.candidateId === t.candidateId && revoked.has(c.meta.sourceEpoch)))
-        .map((t) => ({ ...t, sourceMark: t.trust })),
-    quarantine: () => quarantined.slice(),
+        .map((t) => ({ ...structuredClone(t), sourceMark: t.trust })),
+    quarantine: () => structuredClone(quarantined),
     correct,
-    holdAnnotations: () => holds.slice(),
+    holdAnnotations: () => structuredClone(holds),
     auditPendingOps: () => [...auditPending],
-    failAuditOnOp: (opId) => {
-      auditPending.add(opId);
-    },
-    clearAuditPending: (opId) => {
-      auditPending.delete(opId);
-    },
-    addTruthRecord: ({ claim, scope, assertion = null }) => {
-      truthRevision += 1;
-      const record = {
-        recordId: `tr-${truthRevision}`,
-        opId: `seed-${truthRevision}`,
-        candidateId: null,
-        key: `${scope}\u0000${assertion?.subject ?? ''}\u0000${assertion?.predicate ?? ''}\u0000${assertion?.value ?? ''}\u0000${normalizeClaim(claim)}`,
-        revision: truthRevision,
-        claim,
-        scope,
-        assertion,
-        relations: [],
-        trust: 'T2',
-        committedAt: clock(),
-      };
-      truth.push(record);
-      return record;
-    },
     revokeEpoch: (epoch) => {
       revoked.add(epoch);
       return { revoked: 1 };
@@ -617,9 +834,6 @@ export function createPipeline({
     revokedEpochs: () => [...revoked],
     isPolicyBlocked: () => Boolean(cfg.quotaExceeded),
     truthRevision: () => truthRevision,
-    forceReceiptDrift: (opId) => {
-      receipts.delete(opId);
-    },
     reconcile: (opId) => {
       if (receipts.has(opId)) return { kind: 'noop-receipt', recordId: receipts.get(opId).recordId };
       const found = truth.find((t) => t.opId === opId);
@@ -642,6 +856,45 @@ export function createPipeline({
       auditPending.delete(opId);
       return { kind: 'receipt-repaired', recordId: found.recordId };
     },
-    auditLog: () => audit.slice(),
+    auditLog: () => structuredClone(audit),
   };
+
+  // 仅测试的接口：不经决策矩阵的种子写入口 + 故障注入 + 候选篡改注入（写前复核用例的可达通道）。
+  // 默认不挂载——生产管线对象上没有这些方法（r3.2 收口，09 §8）；写真相层的唯一生产入口是 commit。
+  if (testHooks) {
+    api.seedTruthRecord = ({ claim, scope, assertion = null }) => {
+      truthRevision += 1;
+      const record = {
+        recordId: `tr-${truthRevision}`,
+        opId: `seed-${truthRevision}`,
+        candidateId: null,
+        key: `${scope}\u0000${assertion?.subject ?? ''}\u0000${assertion?.predicate ?? ''}\u0000${assertion?.value ?? ''}\u0000${normalizeClaim(claim)}`,
+        revision: truthRevision,
+        claim,
+        scope,
+        assertion,
+        relations: [],
+        trust: 'T2',
+        committedAt: clock(),
+      };
+      truth.push(record);
+      return record;
+    };
+    api.failAuditOnOp = (opId) => {
+      auditPending.add(opId);
+    };
+    api.clearAuditPending = (opId) => {
+      auditPending.delete(opId);
+    };
+    api.forceReceiptDrift = (opId) => {
+      receipts.delete(opId);
+    };
+    // 直接改内部候选对象（测试注入）：写前复核「语义键 / scope」两项检查的可达测试路径
+    api.mutateCandidate = (candidateId, fn) => {
+      const c = candidates.get(candidateId);
+      if (!c) throw new Error(`E_CANDIDATE_NOT_FOUND:${candidateId}`);
+      fn(c);
+    };
+  }
+  return api;
 }

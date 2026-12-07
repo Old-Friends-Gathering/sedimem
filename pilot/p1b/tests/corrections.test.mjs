@@ -102,3 +102,39 @@ test('C-14 keep 守卫确定性：同输入连续三次调用结果一致（正�
   assert.equal(kinds[0], null);
   assert.match(String(runs[0].reason), /保持/u);
 });
+
+// —— r3.3（独立审核 R3 修订）：目标定位三种结果——唯一命中 / 并列（tie） / 无候选 ——
+
+test('C-15 目标定位并列 → tie:true 且带并列记录 id；唯一命中 / 无候选 → tie:false', () => {
+  // 并列：两条 port 记录同处最高分（词面「端口」各 2 分、值都不在纠正文本里）
+  const tied = [
+    { recordId: 'tr-a', scope: 'repo:demo', claim: '主库端口是 8080', assertion: { subject: 'db-primary', predicate: 'port', value: '8080' } },
+    { recordId: 'tr-b', scope: 'repo:demo', claim: '备库端口是 8081', assertion: { subject: 'db-replica', predicate: 'port', value: '8081' } },
+  ];
+  const r = matchCorrection({ text: '刚才说错了，端口应为 9090', truth: tied, scope: 'repo:demo' });
+  assert.equal(r.tie, true, JSON.stringify(r));
+  assert.deepEqual(r.tiedRecordIds, ['tr-a', 'tr-b']);
+  assert.equal(r.targetRecordId, null);
+  // 唯一命中 → tie:false
+  const ok = matchCorrection({ text: '主库端口说错了，应为 9090', truth: tied, scope: 'repo:demo' });
+  assert.equal(ok.targetRecordId, 'tr-a');
+  assert.equal(ok.tie, false);
+  // 无候选（最高分 < 阈值）→ tie:false
+  const none = matchCorrection({ text: '超时说错了，应该是 60', truth: tied, scope: 'repo:demo' });
+  assert.equal(none.targetRecordId, null);
+  assert.equal(none.tie, false);
+});
+
+test('C-16 精确路径并列后不退化到缺 predicate 池（P17）', () => {
+  // 两条带 predicate 的记录并列 + 一条缺 predicate 但得分更高的记录——并列必须 fail-closed，
+  // 不得退化到 degraded 池让后者胜出
+  const truth = [
+    { recordId: 'tr-a', scope: 'repo:demo', claim: '主库端口是 8080', assertion: { subject: 'db-primary', predicate: 'port', value: '8080' } },
+    { recordId: 'tr-b', scope: 'repo:demo', claim: '备库端口是 8081', assertion: { subject: 'db-replica', predicate: 'port', value: '8081' } },
+    { recordId: 'tr-c', scope: 'repo:demo', claim: '端口的配置说明', assertion: { subject: 'port-doc', value: '9090' } },
+  ];
+  const r = matchCorrection({ text: '端口说错了，应该是 9090', truth, scope: 'repo:demo' });
+  assert.equal(r.targetRecordId, null, JSON.stringify(r));
+  assert.equal(r.tie, true);
+  assert.deepEqual(r.tiedRecordIds, ['tr-a', 'tr-b']);
+});

@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { isAtomic, splitHints } from './granularity-check.mjs';
+import { isMain } from './is-main.mjs';
 
 export const TYPE_CLOSED_SET = ['fact', 'decision', 'preference', 'gotcha', 'task-state', 'hypothesis'];
 export const SPEECH_ACT_SET = ['state', 'suggest', 'agree', 'decide', 'complete', 'retract'];
@@ -11,6 +12,8 @@ export const STATUS_SET = ['active', 'retracted', 'conditional', 'suggestion-onl
 export const LANGUAGE_SET = ['zh', 'en', 'mixed'];
 export const ROLE_SET = ['user', 'assistant', 'tool', 'unknown'];
 export const NON_RECORDABLE_REASONS = ['chitchat', 'pure-echo', 'no-proposition', 'operation-ack'];
+// r3：source.scope = 会话绑定 scope（06 §1 r3），形如 repo:<name>
+const SOURCE_SCOPE_RE = /^repo:[a-z0-9][a-z0-9._-]*$/;
 
 function sha256(s) {
   return createHash('sha256').update(s, 'utf8').digest('hex');
@@ -77,6 +80,7 @@ export function validateScenario(s, { manifest } = {}) {
   assertCond(errs, typeof s.family === 'string' && s.family.length > 0, `${s.scenarioId}: family 必填`);
   assertCond(errs, LANGUAGE_SET.includes(s.language), `${s.scenarioId}: language 闭集 ${LANGUAGE_SET.join('/')}`);
   assertCond(errs, s.source && s.source.kind === 'dsh-transcript' && Number.isInteger(s.source.sourceEpoch), `${s.scenarioId}: source.kind=dsh-transcript + sourceEpoch 必填`);
+  assertCond(errs, s.source && typeof s.source.scope === 'string' && s.source.scope.length > 0 && SOURCE_SCOPE_RE.test(s.source.scope), `${s.scenarioId}: source.scope 必填（会话绑定 scope，06 §1 r3）`);
   assertCond(errs, Array.isArray(s.events) && s.events.length >= 2, `${s.scenarioId}: events ≥2`);
   for (const e of s.events || []) {
     assertCond(errs, typeof e.eventId === 'string' && e.eventId.startsWith(`${s.scenarioId}-`), `${s.scenarioId}: eventId 必须以场景 ID 前缀（跨场景唯一）`);
@@ -104,6 +108,7 @@ export function validateScenario(s, { manifest } = {}) {
     goldIds.add(g.goldId);
     assertCond(errs, typeof g.claim === 'string' && g.claim.length > 0, `${tag}: claim 必填`);
     assertCond(errs, typeof g.claim === 'string' && g.claim.length <= claimMax, `${tag}: claim 超 ${claimMax} 字符（claimMaxChars，单句上限）`);
+    assertCond(errs, g.scope === s.source?.scope, `${tag}: gold scope 必须等于 source.scope（会话绑定 scope，06 §1 r3）`);
     assertCond(errs, checkSingleSentence(g.claim), `${tag}: 复合命题禁止（一句一条）`);
     const granularityHits = splitHints(g.claim).filter((h) => ['S1', 'S1b', 'S2', 'S3', 'S6b'].includes(h));
     assertCond(errs, isAtomic(g.claim), `${tag}: 粒度违规（命中 ${granularityHits.join('+') || 'S*'}，06 §1.1 要求拆成多条）`);
@@ -285,4 +290,4 @@ export async function main() {
   if (errs.length || quotaFails.length) process.exit(1);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

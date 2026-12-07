@@ -3,6 +3,7 @@
 // 红线：候选状态恒 pending；不写真相层；scope 恒 pilot:synthetic（scopeUnresolved=true）。
 import { createHash } from 'node:crypto';
 import { makeCandidateId } from './protocol-sim.mjs';
+import { isMain } from './is-main.mjs';
 
 function sha256(s) {
   return 'sha256:' + createHash('sha256').update(s, 'utf8').digest('hex');
@@ -134,4 +135,4 @@ export async function main() {
   console.log(JSON.stringify({ runId, target, candidates: r.candidates.length, zeroOutputScenarios: r.meta.zeroOutputScenarios }));
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (isMain(import.meta.url)) await main();

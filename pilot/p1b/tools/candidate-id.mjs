@@ -1,0 +1,36 @@
+// candidate-id.mjs —— 候选身份与语义键（管线层纯函数，r3.3 自 pipeline.mjs 拆出以守单文件行数硬线）
+// 规格：docs/design/v2.0/01-candidate-schema.md §3.1（candidateId 内容四元组）、09 §2（语义键幂等）
+import { createHash } from 'node:crypto';
+
+export function normalizeClaim(text) {
+  return String(text).replace(/\s+/gu, ' ').replace(/[。；;！!?？]+$/u, '').trim();
+}
+
+export function makeCandidateId({ sourceEpoch, rangeId, inputHash }, claim) {
+  const h = createHash('sha256')
+    .update(`${sourceEpoch}|${rangeId}|${inputHash}|${normalizeClaim(claim)}`, 'utf8')
+    .digest();
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  let out = '';
+  for (let i = 0; i < 26; i += 1) out += alphabet[h[i] % 32];
+  return out;
+}
+
+export function hashInput(text) {
+  return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+}
+
+// 语义键：跨 runKey 幂等与去重的依据（不含 model/configHash，也不含 rangeId）
+export function semanticKey(meta) {
+  const a = meta.assertion ?? {};
+  return [
+    meta.scope ?? '',
+    a.subject ?? '',
+    a.predicate ?? '',
+    String(a.value ?? ''),
+    meta.type ?? '',
+    meta.status ?? '',
+    a.speechAct ?? '',
+    normalizeClaim(meta.claimText ?? ''),
+  ].join('\u0000');
+}

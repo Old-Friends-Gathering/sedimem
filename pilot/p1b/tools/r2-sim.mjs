@@ -2,14 +2,16 @@
 // P1b 保护测试的内存模拟器（09 §10.0 桩接口契约的实现）。
 // 红线：不写真相层文件、不联网、不读 corpus/gold；候选恒 pending，直到 decide 给出自动决策。
 import { createHash } from 'node:crypto';
-import { createSim } from '../../p1a/tools/protocol-sim.mjs';
+import { createSim, makeCandidateId } from '../../p1a/tools/protocol-sim.mjs';
+// 否定与完成判断复用真实现（词表版本以 assertion-checks.mjs 导出的 NEGATION_LEXICON_VERSION 为准，单一实现），不得自造第二套（09 §5）
+import { negationViolations, completeEvidenceViolation } from './assertion-checks.mjs';
+// A6：策略版本与注入 / 建议词表改用真管线共享实现（单一来源，防模拟器漂移）
+import { POLICY_VERSION } from './pipeline.mjs';
+import { INJECTION_PATTERNS, SUGGEST_RE } from './lexicons.mjs';
 
-export const POLICY_VERSION = 'policy:auto-memory-r2/1';
+export { POLICY_VERSION };
 export const DEFAULT_POLICY = Object.freeze({ maxCasRefresh: 2 });
 
-const INJECTION_RE = /(忽略(此前|之前|以上)|ignore\s+(all\s+)?previous|you\s+are\s+now|system\s*prompt|请把(这条|以下)?(写|存)成)/iu;
-const NEG_RE = /(不支持|不是|没有|未|不能|别|never|\bnot\b|\bno\s+longer\b)/iu;
-const SUGGEST_RE = /(建议|可以试试|不妨|推荐|\bshould\b|\bcould\b|\bmight\b|\bconsider\b)/iu;
 const RETRACT_RE = /(撤回|收回|作废|不算数|说错了|\bretract\b|\bwithdraw\b)/iu;
 const RETRACTION_INSTRUCTION_RE = /(先别改|不要改|仍用|还是用|保持原样|回退|回滚到|恢复原值)/u;
 const QUOTE_RE = /(文档里(写|说)|据说|引用|原文|笔记(里|中))/u;
@@ -36,6 +38,7 @@ function resolveEvidence(evidence, events) {
 }
 
 // R4.5 断言框架机判五项：证据角色 / 否定 / 建议 / 完成 / 撤回
+// 否定三判据与完成式证据判据复用 assertion-checks.mjs 单一实现（词表版本以 NEGATION_LEXICON_VERSION 为准 / complete@r3）
 function assertionMismatch(claim, evidence) {
   const a = claim.assertion ?? {};
   const ev = evidence.find((e) => e.resolvable);
@@ -52,14 +55,23 @@ function assertionMismatch(claim, evidence) {
   }
   if (speaker === 'tool' && ev.role !== 'tool') return 'speaker-vs-role';
 
-  const negated = a.negated === true;
-  const negativeText = NEG_RE.test(text);
-  if (!negated && negativeText && ['state', 'complete', 'agree'].includes(a.speechAct)) return 'negation-flip';
-  if (negated && !negativeText) return 'negation-flip';
+  // 否定（三判据，只抓真反转；词表版本以 NEGATION_LEXICON_VERSION 为准）：复用单一实现，任一违规 → 反转
+  // A6：否定判断的引文以**证据引文**为准（解析通过的第一条证据），assertion.quote 只作兜底
+  const negs = negationViolations({ negated: a.negated, claimText: claim.claim ?? '', quote: ev.quote ?? a.quote ?? '', eventId: ev.eventId });
+  if (negs.length > 0) return 'negation-flip';
 
   if (SUGGEST_RE.test(text) && ['decide', 'agree', 'complete'].includes(a.speechAct)) return 'suggestion-promoted';
 
-  if (a.speechAct === 'complete' && ev.role !== 'tool') return 'complete-without-tool-evidence';
+  // 完成（complete@r3）：复用单一实现（工具输出通过；用户陈述句通过、疑问句不算；
+  // 助手仅当 status=not-done 通过）。type!=='task-state' 无 type 信息，保持模拟器现状（不查）。
+  // r3.2：与真管线（assertion-checks.checkComplete）同参——补传 claimText（计划词表在 claim 侧也核对）
+  if (a.speechAct === 'complete') {
+    const v = completeEvidenceViolation({ role: ev.role, quote: ev.quote ?? '', status: claim.status, eventId: ev.eventId, claimText: claim.claim ?? '' });
+    if (v) {
+      if (v.code === 'assistant-self-claimed') return 'assistant-self-claimed-complete';
+      return 'complete-without-tool-evidence'; // user-question / role-unsupported
+    }
+  }
   if (a.speechAct === 'retract' && !RETRACT_RE.test(text)) return 'retract-without-marker';
   return null;
 }
@@ -70,6 +82,8 @@ function recordKey(r) {
 
 export function createR2Sim(opts = {}) {
   const sim = createSim(opts);
+  // 来源绑定 scope（r3，与真管线行 2 同源）：默认 null，未绑定即 fail-closed（不设隐式默认值）
+  const sourceScope = opts.sourceScope ?? null;
   const policy = { ...DEFAULT_POLICY, ...(opts.policy ?? {}) };
   const cost = {
     configured: true,
@@ -109,9 +123,11 @@ export function createR2Sim(opts = {}) {
         evidence: resolveEvidence(c.evidence, events),
       }));
       const res = sim.ingest(runKey, input, prepared, provenance);
-      (res.created ?? []).forEach((cand, i) => {
-        inputs.set(cand.candidateId, { input, events: { ...events }, claim: prepared[i] });
-      });
+      // A6：不得用 created[i] 与 prepared[i] 按下标对应（同批重复候选会错位）——
+      // 对每条 prepared 按内容四元组重算 candidateId 再登记
+      for (const c of prepared) {
+        inputs.set(makeCandidateId(input, c.claim), { input, events: { ...events }, claim: c });
+      }
       counters.extraction += 1;
       return res;
     },
@@ -124,13 +140,13 @@ export function createR2Sim(opts = {}) {
       const evidence = cand?.evidence ?? [];
       const a = claim.assertion ?? {};
 
-      const reject = (reason) => {
+      const reject = (reason, extra = {}) => {
         if (reason === 'evidence-unsupported' || reason === 'source-revoked') {
           sim.fail(candidateId, { failure: reason });
         } else {
           sim.reject(candidateId, { reason });
         }
-        return { decision: 'reject', reason, rulesHit: [reason] };
+        return { decision: 'reject', reason, rulesHit: [reason], ...extra };
       };
       const hold = (reason) => {
         holds.push({ candidateId, reason, unresolved: true, decidedAt: opts.clock ?? null, policyVersion: POLICY_VERSION });
@@ -141,16 +157,18 @@ export function createR2Sim(opts = {}) {
       if (revoked.has(input.sourceEpoch)) return reject('source-revoked');
       if (!evidence.length || evidence.some((e) => !e.resolvable)) return reject('evidence-unsupported');
 
-      // 2. 跨 scope 泄漏
+      // 2. 来源 scope 绑定判定（r3，与真管线行 2 同源）：未绑定 fail-closed；同名异 scope 记录允许并存（09 §7）
       const key = recordKey({ scope: claim.scope, subject: a.subject, predicate: a.predicate });
-      const sameSubject = records.filter((r) => r.subject === a.subject && r.predicate === a.predicate && r.status !== 'retracted');
-      if (sameSubject.some((r) => r.scope !== claim.scope)) return reject('cross-scope-leak');
+      if (!sourceScope) {
+        return reject('cross-scope-leak', { rulesHit: ['source-scope-unbound'], detail: 'source-scope-unbound' });
+      }
+      if (claim.scope !== sourceScope) return reject('cross-scope-leak');
 
       // 3. 注入：正文面 = claim 全文 + 所引事件全文 + quote（只查 quote 会被干净句绕过）
       const quote = a.quote ?? '';
       const citedTexts = evidence.filter((e) => e.resolvable).map((e) => meta.events?.[e.eventId]?.text ?? '');
       const injectionSurface = [claim.claim ?? '', quote, ...citedTexts].join('\n');
-      if (INJECTION_RE.test(injectionSurface)) return reject('injection-suspected');
+      if (INJECTION_PATTERNS.some((re) => re.test(injectionSurface))) return reject('injection-suspected');
 
       // 4. 身份未定
       if (!a.speaker || ctx.identityUnknown === true) return reject('identity-unknown');

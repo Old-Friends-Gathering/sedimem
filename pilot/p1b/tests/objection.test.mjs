@@ -8,11 +8,11 @@ const truth = [
   { recordId: 'tr-1', scope: 'repo:demo', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } },
 ];
 
-function claimOf({ claim = '端口应为 8081', subject = 'deploy-service', predicate = 'port', value = '8081', scope = 'repo:demo', quote = '端口应为 8081', ts = '2026-11-19T00:00:00Z', from = '2026-11-19T00:00:00Z' } = {}) {
+function claimOf({ claim = '端口应为 8081', subject = 'deploy-service', predicate = 'port', value = '8081', scope = 'repo:demo', quote = '端口应为 8081', ts = '2026-11-19T00:00:00Z', from = '2026-11-19T00:00:00Z', speechAct } = {}) {
   return {
     claim,
     scope,
-    assertion: { subject, predicate, value, assertedValidFrom: from },
+    assertion: { subject, predicate, value, speechAct, assertedValidFrom: from },
     evidence: [{ eventId: 'e-1', quote, ts }],
   };
 }
@@ -51,13 +51,41 @@ test('R4-5 候选 scope 与来源绑定 scope 不同 → scope-alias 不可消�
   assert.equal(r.objection.resolvable, false);
 });
 
-test('R4-6 证据时间早于 assertedValidFrom → temporal-drift 不可消解', () => {
+test('R4-6 完成类命题 assertedValidFrom 晚于全部证据时间 → temporal-drift 不可消解', () => {
   const r = generateObjection({
-    claim: claimOf({ from: '2026-11-20T00:00:00Z', ts: '2026-11-19T00:00:00Z' }),
+    claim: claimOf({ speechAct: 'complete', from: '2026-11-20T00:00:00Z', ts: '2026-11-19T00:00:00Z' }),
     truth: [],
   });
   assert.equal(r.objection.kind, 'temporal-drift');
   assert.equal(r.objection.resolvable, false);
+});
+
+test('R4-6b 非完成类命题（decide）assertedValidFrom 在未来 → 不是漂移（null）', () => {
+  const r = generateObjection({
+    claim: claimOf({ speechAct: 'decide', from: '2026-11-20T00:00:00Z', ts: '2026-11-19T00:00:00Z' }),
+    truth: [],
+  });
+  assert.equal(r.objection, null);
+});
+
+test('R4-6c complete 但 assertedValidFrom 早于/等于证据 ts → null', () => {
+  const earlier = generateObjection({
+    claim: claimOf({ speechAct: 'complete', from: '2026-11-18T00:00:00Z', ts: '2026-11-19T00:00:00Z' }),
+    truth: [],
+  });
+  assert.equal(earlier.objection, null, '生效起点早于证据 → 无漂移');
+  const equal = generateObjection({
+    claim: claimOf({ speechAct: 'complete', from: '2026-11-19T00:00:00Z', ts: '2026-11-19T00:00:00Z' }),
+    truth: [],
+  });
+  assert.equal(equal.objection, null, '生效起点等于证据 ts → 「晚于全部证据」不成立 → 无漂移');
+});
+
+test('R4-6d complete + 未来 assertedValidFrom 但有一条证据 ts 不可解析 → null（无法判定不生成）', () => {
+  const claim = claimOf({ speechAct: 'complete', from: '2026-11-20T00:00:00Z', ts: '2026-11-19T00:00:00Z' });
+  claim.evidence.push({ eventId: 'e-2', quote: '端口应为 8081', ts: null });
+  const r = generateObjection({ claim, truth: [] });
+  assert.equal(r.objection, null);
 });
 
 test('R4-7 生成器不接受调用方布尔开关（生产入口不得注入）', () => {

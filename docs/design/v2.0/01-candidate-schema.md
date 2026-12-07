@@ -1,7 +1,7 @@
 # 01 · 候选 schema、状态机与幂等协议（v2.0 规格草案）
 
 > doc-kind: contract
-> doc-version: 2.0
+> doc-version: 2.1
 > status: planned
 
 状态：**planned**——本文是 v2.0 目标契约的规格草案，不是 v1.4 现行行为；冻结前允许修订。冻结标记由维护者在 [README](README.md) 核验表显式声明。
@@ -105,7 +105,7 @@ accepted ──supersede──▶ superseded（修订链：新候选 accept 时�
 
 ```jsonc
 "hold": { "reason": "unresolved|stale-evidence", "decidedAt": "2026-11-18T12:00:00Z",
-          "policyVersion": "policy:auto-memory-r2/1",
+          "policyVersion": "policy:auto-memory-r2/4",
           "unresolved": { "subject": "db-primary", "predicate": "port", "value": null } }
 ```
 

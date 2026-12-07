@@ -18,7 +18,7 @@ function claimOf(text = TEXT, over = {}) {
 }
 
 function fresh(opts = {}) {
-  const sim = createR2Sim({ cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] }, ...opts });
+  const sim = createR2Sim({ sourceScope: 'repo:demo', cost: { configured: true, dailyLimitCny: 5, spentCny: 0, destinations: ['bigmodel.cn'] }, ...opts });
   sim.addEvents({ m001: { role: 'user', text: TEXT, ts: '2026-11-18T04:00:00Z' } });
   return sim;
 }
@@ -70,7 +70,7 @@ test('T-A13 真相层追加失败 → 收据重放不重复；revision 不符 �
 });
 
 test('T-A14 成本闸门：无配置拒绝发起 / 超上限停机 / 目的地白名单 / 脱敏失败', () => {
-  const noCfg = createR2Sim({ cost: { configured: false } });
+  const noCfg = createR2Sim({ sourceScope: 'repo:demo', cost: { configured: false } });
   noCfg.addEvents({ m001: { role: 'user', text: TEXT, ts: '2026-11-18T04:00:00Z' } });
   const { created } = noCfg.ingest({ runKey: 'run-1', input: INPUT, claims: [claimOf()] });
   assert.throws(() => noCfg.decide(created[0].candidateId, {}), /E_COST_CONFIG_MISSING/);

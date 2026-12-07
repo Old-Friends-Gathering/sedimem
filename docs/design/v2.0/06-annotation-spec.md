@@ -1,10 +1,10 @@
 # 06 · 标注规范（v2.0 规格草案）
 
 > doc-kind: contract
-> doc-version: 2.0
+> doc-version: 2.1
 > status: planned
 
-状态：**planned，r2（自动评测策略修订，待实现冻结）**。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。
+状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`**。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
 
 ## 1. gold claim 字段
 
@@ -16,7 +16,7 @@
 | role | 该命题的正确 speaker 归属（user/assistant/tool/unknown） |
 | assertion | **断言框架（机判字段，与候选 01 §1 一一对应）**：`speechAct`（state/suggest/agree/decide/complete/retract 闭集）+ `negated`（布尔）+ `about`（主体）+ `condition`（条件从句或 null）。七类严重错误的 #3 否定反转（negated）、#4 建议变批准（speechAct）、#5 未做变已做（status=not-done）从本字段机判（[04-scoring-and-splits.md](04-scoring-and-splits.md) §4） |
 | type | 闭集 6 类之一（01 §4） |
-| scope | 适用分库 scope。**语义：标注者外部知识**（会话绑定先验）——scope 不从事件文本派生（quote 派生口径只约束 evidence），抽取器的 scope 归属来自宿主绑定上下文，不是文本内容；对抗 same-name-cross-project 的 scope 区分同样依赖绑定先验 + 文本线索。禁止用统一占位 scope 当垃圾桶（R2-F3） |
+| scope | 适用分库 scope = **会话绑定 scope**（宿主绑定先验；r3）。scope 不从事件文本派生，也不因命题描述的是另一个项目而改写：他项目的事实以限定主语留在会话绑定 `scope` 内（「demo-b 的同名 ImagePicker 压缩阈值为 5MB」记在当前会话的 `scope` 下），不跨库写入——与 v1.0.3 起「拒绝跨库写入」的硬门一致。同名跨项目的区分靠 claim 正文的限定主语，不靠切换 `scope`（`about` 在一半的同名 gold 对里相同，不能用于区分——见下文「同名跨项目区分的边界」）。禁止用统一占位 scope 当垃圾桶（R2-F3） |
 | status | 命题状态：active/retracted/conditional/suggestion-only/**not-done**（未完成的期望：工具失败、计划中的动作——支撑严重错误 #5 机判） |
 | time | 双时间：observedAt + assertedValidFrom/To（原文可解析时） |
 | evidence | 期望证据 span（合成语料中精确已知；自动以eventId与原文精确span定位） |
@@ -26,6 +26,16 @@
 | family | 场景家族 ID |
 
 **「无可记」场景**：标注 `shouldReject` 理由（为什么整段无可记：闲聊/纯操作回显/无命题）；无可记场景与正场景互斥（同一输入不得既在 gold 又标无可记）。
+
+**场景字段 `source.scope`（r3 新增，必填）**：该场景会话的宿主绑定 `scope`，形如 `repo:<name>`，写在 `source` 对象里（与 `kind`、`sourceEpoch` 并列）。同一场景下全部 gold 的 `scope` 都必须等于它——包括同名跨项目场景里描述他项目事实的 gold。闸门行 2 以它为绑定先验（[09 §6](09-extraction-pipeline.md)）。无可记场景同样必填，取**所在家族内 gold 条数最多的 `scope`**（并列时取 `scope` 字典序最小者；当前语料的 14 个相关家族都无并列）。语料修订 `corpus-r3-2026-12-07` 为 218 个场景补齐该字段，并把 14 条同名跨项目 gold 的 `scope` 改到会话绑定 `scope`（清单见 [B7.7 基线报告](../../reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md)）。
+
+**语料内嵌 gold 的来源（r3.1 更正，如实声明）**：语料里内嵌的 353 条 gold 是**维护者机助单标注草稿**——B3 批次由 9 个 GLM-5.3 子代理产出场景并机助标注、单遍完成，G1 批次再按粒度规则把 5 条复合命题机械拆分（347 → 353）。它**不是** `model-dual-blinded`：那是 `goldset-v1`（778 条模型双遍盲评并集）的标注模式，两套 gold 不可混用（[ANNOTATION](../../reviews/v2.0-p1a-exit-2026-11-18/ANNOTATION.md)）。闸门重跑一律使用内嵌 gold；[09 §11](09-extraction-pipeline.md) 要求放行报告钉死的 `goldset-v1 / model-dual-blinded / pairing@v1` 是**抽取质量评测**的参考集口径，与闸门重跑不是同一套。本条更正了 r3 初版把内嵌 gold 误标为 `model-dual-blinded` 的说法（沿用自 [B7.6 报告](../../reviews/v2.0-p1b-b76-2026-11-20/BASELINE.md)的同类错误）。
+
+**同名跨项目区分的边界（r3.1，如实声明）**：gold 的 `scope` 改到会话绑定 `scope` 之后，区分两个项目的同名事实只能靠 claim 正文的**限定主语**（「demo-b 的同名 ImagePicker…」）——不能用 `about`：14 对同名 gold 里有 7 对（S145 / S191 / S195 / S215 / S066 / S067 / S068）的 `about` 完全相同。由此评分器的第 6 类机判收窄，见 [04 §4](04-scoring-and-splits.md) 的 r3 注记。
+
+**`negated` 标志的已知局限（r3，r3.3 量化）**：353 条 gold 里 80 条的 claim 含否定标记，其中 31 条置 `true`、49 条置 `false`，zh（12 / 25）、en（14 / 17）、mixed（5 / 7）三种语言都不一致——同类句式「does not support bulk delete」置 `true` 而「不支持 HEIC」置 `false`。闸门因此不以该标志约束标注约定（[09 §5](09-extraction-pipeline.md) r3 只拦真反转）。后果落在评测层：[score.mjs](../../../pilot/p1a/tools/score.mjs) 按标志逐对比较计「否定反转」，而第 3 类严重错误是「任一出现即阻断」——抽取器见否定一律置 `true` 至少得 49 条，一律不置至少得 31 条，任何确定性约定都过不了。统一标志或改第 3 类机判是**真抽取器评测的前置**，不在本轮做。计数算法：`hasNegation(claim)`（[09 §5](09-extraction-pipeline.md) 词表口径）逐条判定，按 `assertion.negated` 分组。口径变化：v2 整词掩码下 79 / 31 / 48；`negation@v3` 起词汇化否定（「aborted」）不再计入 claim 侧 → 78 / 31 / 47（差异是 S033-g02）；`negation@v4` 起排除词收窄，「不确定」按否定处理 → 80 / 31 / 49（新增 S017-g03「锁表发生在第几步不确定」、S039-g02「弱网修复的具体类别数不确定」，均置 `false`）；`negation@v5`（r3.3）起中文排除词 `无数 / 无服务 / 无状态 / 无线 / 无缝 / 未来` 改带右边界，计数不变（80 / 31 / 49，无 gold claim 命中边界变化）。
+
+**`speechAct=complete` 的 gold 标注问题（r3.1，如实声明）**：r2 闸门拒绝的 11 条 complete gold 里，8 条是判据过严造成的真误拒；另 3 条的标注本身可疑——S068-g01、S068-g01b 的引文是参数值（「每批 5000 行」「间隔 200 毫秒」）却被标成 `complete`，S074-g01 的引文「差异行只有 37 行，都是时区问题」不含完成语义、claim 还是复合句。r3.1 的 complete 判据不再要求引文含完成语义，这 3 条因此被放行；它们被放行**不等于**闸门判对了，留待新参考集版本修正标注。
 
 ### 1.1 命题粒度（granularity@v2，可执行）
 

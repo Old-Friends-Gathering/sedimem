@@ -20,10 +20,18 @@ const SERVER = join(VER_DIR, 'src', 'mcp', 'server.js');
 const TASK = '20261115-1100-b0b0';
 const MISSING = '20261115-9999-dead';
 
+/** 剔除宿主会话 env：测试 spawn 的 server 不得把宿主（DSH / Claude Code / Antigravity）
+ *  的在途转录自动捕进测试账本——否则在宿主会话里跑测试会随宿主状态抖动。 */
+function hostFreeEnv() {
+  const env = { ...process.env };
+  for (const k of ['DSH_SESSION_ID', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'ANTIGRAVITY_CONVERSATION_ID']) delete env[k];
+  return env;
+}
+
 /** 极简 MCP stdio 客户端：串行发一行请求，等对应 id 的响应行 */
 function startServer(memoHome, memScope) {
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...process.env, MEMO_HOME: memoHome, MEMO_SCOPE: memScope ?? 'repo:mcp-brief-test' },
+    env: { ...hostFreeEnv(), MEMO_HOME: memoHome, MEMO_SCOPE: memScope ?? 'repo:mcp-brief-test' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   child.stderr.resume(); // 测试不关心 server 日志
