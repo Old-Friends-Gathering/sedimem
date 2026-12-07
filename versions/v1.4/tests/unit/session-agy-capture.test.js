@@ -263,17 +263,19 @@ test('findLatestAgyConversation：workspace_uris 匹配（含百分号编码/逗
   const CWD_SPACE = '/tmp/agy demo';
   const db = new DatabaseSync(summariesDb);
   db.exec(`CREATE TABLE conversation_summaries (conversation_id text, title text, preview text,
-    step_count integer, last_modified_time text, workspace_uris text, status integer)`);
+    step_count integer, last_modified_time text, workspace_uris text, status text)`);
   const ins = db.prepare(
     'INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
   );
+  // 真实形态（agy 1.5.23）：workspace_uris 是 JSON 数组字符串，status 是枚举字符串。
   // 两条同 cwd 的记录：SID 更新（胜）；SID_OLD 更旧
-  ins.run(SID, 'agy 侧对话', '预览', 3, '2026-12-07T11:00:00Z', `file://${CWD}`, 1);
-  ins.run(SID_OLD, '更早一轮', '预览', 2, '2026-12-06T10:00:00Z', `file://${CWD}/subdir`, 1);
-  // 别的项目：更新但 cwd 不匹配；带空格的 cwd：百分号编码 + 逗号/空白分隔多 URI（不再含 CWD 本身）
-  ins.run('33333333-3333-4333-8333-333333333333', '别的项目', '预览', 2, '2026-12-07T11:30:00Z', 'file:///tmp/other-agy-project', 1);
+  ins.run(SID, 'agy 侧对话', '预览', 3, '2026-12-07T11:00:00Z', JSON.stringify([`file://${CWD}`]), 'CASCADE_RUN_STATUS_IDLE');
+  ins.run(SID_OLD, '更早一轮', '预览', 2, '2026-12-06T10:00:00Z', JSON.stringify([`file://${CWD}/subdir`]), 'CASCADE_RUN_STATUS_IDLE');
+  // 别的项目：更新但 cwd 不匹配；带空格的 cwd：JSON 数组 + 百分号编码元素（%20，不再含 CWD 本身）
+  ins.run('33333333-3333-4333-8333-333333333333', '别的项目', '预览', 2, '2026-12-07T11:30:00Z',
+    JSON.stringify(['file:///tmp/other-agy-project']), 'CASCADE_RUN_STATUS_IDLE');
   ins.run('44444444-4444-4444-8444-444444444444', '编码路径', '预览', 5, '2026-12-07T11:45:00Z',
-    `file:///elsewhere, file://${encodeURI(CWD_SPACE)}`, 1);
+    JSON.stringify(['file:///elsewhere', `file://${encodeURI(CWD_SPACE)}`]), 'CASCADE_RUN_STATUS_IDLE');
   db.close();
 
   // 四个会话库都存在（SID_OLD 的正文落在 file://CWD/subdir 下，也算 CWD 的子路径匹配）
@@ -288,7 +290,7 @@ test('findLatestAgyConversation：workspace_uris 匹配（含百分号编码/逗
   assert.equal(
     findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD_SPACE, now }),
     path.join(convRoot, '44444444-4444-4444-8444-444444444444.db'),
-    '百分号编码 + 逗号/空白分隔的 workspace_uris 能匹配',
+    '百分号编码（JSON 数组元素）的 workspace_uris 能匹配',
   );
   // 窗口外 → null
   assert.equal(
@@ -316,6 +318,100 @@ test('findLatestAgyConversation：workspace_uris 匹配（含百分号编码/逗
     findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb: path.join(home, 'absent.db'), cwd: CWD, now }),
     null,
   );
+  rmSync(home, { recursive: true, force: true });
+});
+
+/** 建元数据库（真实形态 schema）并插入行：workspace_uris 为 JSON 数组字符串、status 为枚举字符串。 */
+function createSummariesDb(file, rows) {
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id text, title text, preview text,
+    step_count integer, last_modified_time text, workspace_uris text, status text)`);
+  const ins = db.prepare(
+    'INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  );
+  for (const r of rows) {
+    ins.run(r.id, r.title ?? 'agy 侧对话', '预览', r.stepCount ?? 1, r.time, r.uris, 'CASCADE_RUN_STATUS_IDLE');
+  }
+  db.close();
+}
+
+// ── 6b. findLatestAgyConversation：workspace_uris 匹配分支（真实形态 = JSON 数组字符串）──
+test('findLatestAgyConversation：JSON 数组为主（别处/空数组不匹配、子路径命中、非字符串元素忽略）；非法 JSON 裸字符串退回逗号/空白切分', () => {
+  const home = tmpDir('match');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(home, 'conversation_summaries.db');
+  const now = Date.parse('2026-12-07T12:00:00.000Z');
+  const T = '2026-12-07T11:00:00Z';
+  const A = 'aaaa1111-1111-4111-8111-111111111111';
+  const B = 'bbbb2222-2222-4222-8222-222222222222';
+  const C = 'cccc3333-3333-4333-8333-333333333333';
+  const D = 'dddd4444-4444-4444-8444-444444444444';
+  const E = 'eeee5555-5555-4555-8555-555555555555';
+  // 每行一个独立 cwd，互不串扰：q(cwd) 只可能命中自己的那行
+  createSummariesDb(summariesDb, [
+    { id: A, time: T, uris: `file:///elsewhere, file://${CWD}` }, // 旧格式：裸字符串、逗号分隔（非法 JSON → 切分分支）
+    { id: B, time: T, uris: JSON.stringify(['file:///somewhere-else']) }, // 数组但 URI 指向别的目录
+    { id: C, time: T, uris: JSON.stringify(['file:///tmp/agy-gamma/sub']) }, // 数组元素 = file://<cwd>/sub
+    { id: D, time: T, uris: JSON.stringify([]) }, // 空数组
+    { id: E, time: T, uris: JSON.stringify([42, 'file:///tmp/agy-eps']) }, // 混入非字符串元素
+  ]);
+  // 五个会话库都存在：null 结果只能来自 URI 不匹配，而不是 .db 缺失
+  for (const id of [A, B, C, D, E]) {
+    createStepsDb(path.join(convRoot, `${id}.db`), [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  }
+  const q = (cwd) => findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd, now });
+  assert.equal(q(CWD), path.join(convRoot, `${A}.db`), '非法 JSON 的裸字符串（逗号/空白分隔）走切分分支仍命中（兼容分支）');
+  assert.equal(q('/tmp/agy-beta'), null, 'JSON 数组但 URI 指向别的目录 → null');
+  assert.equal(q('/tmp/agy-gamma'), path.join(convRoot, `${C}.db`), '数组元素以 file://<cwd>/sub 开头 → 命中');
+  assert.equal(q('/tmp/agy-delta'), null, '空数组 [] → null');
+  assert.equal(q('/tmp/agy-eps'), path.join(convRoot, `${E}.db`), '非字符串元素忽略，字符串元素命中');
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 6c. findLatestAgyConversation：last_modified_time 真实形态 ─────────────
+test('findLatestAgyConversation：真实 last_modified_time（空格+六位小数秒+时区）+1h 命中、+3d 窗口外；归一结果夹逼等于三位小数 ISO', () => {
+  const home = tmpDir('reftime');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(home, 'conversation_summaries.db');
+  const F = 'ffff6666-6666-4666-8666-666666666666';
+  // agy 1.5.23 真实形态：空格分隔、六位小数秒、带时区偏移（不能依赖 V8 宽松解析）
+  createSummariesDb(summariesDb, [
+    { id: F, time: '2026-12-04 03:34:24.436483+00:00', uris: JSON.stringify([`file://${CWD}`]) },
+  ]);
+  createStepsDb(path.join(convRoot, `${F}.db`), [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  const E = Date.parse('2026-12-04T03:34:24.436+00:00'); // 小数秒截到 3 位后的期望毫秒值
+  const q = (now) => findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD, now });
+  assert.equal(q(E + 3_600_000), path.join(convRoot, `${F}.db`), 'now=真实时间+1h → 命中');
+  assert.equal(q(E + 3 * 86_400_000), null, 'now=真实时间+3d → 窗口外 null');
+  // agyTimeToMs 未导出（不新增导出名），用窗口边界夹逼间接断言「归一结果 === Date.parse('2026-12-04T03:34:24.436+00:00')」：
+  // 默认回看窗 2 天 → now=E+2d 时窗口起点恰为 E（含，t<E 才滤掉）→ 命中；now=E+2d+1ms 时起点为 E+1ms → null
+  assert.equal(q(E + 2 * 86_400_000), path.join(convRoot, `${F}.db`), '窗口起点恰好=E → 命中（t≥E）');
+  assert.equal(q(E + 2 * 86_400_000 + 1), null, '窗口起点=E+1ms → null（t≤E），夹逼出 t===E');
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 6d. findLatestAgyConversation：空会话（0001-01-01 00:00:00+00:00）绝不选中 ──
+test('findLatestAgyConversation：空会话（0001-01-01 00:00:00+00:00、step_count 0）即使 URI 匹配也绝不选中；归一为公元 1 年的有限毫秒', () => {
+  const home = tmpDir('empty');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(home, 'conversation_summaries.db');
+  const EMPTY = '77777777-7777-4777-8777-777777777777';
+  createSummariesDb(summariesDb, [
+    { id: EMPTY, time: '0001-01-01 00:00:00+00:00', stepCount: 0, uris: JSON.stringify([`file://${CWD}`]) },
+  ]);
+  createStepsDb(path.join(convRoot, `${EMPTY}.db`), [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  const q = (now) => findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd: CWD, now });
+  // 现实回看窗（2026 年 now）下：URI 匹配、.db 存在也绝不选中
+  assert.equal(q(Date.parse('2026-12-07T12:00:00.000Z')), null, '现实 now 下空会话绝不选中');
+  // 钉住所选处理：归一结果是「公元 1 年」的有限毫秒（V8 对 ISO 形式的 0001 年可解析，不取 NaN 分支），
+  // 且不是宽松解析误读成的 2001 年。夹逼：now=YEAR1+2d → 命中（t≥YEAR1）；now=YEAR1+2d+1ms → null（t≤YEAR1）；
+  // 若被误读成 2001 年（宽松解析）或返回 NaN，两条断言必有一条变红。
+  const YEAR1 = Date.parse('0001-01-01T00:00:00+00:00'); // = -62135596800000
+  assert.equal(q(YEAR1 + 2 * 86_400_000), path.join(convRoot, `${EMPTY}.db`), '窗口压到公元 1 年 → 命中（有限毫秒且 t≥YEAR1）');
+  assert.equal(q(YEAR1 + 2 * 86_400_000 + 1), null, '窗口起点=YEAR1+1ms → null（t≤YEAR1，排除 2001 误读与 NaN）');
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -384,7 +480,7 @@ test('resolveSessionSource：DSH → Codex → Claude → Antigravity；只给 c
   const sdb = new DatabaseSync(agySummaries);
   sdb.exec(`CREATE TABLE conversation_summaries (conversation_id text, last_modified_time text, workspace_uris text)`);
   sdb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)')
-    .run(SID, new Date(Date.parse('2026-12-07T12:00:00.000Z')).toISOString(), `file://${CWD}`);
+    .run(SID, new Date(Date.parse('2026-12-07T12:00:00.000Z')).toISOString(), JSON.stringify([`file://${CWD}`]));
   sdb.close();
 
   const base = { sessionId: SID, cwd: CWD, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb: agySummaries };
@@ -482,7 +578,7 @@ test('postToolAutoCapture：无 env 会话 id 且 Codex/Claude 均空 → Antigr
   const sdb = new DatabaseSync(path.join(home, 'conversation_summaries.db'));
   sdb.exec('CREATE TABLE conversation_summaries (conversation_id text, last_modified_time text, workspace_uris text)');
   sdb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)')
-    .run(SID, new Date().toISOString(), `file://${CWD}`);
+    .run(SID, new Date().toISOString(), JSON.stringify([`file://${CWD}`]));
   sdb.close();
   mkdirSync(path.join(home, 'sessions', 'task-fallback'), { recursive: true });
   writeFileSync(path.join(home, 'sessions', 'task-fallback', 'segments.jsonl'), '');

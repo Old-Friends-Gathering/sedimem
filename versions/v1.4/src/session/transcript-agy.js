@@ -210,27 +210,44 @@ export function findAgyConversationById(conversationsRoot, sessionId) {
   return existsSync(f) ? f : null;
 }
 
-/** summaries 库的 datetime → 毫秒；ISO 直解，SQLite 'YYYY-MM-DD HH:MM:SS' 风格按 UTC 兜底。 */
+/**
+ * summaries 库的 datetime → 毫秒。真实形态（agy 1.5.23）：'YYYY-MM-DD HH:MM:SS[.ffffff][+HH:MM]'——
+ * 空格分隔、六位小数秒、带时区偏移；空会话是 '0001-01-01 00:00:00+00:00'。显式归一成 ISO 再解析
+ * （空格换 T、小数秒截到 3 位、时区偏移保留），不依赖 V8 宽松解析——宽松会把 0001 年读成 2001 年。
+ * 归一后 Date.parse 仍失败 → 退回 Date.parse(原文)；再失败 → NaN。数字（有限）直返。
+ */
 function agyTimeToMs(v) {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   const s = String(v ?? '').trim();
   if (s === '') return NaN;
-  let t = Date.parse(s);
-  if (Number.isNaN(t)) t = Date.parse(`${s.replace(' ', 'T')}Z`);
+  const normalized = s.replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1');
+  let t = Date.parse(normalized);
+  if (Number.isNaN(t)) t = Date.parse(s);
   return t;
 }
 
-/** workspace_uris 是否命中 file://<cwd> 或其子路径。先按逗号/空白切分再逐个 decodeURI：
- * 编码后的 URI（空格是 %20）内部没有裸空白；反过来先解码会把 URI 里的空格误当分隔符。解码失败用原文。 */
+/**
+ * workspace_uris 是否命中 file://<cwd> 或其子路径。真实形态（agy 1.5.23）是 JSON 数组字符串
+ * （如 '["file:///abs/path"]'，元素带百分号编码、末尾不带斜杠）→ 优先 JSON.parse 成数组逐元素处理
+ * （非字符串元素忽略）；解析失败（将来格式变化 / 手工写入的裸字符串）退回按逗号/空白切分。
+ * 逐个元素先 decodeURI（失败用原文）再比较：编码后的 URI（空格是 %20）内部没有裸空白，先切分后解码
+ * 的次序不能反——解码会把 URI 里的空格误当分隔符。
+ */
 function agyUrisMatch(raw, want) {
   const s = String(raw ?? '');
   if (s === '') return false;
-  return s.split(/[,\s]+/).filter((u) => u !== '')
-    .some((u) => {
-      let decoded = u;
-      try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
-      return decoded === want || decoded.startsWith(`${want}/`);
-    });
+  let uris = null;
+  try {
+    const parsed = JSON.parse(s);
+    if (Array.isArray(parsed)) uris = parsed;
+  } catch { /* 非法 JSON → 走切分分支 */ }
+  if (uris === null) uris = s.split(/[,\s]+/).filter((u) => u !== '');
+  return uris.some((u) => {
+    if (typeof u !== 'string') return false;
+    let decoded = u;
+    try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
+    return decoded === want || decoded.startsWith(`${want}/`);
+  });
 }
 
 /** 找某个 cwd 最近活跃的 agy 会话（兜底）：只读打开 summariesDb 遍历 conversation_summaries，取
