@@ -9,7 +9,6 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { defaultPolicy } from '../config/policy.js';
 import { invalidArg } from '../core/errors.js';
-import { parseJsonOr } from './commands/shared.js';
 
 const DECISIONS = new Set(['a_wins', 'b_wins', 'merge', 'keep_both']);
 
@@ -224,7 +223,11 @@ export function readBatchPkg(memoHome, batchId) {
   if (!existsSync(p)) {
     throw invalidArg(`未知批次: ${batchId}（任务包 ${p} 不存在，请重新 memo curate prompt）`);
   }
-  return parseJsonOr(readFileSync(p, 'utf8'), (cause) => invalidArg(`任务包不是合法 JSON（${p}）: ${cause.message}`));
+  try {
+    return JSON.parse(readFileSync(p, 'utf8')); // 读失败（是目录 / 无权限）同样按「不是合法 JSON」报
+  } catch (cause) {
+    throw invalidArg(`任务包不是合法 JSON（${p}）: ${cause.message}`);
+  }
 }
 
 /**
@@ -249,7 +252,12 @@ async function decidedKeys(service) {
  */
 export async function curateApplyFile(service, filePath) {
   const { readFile } = await import('node:fs/promises');
-  const parsed = parseJsonOr(await readFile(filePath, 'utf8'), (cause) => invalidArg(`--file 不是合法 JSON (${filePath}): ${cause.message}`));
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(filePath, 'utf8')); // 读失败同样按「不是合法 JSON」报
+  } catch (cause) {
+    throw invalidArg(`--file 不是合法 JSON (${filePath}): ${cause.message}`);
+  }
   // V1：可解析且含 batchId 与 decisions[]
   if (!parsed || typeof parsed !== 'object' || typeof parsed.batchId !== 'string') {
     throw invalidArg('--file 内容需含字符串 batchId');

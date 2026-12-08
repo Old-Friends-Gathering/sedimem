@@ -14,7 +14,6 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { coded } from '../core/errors.js';
-import { UsageError } from './commands/shared.js';
 
 const USAGE = `migrate-dsh-memory —— 把 DSH 旧记忆库 (SQLite) 迁移到 memo 真相层
 
@@ -185,7 +184,7 @@ async function main() {
       } else opts[key] = true;
     }
   }
-  if (opts.db === true) throw new UsageError('--db 需要一个路径');
+  if (opts.db === true) throw coded('E_USAGE', '--db 需要一个路径');
   await migrateDshMemory({
     dbPath: opts.db,
     scope: opts.scope === true ? undefined : opts.scope,

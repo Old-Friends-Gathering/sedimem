@@ -46,9 +46,12 @@ async function apiRecords(service, query) {
   const out = await service.exportRecords({ status, kind, since, limit, includeSuspicious: false });
   let records = out.records;
   if (q) {
-    // 四个可读字段做子串匹配；字段顺序 text/value/subject/predicate 保持原判断顺序
-    const fields = ['text', 'value', 'subject', 'predicate'];
-    records = records.filter((r) => fields.some((k) => String(r[k] ?? '').toLowerCase().includes(q)));
+    records = records.filter((r) => (
+      String(r.text ?? '').toLowerCase().includes(q)
+        || String(r.value ?? '').toLowerCase().includes(q)
+        || String(r.subject ?? '').toLowerCase().includes(q)
+        || String(r.predicate ?? '').toLowerCase().includes(q)
+    ));
   }
   return { records, total: out.total, limited: out.limited };
 }

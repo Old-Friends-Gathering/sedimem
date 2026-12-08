@@ -63,9 +63,7 @@ export class CurateQueue {
    */
   async readBatch(batchId) {
     if (!batchId || typeof batchId !== 'string' || !/^[A-Za-z0-9._-]+$/.test(batchId)) {
-      const err = new Error(`readBatch: invalid batchId ${JSON.stringify(batchId)}`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`readBatch: invalid batchId ${JSON.stringify(batchId)}`);
     }
     const path = join(this.queueDir, `curate-${batchId}.json`);
     let raw;

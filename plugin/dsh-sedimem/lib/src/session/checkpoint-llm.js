@@ -22,8 +22,10 @@ const SCHEMA_PROMPT = [
   'files 只收真实出现过的文件路径；nextSteps 只收明确的下一步动作。',
 ].join('\n');
 
-/** 从 LLM 输出文本里抽第一个配平的 JSON 对象（容忍代码围栏 / 前后废话） */
-function extractJson(text) {
+/** 从 LLM 输出文本里抽第一个配平的 JSON 对象（容忍代码围栏 / 前后废话）。session 域的唯一实现——
+ *  capture.js 的段抽取与此处的 checkpoint 抽取原先各有一份逐行相同的实现。与 llm/derive.js 的同名函数
+ *  不同（那边不处理围栏、逐个 { 重试），不要合并。 */
+export function extractJson(text) {
   const raw = String(text ?? '');
   // 先剥 ```json 围栏（有围栏时优先按围栏内容整段解析）
   const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);

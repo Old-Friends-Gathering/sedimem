@@ -101,10 +101,11 @@ async function latestByScope(svc, scope) {
 
 function selectorsOf({ agent, session, contentHash } = {}) {
   const sel = {};
+  const given = { agent, session, contentHash };
   // 三个选择器同一校验形状：给了就必须是非空字符串（trim 后取值）；
   // 消息文案是 CLI 契约，逐字保持；键序 agent → session → contentHash 决定响应体键序，不得变。
   for (const [field, flag] of [['agent', '--source-agent'], ['session', '--source-session'], ['contentHash', '--content-hash']]) {
-    const v = { agent, session, contentHash }[field];
+    const v = given[field];
     if (v === undefined) continue;
     if (typeof v !== 'string' || v.trim() === '') throw invalidArg(`delete: ${flag} must be a non-empty string`);
     sel[field] = v.trim();

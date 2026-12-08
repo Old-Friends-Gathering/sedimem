@@ -21,6 +21,7 @@ import { appendSegment, coveredSeqs, deleteSegment, staleSegmentIds, SEGMENT_LIM
 import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
 import { claudeConfigRoot, readClaudeSession } from './transcript-claude.js';
 import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
+import { extractJson } from './checkpoint-llm.js';
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
 const SUMMARY_EDGE_CHARS = 120;
@@ -266,38 +267,6 @@ function extractRules({ turns, fromSeq, toSeq, policy, anchor, source }) {
     files: filesOf(texts),
     tokens: null,
   }, { mode: 'rules', policy, fromSeq, toSeq, anchor, source });
-}
-
-/** 从 LLM 输出文本里抽第一个配平的 JSON 对象（容忍 ```json 围栏 / 前后废话） */
-function extractJson(text) {
-  const raw = String(text ?? '');
-  const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
-  const candidates = fence ? [fence[1], raw] : [raw];
-  for (const cand of candidates) {
-    const start = cand.indexOf('{');
-    if (start === -1) continue;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    for (let i = start; i < cand.length; i++) {
-      const ch = cand[i];
-      if (esc) { esc = false; continue; }
-      if (ch === '\\') { esc = true; continue; }
-      if (ch === '"') inStr = !inStr;
-      if (inStr) continue;
-      if (ch === '{') depth++;
-      if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          try {
-            const obj = JSON.parse(cand.slice(start, i + 1));
-            if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
-          } catch { break; }
-        }
-      }
-    }
-  }
-  return null;
 }
 
 function asStringArray(v) {

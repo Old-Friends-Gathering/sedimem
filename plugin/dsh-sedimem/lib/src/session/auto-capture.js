@@ -4,7 +4,8 @@
 // 在 policy 里声明了但从未实现，任务库长期使用时账本停在最后一次手动捕获。
 // 本模块补两条自动路径：
 //   1) MCP 挂车捕获：tools/call 分发完成后（session scope + 候选工具），检查绑定转录是否
-//      增长；守卫链全部 stat 级（不解压 zstd、零 token），达阈值才 captureTask（rules 模式）。
+//      增长；守卫链不读转录正文（DSH / Codex / Claude 只做 stat；agy 要只读开库算内容字节数，
+//      实测约 0.25 ms），达阈值才 captureTask（rules 模式）。
 //   2) close 捕获：memory_session_close 成功后 force 一次（兑现 captureOnClose）。
 // fail-closed：任何失败只返回 {ran:false, reason}，绝不影响主工具调用。
 // 运行状态 $MEMO_HOME/sessions/<taskId>/autocapture.json：可删（删了重新积累守卫基线）。
@@ -196,24 +197,22 @@ function agySessionIdFromPath(file) {
  * B14（agy 1.5.25 端到端实测）：会话库是 WAL 模式——宿主运行期间新步只提交到 <file>-wal，
  * 主库文件到 checkpoint（进程退出，或 WAL 超过自动 checkpoint 阈值）才变。mtime 取主库与非空
  * WAL 的较大者（只看主库会把进行中的会话判成「陈旧」；0 字节 WAL 只是宿主打开过库，不计）；
- * size 取内容字节数（单调；按「主库 + WAL」文件大小计会在 checkpoint 时回落），读不出时退回
- * 两者的文件大小之和。
+ * size 取内容字节数（单调；按「主库 + WAL」文件大小计会在 checkpoint 时回落）。读不出内容字节数
+ * 时取 0，不拿文件大小顶替——两种口径混写在同一个 size 里，一次读失败就会让随后的捕获把文件大小
+ * 记成基线，之后的增长量长期为负（读不出时捕获本来也读不出，取 0 只是「不触发」，不会白跑）。
  */
 export function probeAgyConversation({ file } = {}) {
   if (!file) return null;
   try {
     const st = statSync(file);
-    let { mtimeMs, size } = st;
+    let { mtimeMs } = st;
     try {
       const wal = statSync(`${file}-wal`);
-      if (wal.size > 0) {
-        mtimeMs = Math.max(mtimeMs, wal.mtimeMs);
-        size += wal.size;
-      }
+      if (wal.size > 0) mtimeMs = Math.max(mtimeMs, wal.mtimeMs);
     } catch {
       /* 没有 WAL：已 checkpoint，或宿主没在运行 */
     }
-    return { mtimeMs, size: agyContentBytes(file) ?? size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
+    return { mtimeMs, size: agyContentBytes(file) ?? 0, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
   } catch {
     return null;
   }

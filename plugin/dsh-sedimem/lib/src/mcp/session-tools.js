@@ -218,7 +218,7 @@ async function closeSessionTool(a, state) {
     //（与 CLI `memo session close` 的公共主体，见 session/cli-support.js）
     const { promoted, handoffPath, forgotten } = await closeSessionWithPromotion({
       service: svc, main, memoHome: MEMO_HOME, scope, meta: status.meta,
-      closedAt: new Date().toISOString(),
+      closedAt: () => new Date().toISOString(),
     });
     await restoreScopeAfterClose(state, scope, mainScope);
     sessionOrigins.delete(scope);

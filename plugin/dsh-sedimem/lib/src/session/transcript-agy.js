@@ -253,17 +253,14 @@ function openAgyDbReadOnly(file) {
   }
 }
 
-/**
- * 会话库的「内容字节数」：steps.step_payload 的长度之和（B14）。给自动捕获的守卫链当增长量
- * 用——会话库是 WAL 模式，按「主库 + WAL」文件大小计会在 checkpoint（宿主进程退出 / WAL 超过
- * 自动阈值）时回落，增长量变成负数、下一次捕获被推迟；内容字节数只增不减。
- * 库打不开 / 没有 steps 表 → null，调用方退回文件大小。
- */
+/** 会话库的内容字节数（steps.step_payload 长度之和，B14）：给自动捕获的守卫链当增长量用，只增不减——
+ *  按「主库 + WAL」文件大小计会在 checkpoint 时回落。库打不开 / 没有 steps 表 → null（空表是 0）。 */
 export function agyContentBytes(file) {
   const { db } = openAgyDbReadOnly(file);
   if (!db) return null;
   try {
-    const row = db.prepare('SELECT SUM(length(step_payload)) AS n FROM steps').get();
+    // COALESCE：空表是「读得出、0 字节」，不算读不出
+    const row = db.prepare('SELECT COALESCE(SUM(length(step_payload)), 0) AS n FROM steps').get();
     return Number.isFinite(row?.n) ? row.n : null;
   } catch {
     return null;
@@ -427,17 +424,28 @@ function agyTimeToMs(v) {
  * `/tmp/x` 与 `/private/tmp/x`，同一目录却字面不等，只按字面比对时 cwd 兜底永远找不到会话。
  * realpath 失败（目录已删 / 无权限 / 不是本地路径）的一侧保持原样。
  */
-function agyPathHits(decodedUri, wantUri) {
+/** realpath，失败保持原样（目录已删 / 无权限 / 不是本地路径）；结果记在 cache 里——一次查找里同一工作区
+ *  的行往往成百上千，同一路径只解析一次（审核实测：窗口内 500 行、不缓存时每次查找 6–7.5 ms）。 */
+function agyRealpath(p, cache) {
+  if (!cache.has(p)) {
+    let r = p;
+    try { r = realpathSync(p); } catch { /* 保持原样 */ }
+    cache.set(p, r);
+  }
+  return cache.get(p);
+}
+
+function agyPathHits(decodedUri, wantUri, cache) {
   if (decodedUri === wantUri || decodedUri.startsWith(`${wantUri}/`)) return true;
-  if (!decodedUri.startsWith('file://') || !wantUri.startsWith('file://')) return false;
-  let a = decodedUri.slice('file://'.length);
-  let b = wantUri.slice('file://'.length);
-  try { a = realpathSync(a); } catch { /* 保持原样 */ }
-  try { b = realpathSync(b); } catch { /* 保持原样 */ }
+  // 只对 file:///绝对路径 做：`file://sub` 这种带 netloc 的形态去掉 scheme 后是相对路径，会被按进程 cwd 解析
+  if (!decodedUri.startsWith('file:///') || !wantUri.startsWith('file:///')) return false;
+  // 去掉 scheme `file://`（7 个字符）——保留紧随其后的那个斜杠，路径才是绝对的
+  const a = agyRealpath(decodedUri.slice('file://'.length), cache);
+  const b = agyRealpath(wantUri.slice('file://'.length), cache);
   return a === b || a.startsWith(`${b}/`);
 }
 
-function agyUrisMatch(raw, want) {
+function agyUrisMatch(raw, want, cache) {
   const s = String(raw ?? '');
   if (s === '') return false;
   let uris = null;
@@ -460,7 +468,7 @@ function agyUrisMatch(raw, want) {
     if (typeof u !== 'string') return false;
     let decoded = u;
     try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
-    return agyPathHits(decoded, wantRaw) || matchesEncoded(u);
+    return agyPathHits(decoded, wantRaw, cache) || matchesEncoded(u);
   });
 }
 
@@ -494,13 +502,14 @@ export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd,
   const windowStart = now - Math.max(1, lookbackDays) * 86_400_000;
   const windowEnd = now + 3_600_000;
   const want = `file://${String(cwd)}`;
+  const realCache = new Map(); // realpath 结果：一次查找共用（见 agyRealpath）
   const scored = [];
   for (const row of rows) {
     const id = String(row.conversation_id ?? '');
     if (!validAgyConversationId(id)) continue;
     const t = agyTimeToMs(row.last_modified_time);
     if (!Number.isFinite(t) || t < windowStart || t > windowEnd) continue;
-    if (!agyUrisMatch(row.workspace_uris, want)) continue;
+    if (!agyUrisMatch(row.workspace_uris, want, realCache)) continue;
     scored.push({ t, f: path.join(String(conversationsRoot), `${id}.db`) });
   }
   scored.sort((a, b) => b.t - a.t);

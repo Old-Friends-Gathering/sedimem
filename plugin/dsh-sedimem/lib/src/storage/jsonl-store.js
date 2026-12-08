@@ -5,7 +5,7 @@ import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { withLock } from './lock.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
-import { invalid, invalidArg } from '../core/errors.js';
+import { coded, invalid, invalidArg } from '../core/errors.js';
 import { readAuditHead, withAuditFields, verifyEventChain } from './audit.js';
 import { itemsFileName, scopeFromItemsFileName } from '../config/paths.js';
 
@@ -39,14 +39,10 @@ function parseStrictLines(text, op, where, requireId) {
     try {
       rec = JSON.parse(line);
     } catch (e) {
-      const err = new Error(`${op}: bad JSON at ${where(i)}: ${e.message}`);
-      err.code = 'E_CORRUPT_JSONL';
-      throw err;
+      throw coded('E_CORRUPT_JSONL', `${op}: bad JSON at ${where(i)}: ${e.message}`);
     }
     if (requireId && (!rec || typeof rec.id !== 'string')) {
-      const err = new Error(`${op}: record without id at ${where(i)}`);
-      err.code = 'E_CORRUPT_JSONL';
-      throw err;
+      throw coded('E_CORRUPT_JSONL', `${op}: record without id at ${where(i)}`);
     }
     if (requireId) byId.set(rec.id, rec); // 同 id 最后一行胜出（含墓碑版本 → 重建不复活）
     else out.push(rec);

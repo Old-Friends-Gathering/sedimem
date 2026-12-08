@@ -2,6 +2,8 @@
 // 单向：命中处替换为 `[REDACTED:<kind>]`，原文不落盘（调用方保证脱敏先于 hash/写盘）。
 // 幂等：已含 `[REDACTED:` 的片段按占位符切段后再跑正则，绝不二次匹配。
 
+import { invalidArg } from '../core/errors.js';
+
 /** 支持的脱敏类别（顺序即优先级：高特异性先匹配） */
 export const REDACT_KINDS = [
   'private_key',
@@ -12,8 +14,6 @@ export const REDACT_KINDS = [
   'internal_host',
   'assignment',
 ];
-
-import { invalidArg } from '../core/errors.js';
 
 /** 占位符切分：捕获组让占位符自成一段（保护段） */
 const PLACEHOLDER_SPLIT = /(\[REDACTED:[a-z_]+\])/g;

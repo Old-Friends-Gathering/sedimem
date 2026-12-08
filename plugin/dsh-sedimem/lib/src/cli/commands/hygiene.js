@@ -56,7 +56,13 @@ export async function cmdDedupe(sub, opts, asJson, USAGE) {
     // dedupe apply --file decisions.json
     const file = requireOpt(opts, 'file', 'memo dedupe apply --file decisions.json');
     const { readFile } = await import('node:fs/promises');
-    const parsed = parseJsonOr(await readFile(file, 'utf8'), (cause) => new UsageError(`--file 不是合法 JSON (${file}): ${cause.message}`));
+    // 读文件与解析在同一个 try 里：读不到（路径不存在 / 是目录）也按用法错误报，而不是裸 fs 错误
+    let parsed;
+    try {
+      parsed = JSON.parse(await readFile(file, 'utf8'));
+    } catch (cause) {
+      throw new UsageError(`--file 不是合法 JSON (${file}): ${cause.message}`);
+    }
     const batchId = parsed && typeof parsed === 'object' && typeof parsed.batchId === 'string' ? parsed.batchId : undefined;
     const idShaped = Array.isArray(parsed.decisions) && parsed.decisions.some((d) => d && Array.isArray(d.ids));
     if (!batchId && !idShaped) {

@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
-import { invalid } from '../core/errors.js';
+import { coded, invalid } from '../core/errors.js';
 
 const POLL_MS = 25;
 const HEARTBEAT_MS = 5000;
@@ -74,9 +74,7 @@ export async function withLock(memoHome, fn, { staleMs = 30000, timeoutMs = 1500
         continue;
       }
       if (Date.now() - start > timeoutMs) {
-        const err = new Error(`withLock: timed out after ${Date.now() - start}ms waiting for ${lockPath}`);
-        err.code = 'E_LOCK_TIMEOUT';
-        throw err;
+        throw coded('E_LOCK_TIMEOUT', `withLock: timed out after ${Date.now() - start}ms waiting for ${lockPath}`);
       }
       await new Promise((r) => setTimeout(r, POLL_MS));
     }
@@ -141,9 +139,7 @@ export function withLockSync(memoHome, fn, { ensureDirs = [], label = 'lock' } =
         continue;
       }
       if (Date.now() > deadline) {
-        const err = new Error(`${label}: 取锁超时（${lockPath}）`);
-        err.code = 'E_LOCK_TIMEOUT';
-        throw err;
+        throw coded('E_LOCK_TIMEOUT', `${label}: 取锁超时（${lockPath}）`);
       }
       // 忙等 2–4ms：同步 API 没有 await 可用，队列写入是毫秒级操作
       const until = Date.now() + 2 + Math.random() * 2;
