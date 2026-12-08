@@ -1293,6 +1293,53 @@ export async function postToolAutoCapture({ state, toolName, args, meta, overrid
                                        // 照旧走 cwd 兜底。歧义宿主（AMBIGUOUS_HARNESS）仍先行 fail-closed
 ```
 
+v1.4.4「Q2 去重重构」新增的共享实现（导出登记；原先散在各文件的本地实现，现收敛为一处——行为与性能不变，
+各调用点的错误码 / 文案 / 可观察输出逐字保留；语义以各模块顶部注释为准）：
+
+```js
+// src/core/errors.js
+export function coded(code, msg)              // 任意错误码的 Error 工厂：各模块原先的 err(code, msg) / ecode /
+                                              // 本地 coded 的唯一实现
+// src/core/clock.js
+export function clockMs(clock)                // 取时钟毫秒：clock.nowMs() → Date.parse(clock.now()) → Date.now()
+                                              // （各模块本地 clockMs / nowMs 的唯一实现）
+// src/core/jsonl.js
+export function parseJsonl(raw)               // 容错逐行解析：空行跳过、坏行计数不抛；返回 {records, badLines}
+// src/storage/lock.js
+export function pidAlive(pid)                 // 进程是否存活（锁的陈旧判据；各处本地实现的唯一实现）
+export function withLockSync(memoHome, fn, { ensureDirs, label }) // 同步互斥锁（capture 两队列共用；与异步
+                                              // withLock 共用 <memoHome>/.lock 与 owner.json；deadline 5s、
+                                              // 陈旧 10s；label 参数化超时文案）
+// src/capture/queue-file.js
+export function readLastWinsRows(file)        // 读队列 JSONL：同 id 最后一行胜出；坏行计数不抛 → {rows, corrupt}
+export function appendQuotaRows({file, dir, rows, maxBytes, label, quotaKey}) // 无锁配额追加（调用方必须已持
+                                              // withLockSync）；超限抛 E_QUEUE_QUOTA，label / quotaKey 参数化文案与 detail
+// src/hygiene/policy-loader.js
+export async function loadPolicySafe()        // 读策略不抛：config/policy.js 的 loadPolicy()，模块缺失时回退直接读
+                                              // config/policy.json（quota / write-gate / decay / brief 共用）
+// src/llm/derive.js
+export function extractJson(text)             // 从模型输出里截出第一个 JSON 对象（容忍代码围栏与前后废话）；
+                                              // 解析失败返回 null（session 捕获的 llm 模式共用）
+// src/cli/commands/shared.js
+export function withService(fn)               // 打开 service 执行 fn、finally 关闭（CLI 各 handler 的样板）
+export function parseJsonOr(text, wrap)       // JSON.parse；失败抛 wrap(cause)（错误码 / 文案由调用点表达）
+export function parseArgs(argv, { flagsOnly }) // flagsOnly：位置参数立即抛用法错误、`--` 不作分隔符（直跑壳）
+// src/web/api/write.js
+export const WRITE_API_PATHS;                 // POST 放行的写端点集合（server.js 的方法门禁与 write 路由同一份名单）
+// src/session/auto-capture.js（v1.4.1 起就有、此前未登记）
+export const AUTO_CAPTURE_TOOLS;              // 会触发挂车检查的工具名集合（memory_write / supersede / search /
+                                              // brief 与 memory_session_* 中除 close 外的几个）
+export function autoCaptureOff(memoHome)       // <memoHome>/autocapture.off 存在 → 自动捕获整体关闭
+export function autoCapturePolicy(policy)      // session.ledger.autoCapture 与默认阈值合并（enabled / captureTokens /
+                                              // bytesPerToken / cooldownMs / cwdFallbackMaxAgeMs …）
+export function captureOnCloseEnabled(policy)  // session.ledger.captureOnClose !== false
+export function probeTranscript({cwd, sessionsRoot, sessionId}) // DSH 转录的 stat 级探测 → {mtimeMs, size, sessionId,
+                                              // file, kind:'dsh'}|null（与 probeCodex/Claude/AgyTranscript 对称）
+export function codexIdFromPath(file)         // 从 Codex rollout 文件名取会话 uuid（取不到退 basename）
+export function readAutoCaptureState(memoHome, taskId, sessionId) // 读 sessions/<taskId>/autocapture.json（无 → null）
+export function isAutoCaptureCandidateTool(name) // 工具名是否在 AUTO_CAPTURE_TOOLS 里
+```
+
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）
 
 本节是 v1.4 P0b 的编码契约；字段是**可选**的：旧记录没有 `trust`/`taint` 仍必须可读。
