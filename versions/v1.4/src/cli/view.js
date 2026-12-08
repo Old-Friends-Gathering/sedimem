@@ -15,21 +15,17 @@ import { buildL2, readL2, writeL2, viewDir, traceRecord } from '../views/l2.js';
 import { planL3, validateL3Draft, buildL3Record, traceL3 } from '../views/l3.js';
 import { renderTier0 } from '../render/tier0.js';
 
-const L2_FILE = 'L2.jsonl';
+/** L2 视图文件名（cli-view.test 断言 views/<scope>/ 下的这个名字） */
+export const L2_VIEW_FILE = 'L2.jsonl';
 
 /** 块 key 里的 \u0001 是分隔符（避免 subject 含 '/' 时撞键），显示时换成 '/' */
 function prettyKey(key) {
   return String(key).replace(/\u0001/g, '/');
 }
 
-/** 读真相层全量（含非 active，视图要能反映 superseded 的状态） */
-async function allRecords(service) {
-  const out = await service.exportRecords({ status: 'all', limit: 1_000_000 });
-  return out.records;
-}
-
-async function activeRecords(service) {
-  const out = await service.exportRecords({ status: 'active', limit: 1_000_000 });
+/** 读真相层全量（status='all' 含非 active，视图要能反映 superseded 的状态；'active' 只取在用记录） */
+async function recordsOf(service, status) {
+  const out = await service.exportRecords({ status, limit: 1_000_000 });
   return out.records;
 }
 
@@ -44,7 +40,7 @@ export async function cmdView(positional, opts, asJson, service, log = console) 
   const scope = service.scope;
 
   if (sub === 'build' || sub === 'rebuild') {
-    const records = await allRecords(service);
+    const records = await recordsOf(service, 'all');
     const built = buildL2(records, { scope, policy });
     writeL2(memoHome, scope, built);
     if (asJson) {
@@ -83,7 +79,7 @@ export async function cmdView(positional, opts, asJson, service, log = console) 
       log.error('用法：memo view trace <recordId>');
       return 2;
     }
-    const records = await allRecords(service);
+    const records = await recordsOf(service, 'all');
     const t = traceRecord(memoHome, scope, id, records);
     const rec = records.find((r) => r.id === id);
     const l3 = rec?.sourceRefs ? traceL3(rec, records) : null;
@@ -109,7 +105,7 @@ export async function cmdView(positional, opts, asJson, service, log = console) 
   // —— L3 ——
   const l3sub = positional[1];
   if (l3sub === 'plan') {
-    const [records, active] = [await allRecords(service), await activeRecords(service)];
+    const [records, active] = [await recordsOf(service, 'all'), await recordsOf(service, 'active')];
     const l2 = readL2(memoHome, scope);
     // 陈旧视图会把同主题拆成两组、吃双份预算（架构审核 S5）。判据：sourceCount 与真相层条数不符。
     const stale = Boolean(l2) && l2.sourceCount !== records.length;
@@ -145,7 +141,7 @@ export async function cmdView(positional, opts, asJson, service, log = console) 
     // 出处必须真实存在（对抗审核②实测：凭空编一个 26 位合法 ULID 就能过门禁，
     // 事后只能靠 trace 挖出来——那是侦探，不是门禁）。已失效的来源允许（历史依据），但要点出来。
     const truth = new Map();
-    for (const r of await allRecords(service)) truth.set(r.id, r);
+    for (const r of await recordsOf(service, 'all')) truth.set(r.id, r);
     const results = [];
     for (const [i, draft] of list.entries()) {
       const v = validateL3Draft(draft);
@@ -193,7 +189,7 @@ export async function cmdView(positional, opts, asJson, service, log = console) 
 /** `memo brief --tier0`：一条一行的目录，默认 ≤ policy.brief.tier0Chars 字符 */
 export async function cmdBriefTier0(opts, asJson, service, log = console) {
   const policy = loadPolicy();
-  const records = await service.exportRecords({ status: 'active', limit: 1_000_000 }).then((r) => r.records);
+  const records = await recordsOf(service, 'active');
   const out = renderTier0(records, { policy, now: Date.now() });
   if (asJson) {
     log.log(JSON.stringify(out, null, 2));
@@ -203,4 +199,3 @@ export async function cmdBriefTier0(opts, asJson, service, log = console) {
   return 0;
 }
 
-export const L2_VIEW_FILE = L2_FILE;

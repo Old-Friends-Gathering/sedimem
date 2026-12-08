@@ -6,13 +6,7 @@
 // 用法: memo compact [--dry-run] [--grace 7d] [--json]
 //   --grace 接受 "7d" / "12h" / "30m" 或纯毫秒数字；非法值抛 UsageError（E_USAGE）。
 import process from 'node:process';
-
-export class UsageError extends Error {
-  constructor(msg) {
-    super(msg);
-    this.code = 'E_USAGE';
-  }
-}
+import { UsageError, parseArgs, printJson } from './commands/shared.js';
 
 /**
  * 解析 --grace 值为毫秒。为什么白名单 d/h/m：宽松解析（如 "1w"、"7 days"）
@@ -50,7 +44,7 @@ export async function compactCli(service, opts = {}) {
   const result = await compact(service, { dryRun, purgeGraceMs: graceMs });
 
   if (asJson) {
-    process.stdout.write(JSON.stringify(result) + '\n');
+    printJson(result);
   } else {
     process.stdout.write(
       `compact scope=${service.scope}${dryRun ? ' (dry-run)' : ''}\n` +
@@ -68,28 +62,14 @@ const USAGE = `compact —— memo 物理压实（只删 purge 墓碑 + 超宽�
 用法: node src/cli/compact.js [--dry-run] [--grace 7d] [--json] [--scope repo:x]
 环境: MEMO_HOME（默认 ~/.memo）`;
 
-function parseArgv(argv) {
-  const opts = Object.create(null);
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith('--')) throw new UsageError(`无法识别的参数: ${a}\n${USAGE}`);
-    const key = a.slice(2);
-    const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--')) {
-      opts[key] = next;
-      i++;
-    } else opts[key] = true;
-  }
-  return opts;
-}
-
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(USAGE + '\n');
     return 0;
   }
-  const opts = parseArgv(argv);
+  // flagsOnly：直跑壳不接受位置参数（原本地 parseArgv 就地报 E_USAGE）；`--` 也不作分隔符
+  const { opts } = parseArgs(argv, { flagsOnly: USAGE });
   const { createMemoryService } = await import('../api/service.js');
   const path = await import('node:path');
   const os = await import('node:os');

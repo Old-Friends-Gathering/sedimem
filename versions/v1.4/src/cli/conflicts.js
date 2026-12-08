@@ -6,6 +6,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { createMemoryService } from '../api/service.js';
 import { listConflicts, resolveConflicts } from '../views/conflicts.js';
+import { invalidArg } from '../core/errors.js';
+import { clip, printJson } from './commands/shared.js';
 
 /** memoHome 解析：入参 > MEMO_HOME > ~/.memo（与 src/cli/memo.js 同口径） */
 function resolveMemoHome(explicit) {
@@ -15,12 +17,6 @@ function resolveMemoHome(explicit) {
 /** 构建并初始化服务；调用方负责 close */
 async function makeService({ memoHome, scope } = {}) {
   return createMemoryService({ memoHome: resolveMemoHome(memoHome), scope });
-}
-
-/** 文本截断（人读表格用；不截 JSON 输出） */
-function clip(text, max = 48) {
-  const s = String(text ?? '');
-  return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
 /** slot 键（含 \u0001 分隔符）转成人可读形式 */
@@ -42,7 +38,7 @@ export async function conflictsCli(args = {}) {
       ? { ...out, slots: out.slots.filter((s) => s.key === slot) }
       : out;
     if (json) {
-      process.stdout.write(`${JSON.stringify(filtered)}\n`);
+      printJson(filtered);
       return filtered;
     }
     process.stdout.write(
@@ -53,7 +49,7 @@ export async function conflictsCli(args = {}) {
       process.stdout.write(`\n[${prettySlot(s.key)}] disputed=${s.disputedCount}\n`);
       for (const r of s.records) {
         process.stdout.write(
-          `  ${r.status.padEnd(9)} ${r.id}  ${clip(r.text)}  (validFrom=${r.validFrom ?? '-'}, hits=${r.hits})\n`,
+          `  ${r.status.padEnd(9)} ${r.id}  ${clip(r.text, 48)}  (validFrom=${r.validFrom ?? '-'}, hits=${r.hits})\n`,
         );
       }
       for (const p of s.pairs) {
@@ -78,21 +74,13 @@ export async function conflictsCli(args = {}) {
  */
 export async function resolveCli(args = {}) {
   const { json = false, slot, winner, note } = args;
-  if (typeof slot !== 'string' || slot.length === 0) {
-    const err = new Error('resolve: --slot <slot> is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
-  if (typeof winner !== 'string' || winner.length === 0) {
-    const err = new Error('resolve: --winner <recordId> is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
+  if (typeof slot !== 'string' || slot.length === 0) throw invalidArg('resolve: --slot <slot> is required');
+  if (typeof winner !== 'string' || winner.length === 0) throw invalidArg('resolve: --winner <recordId> is required');
   const service = await makeService(args);
   try {
     const out = await resolveConflicts({ service, slot, winnerId: winner, note });
     if (json) {
-      process.stdout.write(`${JSON.stringify(out)}\n`);
+      printJson(out);
       return out;
     }
     process.stdout.write(`已解决 ${out.resolved.length} 条，跳过 ${out.skipped.length} 条\n`);

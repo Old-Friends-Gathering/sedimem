@@ -5,14 +5,14 @@
 import process from 'node:process';
 import path from 'node:path';
 import {
-  UsageError, requireOpt, serviceOpts, loadService, printJson, printRecord, parseAgent, parseNumber,
-  resolveMemoHome,
+  UsageError, requireOpt, serviceOpts, loadService, withService, printJson, printRecord, parseAgent,
+  parseNumber, resolveMemoHome,
 } from './shared.js';
+import { notFound } from '../../core/errors.js';
 import { isSessionScope, sessionStatus } from '../../session/lifecycle.js';
 
 export async function cmdWrite(opts, asJson) {
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const scope = serviceOpts().scope;
     if (scope && isSessionScope(scope)) {
       const st = sessionStatus({ service });
@@ -41,14 +41,11 @@ export async function cmdWrite(opts, asJson) {
       process.stdout.write(
         `${result.action}${result.supersededId ? ` (superseded ${result.supersededId})` : ''}: ${result.record.id}\n`
       );
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdSearch(argv, opts, asJson) {
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const query = argv.join(' ');
     if (!query) throw new UsageError('memo search 需要一个查询串');
     const result = await service.search(query, {
@@ -68,45 +65,32 @@ export async function cmdSearch(argv, opts, asJson) {
         process.stdout.write(`（会话读预算已满：${result.readBudget.truncatedReason}；本次返回 ${result.readBudget.returned} 条）\n`);
       }
     }
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdBrief(opts) {
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     process.stdout.write(await service.brief({ lines: parseNumber(opts, 'lines') }));
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdGet(positional) {
   const id = positional[0];
   if (!id) throw new UsageError('memo get <id>');
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const record = await service.get(id);
-    if (!record) {
-      const e = new Error(`未找到记录: ${id}`);
-      e.code = 'E_NOT_FOUND';
-      throw e;
-    }
+    if (!record) throw notFound(`未找到记录: ${id}`);
     printRecord(record);
     // B5 读取审计：get 也是「读过」，要能从 events 追溯（只记 id/surface，不记内容）
     await service._event('read', record.id, { surface: 'cli', recordId: record.id });
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdSupersede(positional, opts, asJson) {
   const id = positional[0];
   if (!id) throw new UsageError('memo supersede <id> --value "..."');
   const value = requireOpt(opts, 'value', `memo supersede ${id} --value "..."`);
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const result = await service.supersede({
       oldId: id,
       value,
@@ -116,9 +100,7 @@ export async function cmdSupersede(positional, opts, asJson) {
     });
     if (asJson) printJson(result);
     else printRecord(result.record);
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdForget(positional, opts, asJson) {
@@ -130,8 +112,7 @@ export async function cmdForget(positional, opts, asJson) {
     || opts['content-hash'] !== undefined;
   if (!id && !bySource) throw new UsageError('memo forget <id> [--purge] [--reason "..."]');
   if (id && bySource) throw new UsageError('memo forget: <id> 与 --source-* 不能同时使用');
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     if (bySource) {
       const result = await service.deleteBySource({
         agent: opts['source-agent'] === true ? undefined : opts['source-agent'],
@@ -154,23 +135,18 @@ export async function cmdForget(positional, opts, asJson) {
     });
     if (asJson) printJson(result);
     else process.stdout.write(`${result.id}: ${result.status}\n`);
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function withStats(asJson, fn) {
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const result = await fn(service);
     if (asJson) printJson(result);
     else if (Array.isArray(result.issues)) {
       process.stdout.write(result.ok ? 'OK\n' : '发现问题:\n');
       for (const i of result.issues) process.stdout.write(`  [${i.severity}] ${i.code}: ${i.detail}\n`);
     } else printJson(result);
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 /**
@@ -309,8 +285,7 @@ export async function cmdDoctor(asJson, platform = process.platform) {
  * 避免每步注入都落盘（docs/02 §3.24）。
  */
 export async function cmdInject(opts, asJson) {
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const { buildInjection } = await import('../../render/inject.js');
     const built = await buildInjection({
       memoHome: service.memoHome,
@@ -329,9 +304,7 @@ export async function cmdInject(opts, asJson) {
     if (asJson) printJson({ ...built, audited });
     else process.stdout.write(`${built.text}\n`);
     return 0;
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 /**
@@ -341,8 +314,7 @@ export async function cmdInject(opts, asJson) {
  */
 export async function cmdAudit(positional, opts, asJson) {
   const sub = positional[0] ?? 'verify';
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const { verifyEventChain, writeAnchor, eventHash } = await import('../../storage/audit.js');
     if (sub === 'verify') {
       const events = await service.store.readEvents();
@@ -375,7 +347,5 @@ export async function cmdAudit(positional, opts, asJson) {
       return 0;
     }
     throw new UsageError('memo audit verify|anchor [--git] [--json]');
-  } finally {
-    await service.close();
-  }
+  });
 }
