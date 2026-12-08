@@ -78,8 +78,9 @@ export function normalizeTaint(taint) {
  * @returns {string[]}
  */
 export function unionTaint(...lists) {
-  // concat 不展开嵌套数组：嵌套元素交给 normalizeTaint 当非字符串项过滤（与逐个归一后合并完全一致）。
-  return normalizeTaint([].concat(...lists));
+  // 只并数组（非数组的列表整项忽略，与旧的逐个归一一致）；concat 不展开嵌套数组，嵌套元素交给
+  // normalizeTaint 当非字符串项过滤。
+  return normalizeTaint([].concat(...lists.filter(Array.isArray)));
 }
 
 /**

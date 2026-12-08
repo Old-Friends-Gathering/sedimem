@@ -758,7 +758,7 @@ test('probeAgyConversation：stat 级探测 kind=agy、sessionId 取文件名去
 });
 
 // ── 9b. probe 的 WAL 口径（B14，agy 1.5.25 端到端实测）────────────────────
-test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较大者；size 取内容字节数（单调，不随 checkpoint 回落）；读不出时退回文件大小', () => {
+test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较大者；size 取内容字节数（单调，不随 checkpoint 回落）；读不出时取 0', () => {
   const dir = tmpDir('probe-wal');
   const file = path.join(dir, `${SID}.db`);
   // 真实形态：宿主用写连接开着 WAL 模式的库，新步只提交到 -wal，主库文件不动
@@ -783,19 +783,21 @@ test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较�
   const p2 = probeAgyConversation({ file });
   assert.equal(p2.size, 500, 'checkpoint 后内容字节数不变（按「主库 + WAL」文件大小计会回落，增长量变成负数，下一次捕获被推迟）');
   assert.equal(p2.mtimeMs, statSync(file).mtimeMs, '没有 WAL 时 mtime 取主库的');
-  // 不是 SQLite 库 / 没有 steps 表：读不出内容字节数 → 退回「主库 + 非空 WAL」的文件大小
+  // 0 字节 WAL：宿主只是打开过库（真实目录里常见），不含内容——不参与 mtime / size
+  writeFileSync(wal, Buffer.alloc(0));
+  const p0 = probeAgyConversation({ file });
+  assert.equal(p0.size, 500, '空 WAL 不计 size');
+  assert.equal(p0.mtimeMs, statSync(file).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
+  // 读不出内容字节数（不是 SQLite 库 / 没有 steps 表）→ size 取 0，不拿文件大小顶替：两种口径混写在
+  // 同一个 size 里，一次读失败就会让随后的捕获把文件大小记成基线、之后的增长量长期为负
   const plain = path.join(dir, 'plain.db');
   writeFileSync(plain, Buffer.alloc(1000, 1));
   writeFileSync(`${plain}-wal`, Buffer.alloc(300, 2));
-  assert.equal(probeAgyConversation({ file: plain }).size, 1300, '读不出内容时退回文件大小之和');
-  // 0 字节 WAL：宿主只是打开过库（真实目录里常见），不含内容——不参与 mtime / size
-  unlinkSync(`${plain}-wal`);
-  const old = new Date(Date.now() - 3_600_000);
-  utimesSync(plain, old, old);
-  writeFileSync(`${plain}-wal`, Buffer.alloc(0));
-  const p3 = probeAgyConversation({ file: plain });
-  assert.equal(p3.size, 1000, '空 WAL 不计 size');
-  assert.equal(p3.mtimeMs, statSync(plain).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
+  assert.equal(probeAgyConversation({ file: plain }).size, 0, '读不出内容时取 0');
+  // mtime 取主库与非空 WAL 的较大者：主库更新（例如被 touch 过）时取主库的
+  const later = new Date(Date.now() + 5000);
+  utimesSync(plain, later, later);
+  assert.equal(probeAgyConversation({ file: plain }).mtimeMs, statSync(plain).mtimeMs, '主库比 WAL 新 → 取主库的 mtime');
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -900,9 +902,11 @@ test('B14 postToolAutoCapture：agy 无 env 会话 id，_meta 带 conversation_i
   mkdirSync(path.join(MEMO_HOME_TMP, 'sessions', 'task-meta'), { recursive: true });
   writeFileSync(path.join(MEMO_HOME_TMP, 'sessions', 'task-meta', 'meta.json'), JSON.stringify({ taskId: 'task-meta', status: 'open' }));
 
-  const run = (extra) => postToolAutoCapture({
+  // topMeta：经 server 透传的顶层 meta 入参（不是测试注入的 overrides.meta）
+  const run = (extra, topMeta) => postToolAutoCapture({
     state: { scope: 'session:task-meta' },
     toolName: 'memory_write',
+    ...(topMeta ? { meta: topMeta } : {}),
     overrides: {
       memoHome: home, taskId: 'task-meta', cwd: CWD,
       sessionsRoot: path.join(home, 'dsh'),
@@ -925,6 +929,27 @@ test('B14 postToolAutoCapture：agy 无 env 会话 id，_meta 带 conversation_i
   assert.deepEqual(
     JSON.parse(readFileSync(path.join(MEMO_HOME_TMP, 'sessions', 'task-meta', 'meta.json'), 'utf8')).hostSessionIds,
     [SID], '精确 id 要登记（watcher / 收官捕获按它续捕）',
+  );
+  // 优先级与 fail-closed：显式注入 > 宿主 env 会话 id > _meta；歧义宿主最先 fail-closed
+  const OTHER = '33333333-3333-4333-8333-333333333333';
+  const THIRD = '44444444-4444-4444-8444-444444444444';
+  for (const id of [OTHER, THIRD]) {
+    createStepsDb(path.join(agyRoot, `${id}.db`), [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  }
+  // 每个子用例用不同的会话库与时钟：守卫链按会话记状态（首次才不看增长量），同一会话重复跑会落进冷却 / unchanged
+  calls.length = 0;
+  assert.equal((await run({ clock: { nowMs: () => 2_000_000 }, env: { ANTIGRAVITY_CONVERSATION_ID: OTHER }, meta: { [AGY_META_KEY]: SID } }))?.ran, true);
+  assert.equal(calls[0].sessionId, OTHER, '宿主 env 会话 id 优先于 _meta');
+  calls.length = 0;
+  assert.equal((await run({ clock: { nowMs: () => 3_000_000 }, sessionId: THIRD, meta: { [AGY_META_KEY]: SID } }))?.ran, true);
+  assert.equal(calls[0].sessionId, THIRD, '显式注入优先于 _meta');
+  assert.equal(
+    await run({
+      clock: { nowMs: () => 4_000_000 }, ancestry: [],
+      env: { ANTIGRAVITY_CONVERSATION_ID: SID, CLAUDE_CODE_SESSION_ID: '11111111-1111-4111-8111-111111111111' },
+    }, { [AGY_META_KEY]: SID }),
+    null,
+    '歧义宿主：_meta 带着合法 id 也不采信（fail-closed）',
   );
   rmSync(home, { recursive: true, force: true });
 });

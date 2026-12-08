@@ -12,9 +12,7 @@ export class QuotaPolicy {
   /** @param {{maxActive?: number, kindWeight?: Record<string,number>, recencyHalfLifeMs?: number}} opts */
   constructor({ maxActive = POLICY?.quota?.maxActive ?? 5000, kindWeight, recencyHalfLifeMs } = {}) {
     if (!Number.isInteger(maxActive) || maxActive < 1) {
-      const err = new Error(`QuotaPolicy: maxActive must be a positive integer, got ${maxActive}`);
-      err.code = 'E_INVALID_QUOTA';
-      throw err;
+      throw coded('E_INVALID_QUOTA', `QuotaPolicy: maxActive must be a positive integer, got ${maxActive}`);
     }
     this.maxActive = maxActive;
     // 裁决 49：缺省权重来自 policy.kinds（kinds 优先、旧 kindWeight 兜底）；显式注入仍然优先（测试用）。

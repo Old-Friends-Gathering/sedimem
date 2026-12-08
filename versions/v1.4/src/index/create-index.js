@@ -80,9 +80,7 @@ function maybeWrapHybrid(base, { policy, memoHome, scope, clock }) {
   const kind = cfg.kind ?? 'none';
   if (kind === 'none') return null;
   if (!memoHome) {
-    const err = new Error('createIndex: semantic lane requires memoHome (vector index path)');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('createIndex: semantic lane requires memoHome (vector index path)');
   }
   const embedder = createEmbedder({ policy, memoHome });
   const dim = Number(cfg.dim ?? 0) > 0 ? Number(cfg.dim) : undefined;

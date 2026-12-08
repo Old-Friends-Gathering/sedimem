@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { tokenize } from '../core/hash.js';
 import { scopeKeyOf } from '../config/paths.js';
-import { invalid, invalidArg } from '../core/errors.js';
+import { coded, invalid, invalidArg } from '../core/errors.js';
 
 const require = createRequire(import.meta.url);
 
@@ -47,9 +47,10 @@ export class SqliteIndex {
     }
     const mod = sqlite ?? SqliteIndex.loadSqlite();
     if (!mod || typeof mod.DatabaseSync !== 'function') {
-      const err = new Error('SqliteIndex: node:sqlite is not available in this Node build (upgrade Node >= 22.5 or switch index.backend to memory)');
-      err.code = 'E_INDEX_UNAVAILABLE';
-      throw err;
+      throw coded(
+        'E_INDEX_UNAVAILABLE',
+        'SqliteIndex: node:sqlite is not available in this Node build (upgrade Node >= 22.5 or switch index.backend to memory)',
+      );
     }
     this.clock = clock ?? null;
     this._sqlite = mod;
@@ -222,11 +223,10 @@ export class SqliteIndex {
       // 会静默返回空结果，比报错危险得多）。fail-loud，提示 reindex。
       const rows = this.db.prepare('select count(*) as n from docs').get().n;
       if (rows > 0) {
-        const err = new Error(
+        throw coded(
+          'E_INDEX_STALE',
           `SqliteIndex: index has ${rows} rows but service view is empty — call build(records) or memo reindex`,
         );
-        err.code = 'E_INDEX_STALE';
-        throw err;
       }
       return [];
     }

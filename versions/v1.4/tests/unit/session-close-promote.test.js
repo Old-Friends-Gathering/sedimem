@@ -129,6 +129,35 @@ describe('session close 晋升（双 service）', () => {
     }
   });
 
+  test('closedAt 取晋升之后的时钟读数（两值时钟；去重重构时曾把取值前移到晋升之前）', async () => {
+    const { memoHome, main, scope } = await seedSession();
+    let ms = FIXED_MS;
+    const stepping = createClock({ now: () => { ms += 1000; return ms; } }); // 每读一次走 1 秒
+    try {
+      const entry = await createMemoryService({ memoHome, scope, clock: stepping });
+      try {
+        await sessionCli(['close', '--scope', scope], { service: entry, memoHome, clock: stepping, out: () => {} });
+      } finally {
+        await entry.close();
+      }
+      const tag = `from-session:${scope.slice('session:'.length)}`;
+      const reader = await createMemoryService({ memoHome, scope: MAIN_SCOPE, clock });
+      const sess = await createMemoryService({ memoHome, scope, clock });
+      try {
+        const lastPromotedAt = Math.max(...[...reader._records.values()]
+          .filter((r) => (r.tags ?? []).includes(tag)).map((r) => Date.parse(r.createdAt)));
+        const closedAt = Date.parse(sessionStatus({ service: sess }).meta.closedAt);
+        assert.ok(closedAt > lastPromotedAt, `closedAt（${closedAt}）应晚于最后一条晋升记录（${lastPromotedAt}）`);
+      } finally {
+        await reader.close();
+        await sess.close();
+      }
+    } finally {
+      await main.close();
+      rmSync(memoHome, { recursive: true, force: true });
+    }
+  });
+
   test('start 把 parentScope 记进 meta 并随返回值透出', async () => {
     const memoHome = mkdtempSync(join(tmpdir(), 'memo-close-'));
     const main = await createMemoryService({ memoHome, scope: MAIN_SCOPE, clock });

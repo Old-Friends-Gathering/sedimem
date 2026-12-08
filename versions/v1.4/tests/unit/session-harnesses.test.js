@@ -75,7 +75,7 @@ const B12_TABLE = [
   ['11 未知启动器上面还有宿主 → ambiguous', ['/usr/local/bin/my-harness serve', 'bash -lc x', CLAUDE_LINE], { ...CLAUDE_ENV, DSH_SESSION_ID: 'dsh-outer' }, { kind: AMBIGUOUS_HARNESS, sessionId: null }],
   ['12 经代理 / 聚合器启动且 env 带宿主标记 → ambiguous（声明为局限）', ['node /x/mcp-proxy', CLAUDE_LINE], CLAUDE_ENV, { kind: AMBIGUOUS_HARNESS, sessionId: null }],
   ['13 DSH 桌面版链 + env 无命中 → null（走 cwd 兜底）', ['DeepSeek Harness Helper', '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness', '/sbin/launchd'], {}, null],
-  ['14 agy 进程名未被注册表认出（链上没有已知宿主 → envOnly；agy 的真实进程名未验证，如实声明）', ['antigravity-cli-helper chat'], { ANTIGRAVITY_CONVERSATION_ID: 'conv-1' }, { kind: 'agy', sessionId: 'conv-1' }],
+  ['14 链上没有已知宿主（agy 的另一个进程名 antigravity-cli-helper 未实测）→ envOnly', ['antigravity-cli-helper chat'], { ANTIGRAVITY_CONVERSATION_ID: 'conv-1' }, { kind: 'agy', sessionId: 'conv-1' }],
 ];
 
 for (const [name, chain, env, want] of B12_TABLE) {

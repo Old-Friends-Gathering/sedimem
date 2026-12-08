@@ -19,8 +19,8 @@ import os from 'node:os';
 import fsp from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { metricsFileName, briefFileName } from '../config/paths.js';
-import { parseArgs } from './commands/shared.js';
 import { coded, invalidArg } from '../core/errors.js';
+import { parseArgs } from './commands/args.js';
 
 const USAGE = `nightly —— memo 确定性夜间整合
 
@@ -211,7 +211,8 @@ async function main() {
     process.stdout.write(USAGE + '\n');
     return 0;
   }
-  // flagsOnly：直跑壳不接受位置参数（原本地 parseArgv 就地报 E_USAGE）；`--` 也不作分隔符
+  // flagsOnly：直跑壳不接受位置参数（原本地 parseArgv 就地报 E_USAGE）；`--` 也不作分隔符。
+  // parseArgs 取自叶子模块 commands/args.js（不经 shared.js 在模块加载期读策略）。
   const { opts } = parseArgs(argv, { flagsOnly: USAGE });
   const dryRun = Boolean(opts['dry-run']);
   const asJson = Boolean(opts.json);

@@ -302,7 +302,7 @@ stdio JSON-RPC 2.0（**换行分隔**，非 Content-Length 分帧）。
 
 ## 3.4 第四轮裁决（2026-11-02）
 
-25. **`source.agent` 不收窄为枚举**：改为 `^[a-z0-9][a-z0-9._-]{0,31}$` 的自由标签 + 保留名黑名单（`root|system|admin|sudo|superuser` 拒绝）。理由：写死枚举会让新客户端（grok/opencode/未来的 DS 变体）无法接入，违背「不写死、可迭代」；同时保留「冒充系统身份必须拒」的对抗防线。`KNOWN_AGENTS` 仅用于展示/统计，不参与校验。MCP 的 inputSchema 用 `pattern` 而非 `enum`。
+25. **`source.agent` 不收窄为枚举**：改为 `^[a-z0-9][a-z0-9._-]{0,31}$` 的自由标签 + 保留名黑名单（`root|system|admin|sudo|superuser` 拒绝）。理由：写死枚举会让新客户端（grok/opencode/未来的 DS 变体）无法接入，违背「不写死、可迭代」；同时保留「冒充系统身份必须拒」的对抗防线。`KNOWN_AGENTS` 原仅用于展示/统计、不参与校验（v1.4.4 去重重构时因零引用删除）。MCP 的 inputSchema 用 `pattern` 而非 `enum`。
 
 ## 3.5 第五轮裁决（2026-11-02，三端接入后补强中文去重）
 
@@ -1208,11 +1208,12 @@ export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, 
                                         // workspace_uris（JSON 数组）任一 URI 命中 file://<cwd>（# 按宿主的 %23
                                         // 编码形态补编后再比）→ 按时间取最新且 .db 存在非空者。B14：字面不等时
                                         // 两边各去掉 file:// 再取 realpath 比对（agy 记启动时的 $PWD 形态，server 的
-                                        // process.cwd() 是内核规范形态——macOS /tmp ↔ /private/tmp）
+                                        // process.cwd() 是内核规范形态——macOS /tmp ↔ /private/tmp；只对
+                                        // file:/// 绝对路径做，realpath 结果按路径缓存、一次查找共用）
 export function agyConversationsRoot() // ~/.gemini/antigravity-cli/conversations（惰性求值）
 export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation_summaries.db（惰性求值）
 export function agyContentBytes(file)   // 会话库的内容字节数（steps.step_payload 长度之和，B14）：给自动捕获的守卫链
-                                        // 当增长量用，只增不减；库打不开 / 没有 steps 表 → null
+                                        // 当增长量用，只增不减；空表是 0；库打不开 / 没有 steps 表 → null
 
 // src/session/auto-capture.js（v1.4.4 新增的三个探测函数，与既有 probeCodexTranscript 对称）
 export function probeClaudeTranscript({file})  // stat 级探测 Claude 转录 -> {mtimeMs, size, sessionId, file, kind:'claude'}|null
@@ -1220,7 +1221,7 @@ export function claudeSessionIdFromPath(file)  // 从转录路径取会话 uuid�
 export function probeAgyConversation({file})   // 探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null。
                                         // B14：会话库是 WAL 模式（宿主运行期间新步只提交到 <file>-wal）——mtimeMs 取
                                         // 主库与非空 -wal 的较大者（0 字节 WAL 不计）；size 取内容字节数（单调，
-                                        // 不随 checkpoint 回落），库读不出时退回「主库 + WAL」的文件大小之和
+                                        // 不随 checkpoint 回落），读不出时取 0（不拿文件大小顶替）
 ```
 
 v1.4.4 B7–B9 对既有导出的行为变更（契约口径；实现见各模块顶部注释）：
@@ -1291,8 +1292,9 @@ v1.4.4 B14 的行为变更（agy 1.5.25 端到端实测后；实现见 auto-capt
 export async function postToolAutoCapture({ state, toolName, args, meta, overrides }) // B14 新增入参 meta：
                                        // tools/call 的 params._meta（server.js 透传）。宿主判定之后、cwd 兜底
                                        // 之前：sessionIdFromCallMeta(meta) 命中 agy 且 <root>/<id>.db 存在 →
-                                       // 当作精确会话 id（等同 env 会话 id：登记进 hostSessionIds，不受 cwd
-                                       // 兜底时限约束）；祖先链 / env 认出的宿主与它不是同一家 → 不采信，
+                                       // 当作精确会话 id（等同 env 会话 id：账本的 meta.json 存在时登记进
+                                       // hostSessionIds，不受 cwd 兜底时限约束；纯 MCP 流程没有 meta.json，
+                                       // 不登记——收官捕获因此走 cwd 兜底）；祖先链 / env 认出的宿主与它不是同一家 → 不采信，
                                        // 照旧走 cwd 兜底。歧义宿主（AMBIGUOUS_HARNESS）仍先行 fail-closed
 ```
 

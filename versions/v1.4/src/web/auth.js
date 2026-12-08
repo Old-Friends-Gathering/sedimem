@@ -63,12 +63,13 @@ export function sessionCookie(token) {
   return `${AUTH_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/`;
 }
 
-/** URL 解析或抛：解析失败按给定错误码抛（Host 走 E_BAD_HOST，Origin 走 E_BAD_ORIGIN），文案恒为 `<label>: <原文>`。 */
-function parseUrlOr(raw, code, label) {
+/** URL 解析或抛：解析失败按给定错误码抛（Host 走 E_BAD_HOST，Origin 走 E_BAD_ORIGIN），文案为 `<label>: <shown>`
+ *  （缺省 shown = raw；Host 的两处解析前补了 `http://`，文案要写用户给的原始 Host 头，所以显式传 shown）。 */
+function parseUrlOr(raw, code, label, shown = raw) {
   try {
     return new URL(raw);
   } catch {
-    throw coded(code, `${label}: ${raw}`);
+    throw coded(code, `${label}: ${shown}`);
   }
 }
 
@@ -81,7 +82,7 @@ export function assertHostAllowed(req, serverPort) {
   if (typeof host !== 'string' || host.trim() === '') {
     throw coded('E_BAD_HOST', '缺少 Host 头');
   }
-  const parsed = parseUrlOr(`http://${host}`, 'E_BAD_HOST', 'Host 头无法解析');
+  const parsed = parseUrlOr(`http://${host}`, 'E_BAD_HOST', 'Host 头无法解析', host);
   if (!isLoopbackHost(parsed.hostname)) {
     throw coded('E_BAD_HOST', `只允许回环 Host（127.0.0.1/localhost/::1），收到 ${parsed.hostname}`);
   }
@@ -111,7 +112,7 @@ export function assertSameOriginStrict(req, serverPort) {
   // 这里只取值，供下面的同源比较使用——走到这里 host 必已是合法回环 Host。
   const host = req?.headers?.host;
   assertHostAllowed(req, serverPort);
-  const expected = parseUrlOr(`http://${host}`, 'E_BAD_ORIGIN', 'Host 头无法解析').origin;
+  const expected = parseUrlOr(`http://${host}`, 'E_BAD_ORIGIN', 'Host 头无法解析', host).origin;
   if (parsed.origin !== expected) {
     throw coded('E_BAD_ORIGIN', `写请求必须同源：Origin ${parsed.origin} ≠ ${expected}`);
   }

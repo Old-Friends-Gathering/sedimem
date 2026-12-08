@@ -235,7 +235,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
         // ① 晋升 → ② handoff state → ③ 交接文档 → ④ closed meta + tombstone
         //（与 MCP memory_session_close 的公共主体，见 session/cli-support.js）
         const { promoted, checkpoint, handoffPath, forgotten } = await closeSessionWithPromotion({
-          service: svc, main, memoHome, scope, meta: status.meta, closedAt: clock.now(),
+          service: svc, main, memoHome, scope, meta: status.meta, closedAt: () => clock.now(),
         });
 
         return emit(

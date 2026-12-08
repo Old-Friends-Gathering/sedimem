@@ -805,8 +805,8 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   就检查绑定转录是否增长。转录绑定顺序（B12 起按代码实际顺序：env 会话 id 优先，其次绑定 id）：
   ① 宿主会话 id——按 `detectHarnessEnv` 判出的当前宿主取它的 `sessionEnv` 会话 id
   （`DSH_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）；宿主随
-  `tools/call` 的 `_meta` 下发的会话 id 同等对待（B14，实测 agy 1.5.25：env 里没有任何宿主标记，
-  每次工具调用带 `antigravity.google/conversation_id`；`sessionIdFromCallMeta` 按注册表
+  `tools/call` 的 `_meta` 下发的会话 id 同等对待（B14，实测 agy 1.5.25：env 里没有任何 agy 自己的宿主标记，
+  每次工具调用带 `antigravity.google/conversation_id`；祖先链 / env 都认不出宿主时它照样采信；`sessionIdFromCallMeta` 按注册表
   `callMetaKeys` 取值，只认 uuid 形态且会话库存在的值，与祖先链 / env 认出的宿主不是同一家时
   不采信）→
   ② `memo session bind` 写进任务 meta 的绑定 id → ③ 进程 cwd 折算 slug 目录下最新转录（兜底）。
@@ -847,7 +847,7 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   `antigravity`（实测 1.5.25 的进程名是 `agy`，前者取自文档）；DSH 命令行版进程的命令行形态
   （桌面版 App 路径已在本机验证）；Codex 桌面版 spawn MCP server 的进程与环境；`ps` 不可用的平台
   （祖先链为空 → 退回只看 env）。
-  守卫链全部是 stat 级检查（不解压 zstd、
+  守卫链不读转录正文（DSH / Codex / Claude 只做 stat；agy 要只读开库算内容字节数；不解压 zstd、
   零 token）：转录 mtime/size 与 `sessions/<taskId>/autocapture.json` 记录一致 → 跳过；增长折算 token
   （`growth / bytesPerToken`）< `captureTokens` → 跳过；达阈值才真正
   `captureTask`（捕获模式按 `session.ledger.llmMode`：`llm`（默认策略值，key 解析
@@ -1059,8 +1059,11 @@ bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy 
 ### 24.2 Antigravity 的行为与已知局限（agy 1.5.25 实测）
 
 先声明口径：**四家均已本机实测**。Antigravity 的实测范围是 **agy 1.5.25（macOS，print 模式）**：
-真实注册并连通（`initialize` / `tools/list` / `tools/call`），agent 在会话里调 `memory_write` 后挂车捕获
-自动落段（实测一次 7 段、约 50 ms），`memory_session_close` 的收官捕获照常工作。格式最初逆向自单机
+真实注册并连通（`initialize` / `tools/list` / `tools/call`）。**账本要先存在**（由 `memo session capture`
+或 `memo session bind` 建立——纯 MCP 的 start → write → close 不建账本，挂车检查返回 `no-ledger`，与其它
+宿主同一规则）：账本存在后，agent 调 `memory_write` 时挂车捕获按 `_meta` 的会话 id 自动落段（实测：
+首次 1 段、整次工具调用约 57 ms；账本落后较多的会话一次 7 段）；`memory_session_close` 的收官捕获
+拿不到 `_meta`，走 cwd 兜底（实测落 4 段），并晋升 decision / gotcha。格式最初逆向自单机
 agy 1.5.23（样本有限），1.5.25 写入的会话库经实测可读；格式变化会显式报错（`E_AGY_FORMAT_UNSUPPORTED`）
 而不是静默。**未覆盖的范围**：只测了 print 模式（`agy --print`，每次调用一个短命进程）——交互式 TUI
 长会话、1.5.23 之外新增的步类型未实测；60 s 周期扫描在短命的 print 进程里观察不到（挂车捕获与收官
@@ -1075,12 +1078,14 @@ agy 1.5.23（样本有限），1.5.25 写入的会话库经实测可读；格式
 - **宿主进程名是 `agy`**：祖先链判定（§22.1）在 agy 启动的 server 里认得出它。
 - **cwd 兜底对符号链接两种形态等价（B14 修正）**：agy 记的工作区是启动时的 `$PWD` 形态，server 进程的
   `process.cwd()` 是内核规范形态——macOS 上从 `/tmp/…` 启动时两者是 `/tmp/x` 与 `/private/tmp/x`，
-  此前只按字面比对，cwd 兜底永远找不到会话；现在两边各取 realpath 再比。
+  此前只按字面比对，cwd 兜底永远找不到会话；现在两边各取 realpath 再比（只对 `file:///绝对路径` 做；
+  结果按路径缓存，窗口内每行多花约 5 微秒）。
 - **会话库是 WAL 模式，新鲜度与增长量按它的实际行为计（B14 修正）**：宿主运行期间新步只提交到
   `<uuid>.db-wal`，主库文件到进程退出（或 WAL 超过自动 checkpoint 阈值）才变。新鲜度（mtime）取主库与
   非空 WAL 的较大者——此前只看主库，进行中的会话会被判成陈旧；增长量（size）取 `steps.step_payload`
   的内容字节数（只增不减）——按「主库 + WAL」文件大小计会在每次 checkpoint 时回落，下一次捕获被推迟。
-  库读不出时退回文件大小之和。
+  库读不出内容字节数时按 0 计——不拿文件大小顶替，否则两种口径混写会让之后的增长量长期为负；
+  实测探测约 0.25 ms（只读打开会话库）。
 - 会话 id 必须是 uuid 形态（`<uuid>.db` 直查；非 uuid 一律拒绝，防越出根目录）。
 - 只认两种承载正文的步：用户输入步（step_type=14）与模型回复步（15）。宿主还有多种承载用户或模型文本的步
   （错误消息、反馈、提问回答、通知等）未覆盖，计入 `skippedSteps`（按 step_type 计数，不猜其内部布局）。

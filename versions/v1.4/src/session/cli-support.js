@@ -20,10 +20,11 @@ export const PROMOTE_KINDS = new Set(['decision', 'gotcha']);
  * 「已关闭」的幂等判定与分支文案两边不同（CLI 看 meta.status，MCP 看 registry 优先的 status
  * 并附带恢复 scope / 交接文件存在性），由调用方先行处理后再进来。
  * @param {{service: object, main: object, memoHome: string, scope: string,
- *          meta?: object|null, closedAt: string}} args
+ *          meta?: object|null, closedAt: () => string}} args
  *   service：绑定 session scope 的服务（读 records、写 closed meta、forget）；main：晋升目标主库；
  *   meta：sessionStatus().meta（缺省用 { id: <sessionId> }）；
- *   closedAt：ISO 时间串（CLI 注入 clock.now()，MCP 用墙钟，保持两边原行为）。
+ *   closedAt：取 ISO 时间串的函数——晋升、handoff state、交接文档都写完之后、写 closed meta 之前才调用
+ *   （与两份旧实现同一时点：可晋升记录越多，这个值越晚；CLI 传 () => clock.now()，MCP 传墙钟）。
  * @returns {Promise<{promoted: object[], checkpoint: object|null, handoffPath: string, forgotten: number}>}
  */
 export async function closeSessionWithPromotion({ service, main, memoHome, scope, meta, closedAt }) {
@@ -84,7 +85,7 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
   const handoffPath = writeHandoff({ memoHome, sessionId, markdown });
 
   // ④ meta 置 closed（同 slot 新值 → write 门禁走 supersede；内部旁路写 meta），其余记录 tombstone
-  const closedMeta = { ...meta0, status: 'closed', closedAt };
+  const closedMeta = { ...meta0, status: 'closed', closedAt: closedAt() };
   await service.write({
     text: `session ${sessionId} 关闭`,
     kind: 'state',

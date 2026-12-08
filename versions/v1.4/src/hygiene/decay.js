@@ -8,9 +8,7 @@ import { coded, invalid } from '../core/errors.js';
 const POLICY = await loadPolicySafe();
 // policy.kinds 是 kind 的唯一真相（裁决 49）：缺失直接 fail-loud，不让衰减算出 NaN。
 if (!POLICY || typeof POLICY.kinds !== 'object' || POLICY.kinds === null) {
-  const err = new Error('decay: policy.kinds missing（v0.2.1 起 kind 的唯一真相是 policy.kinds）');
-  err.code = 'E_POLICY';
-  throw err;
+  throw coded('E_POLICY', 'decay: policy.kinds missing（v0.2.1 起 kind 的唯一真相是 policy.kinds）');
 }
 
 /**
