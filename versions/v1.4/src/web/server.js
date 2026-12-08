@@ -9,17 +9,26 @@ import { SCOPE_PATTERN } from '../core/scope-state.js';
 import { listScopes } from './scopes.js';
 import { handleApi } from './handlers.js';
 import { TASK_QUERY_PATHS } from './api/task-ledger.js';
+import { WRITE_API_PATHS } from './api/write.js';
 import { createStaticHandler } from './static.js';
 import {
   assertHostAllowed, isLoopbackHost, presentedToken, sessionCookie,
 } from './auth.js';
 import { issueWebToken, readWebToken, tokensEqual } from '../config/web-token.js';
 import { describePermIssues, ensureMemoDir, inspectMemoPerms } from '../config/perms.js';
+// E_INVALID_ARG 工厂（构造参数校验错误用，与 core/errors.js 同一实现）
+import { invalidArg } from '../core/errors.js';
 
 const UI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../ui');
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 const HTML_HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+
+/** 统一 JSON 错误响应（响应体键序 ok/code/message 是对外契约，不得改变）。 */
+function sendError(res, status, code, message) {
+  res.writeHead(status, JSON_HEADERS);
+  res.end(JSON.stringify({ ok: false, code, message }));
+}
 
 /** 认证失败统一 401：不区分「没带 token」与「token 错」（避免给探测者提供区分信号）。 */
 function unauthorized(res) {
@@ -47,16 +56,10 @@ export async function createWebServer({
   // W7：把「是否可写」同步到进程环境，供 /api/summary 与 UI 只读门禁读取（避免再穿一层参数）
   if (writable) process.env.MEMO_WRITE = '1';
 
-  if (!memoHome) {
-    const err = new Error('createWebServer: memoHome is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
+  if (!memoHome) throw invalidArg('createWebServer: memoHome is required');
   // 裁决 41：只绑回环是结构保证，不是门禁纪律——传递 0.0.0.0/局域网 IP 一律拒绝
   if (!isLoopbackHost(host)) {
-    const err = new Error(`createWebServer: host must be loopback (127.0.0.0/8 or ::1), got ${host}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`createWebServer: host must be loopback (127.0.0.0/8 or ::1), got ${host}`);
   }
   const svc = service ?? await createMemoryService({ memoHome, scope });
   // B4：浏览器面与 MCP 面共用同一个 token 文件；每次启动重新生成（docs/plans/v1.4-p0b.md B4）。
@@ -72,22 +75,18 @@ export async function createWebServer({
   const serveStatic = includeUi ? createStaticHandler(UI_DIR) : null;
   // 多分库浏览（docs/08 §13）：?scope= 指定其它分库时按需懒建服务并缓存。
   // scope 会直接进文件路径（items/<scope>.jsonl），所以必须过 SCOPE_PATTERN —— 否则就是 path traversal。
-  const extra = new Map();
-  const services = [];
+  const extra = new Map(); // wanted → service；close 时按插入序关掉（close 顺序与原 services 数组一致）
   async function serviceFor(requested) {
     if (requested === undefined || requested === null || requested === '') return svc;
     const wanted = String(requested);
     if (!SCOPE_PATTERN.test(wanted)) {
-      const err = new Error(`scope 不合法（需形如 repo:name / dir:name / session:id）: ${JSON.stringify(wanted)}`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`scope 不合法（需形如 repo:name / dir:name / session:id）: ${JSON.stringify(wanted)}`);
     }
     if (wanted === svc.scope) return svc;
     if (!extra.has(wanted)) {
       const created = await createMemoryService({ memoHome, scope: wanted });
       await created._init();
       extra.set(wanted, created);
-      services.push(created);
     }
     return extra.get(wanted);
   }
@@ -98,12 +97,7 @@ export async function createWebServer({
       // （js/stack-trace-exposure；本地服务也不该把内部路径递到浏览器里）。详情写 stderr 供排障。
       process.stderr.write(`[memo-web] ${req.method} ${req.url} 失败: ${err?.stack ?? err}\n`);
       if (!res.headersSent) {
-        res.writeHead(500, JSON_HEADERS);
-        res.end(JSON.stringify({
-          ok: false,
-          code: err?.code ?? 'E_INTERNAL',
-          message: '内部错误（详见服务端日志）',
-        }));
+        sendError(res, 500, err?.code ?? 'E_INTERNAL', '内部错误（详见服务端日志）');
       } else {
         res.destroy(err);
       }
@@ -116,16 +110,14 @@ export async function createWebServer({
     try {
       assertHostAllowed(req, actualPort);
     } catch (err) {
-      res.writeHead(403, JSON_HEADERS);
-      res.end(JSON.stringify({ ok: false, code: err?.code ?? 'E_BAD_HOST', message: err?.message ?? 'Host 不合法' }));
+      sendError(res, 403, err?.code ?? 'E_BAD_HOST', err?.message ?? 'Host 不合法');
       return;
     }
     let url;
     try {
       url = new URL(req.url, `http://${req.headers.host ?? '127.0.0.1'}`);
     } catch {
-      res.writeHead(400, JSON_HEADERS);
-      res.end(JSON.stringify({ ok: false, code: 'E_INVALID_ARG', message: 'malformed request url' }));
+      sendError(res, 400, 'E_INVALID_ARG', 'malformed request url');
       return;
     }
     const pathname = url.pathname;
@@ -143,16 +135,12 @@ export async function createWebServer({
         }
         sessionToken = latest;
       }
-      // W7+I52：POST 只放行写端点（后续仍有 只读门禁/Origin 校验 在 write 通道内执行）；其余方法一律 405
-      const isWritePost = req.method === 'POST'
-        && (pathname === '/api/write' || pathname === '/api/supersede' || pathname === '/api/forget'
-          || pathname === '/api/tasks/rename' || pathname === '/api/tasks/remove'
-          || pathname === '/api/tasks/capture' || pathname === '/api/tasks/segment-remove'
-          || pathname === '/api/tasks/archive'
-          || pathname === '/api/records/tombstone');
+      // W7+I52：POST 只放行写端点（后续仍有 只读门禁/Origin 校验 在 write 通道内执行）；其余一律 405。
+      // 放行名单 = api/write.js 的 WRITE_ROUTES 键集；handlers.js 的 WRITE_PATHS 刻意不含
+      // /api/tasks/segment-remove（POST 它在 handleApi 里 404），两份名单不同是既有行为。
+      const isWritePost = req.method === 'POST' && WRITE_API_PATHS.has(pathname);
       if (req.method !== 'GET' && !isWritePost) {
-        res.writeHead(405, JSON_HEADERS);
-        res.end(JSON.stringify({ ok: false, code: 'E_METHOD', message: `${req.method} not allowed (read-only GET API)` }));
+        sendError(res, 405, 'E_METHOD', `${req.method} not allowed (read-only GET API)`);
         return;
       }
       if (pathname === '/api/scopes') {
@@ -170,22 +158,13 @@ export async function createWebServer({
         // 不解析/不校验/不现开 service（UI 的 apiGet 会自动带当前分库，这里必须吃掉它）。
         active = svc;
       } else {
-        // 多分库：?scope= 覆盖启动分库；未指定则用启动时那个。
-        // 非法 scope 在 serviceFor 里抛 E_INVALID_ARG —— 必须在 API 层映射成 400（否则会被外层兜成 500，
-        // 客户端就分不清「你的参数错了」和「服务坏了」）。
         try {
           active = await serviceFor(url.searchParams.get('scope'));
         } catch (e) {
           // 只回固定文案：错误对象可能带绝对路径/栈信息（js/stack-trace-exposure），本地服务也不该外泄
           const code = e?.code ?? 'E_INTERNAL';
-          res.writeHead(code === 'E_INVALID_ARG' ? 400 : 500, JSON_HEADERS);
-          res.end(JSON.stringify({
-            ok: false,
-            code,
-            message: code === 'E_INVALID_ARG'
-              ? 'scope 不合法（需形如 repo:name / dir:name / session:id）'
-              : '切换分库失败',
-          }));
+          sendError(res, code === 'E_INVALID_ARG' ? 400 : 500, code,
+            code === 'E_INVALID_ARG' ? 'scope 不合法（需形如 repo:name / dir:name / session:id）' : '切换分库失败');
           return;
         }
         // 裁决 39：常驻服务不写库，读前先按文件水位增量刷新，否则浏览器看到的截面会自相矛盾
@@ -213,8 +192,7 @@ export async function createWebServer({
       return;
     }
 
-    res.writeHead(404, JSON_HEADERS);
-    res.end(JSON.stringify({ ok: false, code: 'E_NOT_FOUND', message: `not found: ${pathname}` }));
+    sendError(res, 404, 'E_NOT_FOUND', `not found: ${pathname}`);
   }
 
   // 裁决 41：本地只读服务不应被慢连接拖住——显式设超时，别依赖 Node 的 300s 默认值
@@ -238,7 +216,7 @@ export async function createWebServer({
       // 先掐掉空闲 keep-alive 连接，否则 close 会等它们自然超时（浏览器标签页常驻时尤其明显）
       if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
       await new Promise((resolve) => server.close(resolve));
-      for (const s of [svc, ...services]) {
+      for (const s of [svc, ...extra.values()]) {
         try { await s.close(); } catch { /* 单个分库 close 失败不阻塞整体关闭 */ }
       }
     },

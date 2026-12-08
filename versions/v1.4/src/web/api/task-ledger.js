@@ -94,19 +94,18 @@ export function readCheckpoints(memoHome, taskId) {
   }
   // 去重（issue #233）：① 同 id 重复行只保留最后一行（与存储层「同 id 最后一行胜出」语义一致）；
   // ② 同「createdAt 分钟 + value」的不同 id（历史双写换过 id）也只保留最后一行。
-  // 两把钥匙都取「最后出现者胜」；一个记录必须同时是两把钥匙的最后一行才保留。
-  const lastById = new Map();
-  const lastByContent = new Map();
-  for (let i = 0; i < seen.length; i++) {
-    const rec = seen[i];
-    if (typeof rec.id === 'string' && rec.id) lastById.set(rec.id, i);
-    lastByContent.set(`${String(rec.createdAt ?? '').slice(0, 16)}\u0000${String(rec.value ?? '')}`, i);
-  }
+  // 两把钥匙都取「最后出现者胜」：从后往前扫，第一次遇到的 id/内容键即各自的最后一行，
+  // 一条记录必须同时是两把钥匙的最后一行才保留。reverse 恢复文件顺序（下面的 sort 是稳定排序）。
   const out = [];
-  for (let i = 0; i < seen.length; i++) {
+  const lastIds = new Set();
+  const lastContents = new Set();
+  for (let i = seen.length - 1; i >= 0; i--) {
     const rec = seen[i];
-    if (typeof rec.id === 'string' && rec.id && lastById.get(rec.id) !== i) continue;
-    if (lastByContent.get(`${String(rec.createdAt ?? '').slice(0, 16)}\u0000${String(rec.value ?? '')}`) !== i) continue;
+    const contentKey = `${String(rec.createdAt ?? '').slice(0, 16)}\u0000${String(rec.value ?? '')}`;
+    if (typeof rec.id === 'string' && rec.id && lastIds.has(rec.id)) continue;
+    if (lastContents.has(contentKey)) continue;
+    if (typeof rec.id === 'string' && rec.id) lastIds.add(rec.id);
+    lastContents.add(contentKey);
     let sections = null;
     try {
       sections = typeof rec.value === 'string' ? JSON.parse(rec.value) : rec.value;
@@ -119,6 +118,7 @@ export function readCheckpoints(memoHome, taskId) {
       sections: sections && typeof sections === 'object' ? sections : null,
     });
   }
+  out.reverse();
   out.sort((a, b) => String(a?.createdAt ?? '').localeCompare(String(b?.createdAt ?? '')));
   return { checkpoints: out, badLines };
 }
