@@ -4,6 +4,8 @@
 // 降级语义（D1）：语义道缺失/不可用时照常返回词法结果并打 degraded 标记，
 // 绝不静默假装有语义——basis 字段显式说明每条命中来自哪一路。
 
+import { invalidArg } from '../core/errors.js';
+
 /**
  * 列表项归一化：接受 string 或 {id} / {id, score} 形态。
  * @param {string|{id: string}} item
@@ -24,9 +26,7 @@ function idOf(item) {
  */
 export function rrfFuse(lists, { k = 60 } = {}) {
   if (!Number.isFinite(k) || k <= 0) {
-    const err = new Error(`rrfFuse: k must be a positive number, got ${k}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`rrfFuse: k must be a positive number, got ${k}`);
   }
   /** @type {Map<string, {score: number, ranks: Array<number|undefined>}>} */
   const acc = new Map();

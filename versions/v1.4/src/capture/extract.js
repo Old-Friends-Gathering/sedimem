@@ -2,6 +2,7 @@
 // 确定性启发式、零 LLM：只做「候选发现」，入库必须经队列人工/Agent 确认（accept 走 V1–V5 门禁）。
 
 import { normalizeText } from '../core/hash.js';
+import { invalidArg } from '../core/errors.js';
 
 /** 引导词：命中即视为「显式要求记住」的句子 */
 const CUE_WORDS = ['记住', '记一下', '以后', '约定', '决定', '必须', '禁止', '不要'];
@@ -72,9 +73,7 @@ function matchCue(line) {
  */
 export function extractCandidates(text, { maxLineChars = 400, maxItems = 50 } = {}) {
   if (typeof text !== 'string') {
-    const err = new Error('extractCandidates: text must be a string');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('extractCandidates: text must be a string');
   }
   const out = [];
   const seen = new Set();

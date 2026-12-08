@@ -7,23 +7,16 @@
 // 启动热加载：构造时读 jsonl 进内存 Float32Array，避免每次 search 重新 parse。
 
 import {
-  mkdirSync, readFileSync, writeFileSync, appendFileSync, existsSync, renameSync, unlinkSync,
+  mkdirSync, readFileSync, writeFileSync, appendFileSync, existsSync, renameSync,
   copyFileSync, openSync, closeSync, fsyncSync,
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { scopeKeyOf } from '../config/paths.js';
+import { invalidArg, coded } from '../core/errors.js';
 
 function dimMismatch(expected, got, where) {
-  const err = new Error(`vectorIndex: dim mismatch at ${where}: expected ${expected}, got ${got}`);
-  err.code = 'E_EMBED_DIM_MISMATCH';
-  return err;
-}
-
-function invalidArg(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INVALID_ARG';
-  return err;
+  return coded('E_EMBED_DIM_MISMATCH', `vectorIndex: dim mismatch at ${where}: expected ${expected}, got ${got}`);
 }
 
 /** Float32Array → base64（小端，Buffer 默认平台无关按字节复制） */
@@ -188,7 +181,6 @@ export function createVectorIndex({ memoHome, scope = 'default', dim, model } = 
       // 纯内存句柄，无待清理资源；保留方法以满足 Port 契约
       vectors.clear();
       void bak;
-      void unlinkSync;
     },
   };
 }

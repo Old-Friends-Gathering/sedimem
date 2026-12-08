@@ -13,6 +13,8 @@ export const REDACT_KINDS = [
   'assignment',
 ];
 
+import { invalidArg } from '../core/errors.js';
+
 /** 占位符切分：捕获组让占位符自成一段（保护段） */
 const PLACEHOLDER_SPLIT = /(\[REDACTED:[a-z_]+\])/g;
 
@@ -47,17 +49,13 @@ const PATTERNS = {
  */
 export function redactText(text, { policy } = {}) {
   if (typeof text !== 'string') {
-    const err = new Error(`redactText: text must be a string, got ${typeof text}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`redactText: text must be a string, got ${typeof text}`);
   }
   let kinds = REDACT_KINDS;
   const allow = policy?.redact?.kinds;
   if (allow !== undefined) {
     if (!Array.isArray(allow) || allow.some((k) => !REDACT_KINDS.includes(k))) {
-      const err = new Error(`redactText: policy.redact.kinds must be an array drawn from [${REDACT_KINDS.join(', ')}]`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`redactText: policy.redact.kinds must be an array drawn from [${REDACT_KINDS.join(', ')}]`);
     }
     kinds = REDACT_KINDS.filter((k) => allow.includes(k));
   }

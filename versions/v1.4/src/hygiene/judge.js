@@ -3,6 +3,8 @@
 // 零 IO——误合并的代价只能来自「strong + 同 slot」这种结构化证据，语义歧义一律 keep_both
 // 交回 Agent。自定义裁决器经 createMemoryService({ judge }) 注入（裁决 50），不走环境变量。
 
+import { coded } from '../core/errors.js';
+
 /**
  * 构造裁决器。
  * @param {{policy?: object}} [args] policy.curate.judge 指定裁决器名；
@@ -14,11 +16,7 @@ export function createJudge({ policy } = {}) {
   // 裁决器名只认 policy（策略单一来源，裁决 20）；未配置 = 'rule'
   const wanted = policy?.curate?.judge ?? 'rule';
   if (wanted !== 'rule') {
-    const err = new Error(
-      `createJudge: unknown judge "${wanted}" (known: rule); configure policy.curate.judge or inject via createMemoryService({judge})`,
-    );
-    err.code = 'E_POLICY';
-    throw err;
+    throw coded('E_POLICY', `createJudge: unknown judge "${wanted}" (known: rule); configure policy.curate.judge or inject via createMemoryService({judge})`);
   }
   return { name: 'rule', decide: ruleJudge };
 }

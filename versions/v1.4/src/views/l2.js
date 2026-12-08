@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { scopeKeyOf } from '../config/paths.js';
 import { normalizeText } from '../core/hash.js';
 import { clusterNearDuplicates, dedupeSlotKey } from '../hygiene/conflict.js';
+import { invalidArg } from '../core/errors.js';
 
 // unstructured 超组键与 conflict.js 保持同一来源，避免两处各写一遍判定而漂移
 const UNSTRUCTURED_MARKER = '\u0000unstructured';
@@ -102,14 +103,10 @@ function makeBlock(key, records, ids) {
  */
 export function buildL2(records, { scope, policy } = {}) {
   if (typeof scope !== 'string' || scope === '') {
-    const err = new Error('buildL2: scope is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('buildL2: scope is required');
   }
   if (!Array.isArray(records)) {
-    const err = new Error('buildL2: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('buildL2: records must be an array');
   }
   const maxBlockSize = Number.isInteger(policy?.views?.maxBlockSize) && policy.views.maxBlockSize > 0
     ? policy.views.maxBlockSize
@@ -211,9 +208,7 @@ function writeFileAtomic(filePath, content) {
  */
 export function writeL2(memoHome, scope, built) {
   if (!built || typeof built !== 'object' || !Array.isArray(built.blocks)) {
-    const err = new Error('writeL2: built must be a buildL2 result');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('writeL2: built must be a buildL2 result');
   }
   const dir = viewDir(memoHome, scope);
   mkdirSync(dir, { recursive: true });
@@ -283,14 +278,10 @@ export function readL2(memoHome, scope) {
  */
 export function traceRecord(memoHome, scope, recordId, records) {
   if (typeof recordId !== 'string' || recordId === '') {
-    const err = new Error('traceRecord: recordId is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('traceRecord: recordId is required');
   }
   if (!Array.isArray(records)) {
-    const err = new Error('traceRecord: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('traceRecord: records must be an array');
   }
   const currentIds = records.map((r) => String(r?.id ?? '')).filter((id) => id !== '');
   const view = readL2(memoHome, scope);
