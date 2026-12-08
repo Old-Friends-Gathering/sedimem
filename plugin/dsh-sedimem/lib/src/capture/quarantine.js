@@ -11,13 +11,14 @@
 // 提升：`accept` 只走**人工**（必须显式给 --by，且不能是 capture/auto），
 // 落库文本只有 quote（≤200 字），并带 tags ['quarantine','capture'] 供追溯。
 import { randomUUID } from 'node:crypto';
-import {
-  mkdirSync, readFileSync, existsSync, statSync, renameSync, rmSync, writeFileSync,
-  openSync, fstatSync, writeSync, closeSync,
-} from 'node:fs';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { scopeKeyOf } from '../config/paths.js';
 import { defaultPolicy } from '../config/policy.js';
+import { invalidArg } from '../core/errors.js';
+// 同步锁、按 id 折叠读取与配额追加与 capture/queue.js 共用同一实现（queue-file.js / storage/lock.js）
+import { withLockSync } from '../storage/lock.js';
+import { readLastWinsRows, appendQuotaRows } from './queue-file.js';
 
 /** 人工提升者的最小校验：这两个值是「自动链路」的保留名，不能拿来冒充人工。 */
 const NON_HUMAN_BY = new Set(['capture', 'auto']);
@@ -28,126 +29,45 @@ const NON_HUMAN_BY = new Set(['capture', 'auto']);
  */
 export function createQuarantine({ memoHome, scope = 'default', maxQueueBytes, ttlMs } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error('createQuarantine: memoHome is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('createQuarantine: memoHome is required');
   }
   const inboxDir = path.join(memoHome, 'inbox');
   const file = path.join(inboxDir, `${scopeKeyOf(scope)}.quarantine.jsonl`);
-  const lockDir = path.join(memoHome, '.lock');
-  const lockOwnerFile = path.join(lockDir, 'owner.json');
   const maxBytes = maxQueueBytes ?? defaultPolicy.capture?.maxQueueBytes ?? 4 * 1024 * 1024;
   const maxQuote = defaultPolicy.capture?.quarantineMaxQuoteChars ?? 200;
   const ttl = ttlMs ?? defaultPolicy.capture?.quarantineTtlMs ?? 90 * 24 * 3600 * 1000;
   let lastCorrupt = 0;
 
-  function pidAlive(pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
-  }
-  function ownerOf() {
-    try { return JSON.parse(readFileSync(lockOwnerFile, 'utf8')); } catch { return null; }
-  }
-
-  /** 与 capture/queue.js 同一把 `<memoHome>/.lock`（同步数据锁，毫秒级操作）。 */
-  function withLockSync(fn) {
-    mkdirSync(inboxDir, { recursive: true });
-    mkdirSync(memoHome, { recursive: true });
-    const nonce = randomUUID();
-    const deadline = Date.now() + 5000;
-    for (;;) {
-      try {
-        mkdirSync(lockDir);
-        writeFileSync(lockOwnerFile, JSON.stringify({ pid: process.pid, nonce, at: Date.now() }));
-        break;
-      } catch (e) {
-        if (e.code !== 'EEXIST') throw e;
-        const st = (() => { try { return statSync(lockDir); } catch { return null; } })();
-        const owner = ownerOf();
-        const stale = st && Date.now() - st.mtimeMs > 10000 && (!owner || !pidAlive(owner.pid));
-        if (stale) {
-          const grave = `${lockDir}.stale-${process.pid}-${nonce.slice(0, 8)}`;
-          try { renameSync(lockDir, grave); rmSync(grave, { recursive: true, force: true }); } catch { /* 被抢 */ }
-          continue;
-        }
-        if (Date.now() > deadline) {
-          const err = new Error(`quarantine: 取锁超时（${lockDir}）`);
-          err.code = 'E_LOCK_TIMEOUT';
-          throw err;
-        }
-        const until = Date.now() + 2 + Math.random() * 2;
-        while (Date.now() < until) { /* spin */ }
-      }
-    }
-    try {
-      return fn();
-    } finally {
-      try {
-        const owner = ownerOf();
-        if (owner?.nonce === nonce) rmSync(lockDir, { recursive: true, force: true });
-      } catch { /* 已被剥夺 */ }
-    }
-  }
-
   /** 读全部行（同 id 最后一行胜出；坏行跳过并计数）。 */
   function read() {
     if (!existsSync(file)) return [];
-    const byId = new Map();
-    let corrupt = 0;
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (line.trim() === '') continue;
-      try {
-        const row = JSON.parse(line);
-        if (row && typeof row === 'object' && typeof row.id === 'string') byId.set(row.id, row);
-        else corrupt++;
-      } catch {
-        corrupt++;
-      }
-    }
+    const { rows, corrupt } = readLastWinsRows(file);
     lastCorrupt = corrupt;
-    return [...byId.values()];
+    return rows;
   }
 
+  /** 追加（自带锁；锁内走与 capture/queue.js 同一口径的字节配额追加）。 */
   function append(rows) {
     if (rows.length === 0) return;
-    withLockSync(() => {
-      mkdirSync(inboxDir, { recursive: true });
-      const payload = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
-      const bytes = Buffer.byteLength(payload, 'utf8');
-      const fd = openSync(file, 'a');
-      try {
-        const current = fstatSync(fd).size;
-        if (current + bytes > maxBytes) {
-          const err = new Error(`quarantine: 写入 ${bytes} 字节会超过上限 ${maxBytes}（当前 ${current}）`);
-          err.code = 'E_QUEUE_QUOTA';
-          err.detail = { file, current, bytes, maxBytes };
-          throw err;
-        }
-        writeSync(fd, payload);
-      } finally {
-        closeSync(fd);
-      }
-    });
+    withLockSync(
+      memoHome,
+      () => appendQuotaRows({ file, dir: inboxDir, rows, maxBytes, label: 'quarantine', quotaKey: 'maxBytes' }),
+      { ensureDirs: [inboxDir, memoHome], label: 'quarantine' },
+    );
   }
 
   /** 只保留引用字段：正文键一律丢弃（宁可丢字段，也不把原文写进隔离区）。 */
   function normalizeRef(input) {
     if (!input || typeof input !== 'object') {
-      const err = new Error('quarantine.add: 需要 {uri, hash, quote} 对象');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('quarantine.add: 需要 {uri, hash, quote} 对象');
     }
     const uri = typeof input.uri === 'string' ? input.uri.trim() : '';
     const hash = typeof input.hash === 'string' ? input.hash.trim() : '';
     if (uri === '') {
-      const err = new Error('quarantine.add: uri 不能为空（隔离区只存引用，不存正文）');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('quarantine.add: uri 不能为空（隔离区只存引用，不存正文）');
     }
     if (hash === '') {
-      const err = new Error('quarantine.add: hash 不能为空（没有版本标识的引用不可审计）');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('quarantine.add: hash 不能为空（没有版本标识的引用不可审计）');
     }
     const quoteRaw = typeof input.quote === 'string' ? input.quote.trim() : '';
     const quote = quoteRaw.length > maxQuote ? `${quoteRaw.slice(0, maxQuote)}…` : quoteRaw;
@@ -197,19 +117,13 @@ export function createQuarantine({ memoHome, scope = 'default', maxQueueBytes, t
   async function accept(ids, { service, by } = {}) {
     const who = typeof by === 'string' ? by.trim() : '';
     if (who === '') {
-      const err = new Error('quarantine.accept: 必须显式给 --by <人工标识>（只走人工提升）');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('quarantine.accept: 必须显式给 --by <人工标识>（只走人工提升）');
     }
     if (NON_HUMAN_BY.has(who)) {
-      const err = new Error(`quarantine.accept: by=${who} 是自动链路保留名，不能冒充人工提升`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`quarantine.accept: by=${who} 是自动链路保留名，不能冒充人工提升`);
     }
     if (!service || typeof service.write !== 'function') {
-      const err = new Error('quarantine.accept: 需要已打开的 service');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('quarantine.accept: 需要已打开的 service');
     }
     const wanted = new Set(Array.isArray(ids) ? ids : [ids]);
     const rows = read();

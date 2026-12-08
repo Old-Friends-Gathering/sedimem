@@ -2,6 +2,7 @@
 
 import { newId, isId } from './ids.js';
 import { contentHash } from './hash.js';
+import { invalid } from './errors.js';
 import { systemClock } from './clock.js';
 // kind 清单唯一真相在 config/policy.json 的 kinds 段（issue #33 / 裁决 D2）；
 // 依赖方向必须是 record → policy（policy.js 只校验数据形状，绝不反向 import 本文件，否则成环）。
@@ -12,8 +13,6 @@ import {
 } from './trust.js';
 
 const STATUSES = new Set(['active', 'superseded', 'disputed', 'tombstoned']);
-// 已知 agent 只是「带颜色的标签」，不是白名单（裁决 25：允许任意新客户端接入，避免写死）
-export const KNOWN_AGENTS = new Set(['dsh', 'codex', 'claude', 'cli', 'test', 'unknown']);
 // 保留名：冒充系统身份一律拒绝（对抗审核「伪造身份」用例必须继续通过）
 export const RESERVED_AGENTS = new Set(['root', 'system', 'admin', 'sudo', 'superuser']);
 export const AGENT_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -293,10 +292,4 @@ function splitSentences(text, maxChars) {
 export function withPatch(r, patch) {
   if (!r || typeof r !== 'object') throw invalid('withPatch: record must be an object');
   return { ...r, ...patch, v: (r.v ?? 1) + 1 };
-}
-
-function invalid(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INVALID_RECORD';
-  return err;
 }

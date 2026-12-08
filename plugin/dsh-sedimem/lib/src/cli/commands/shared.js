@@ -19,13 +19,17 @@ export class UsageError extends Error {
   }
 }
 
-/** 解析 `--flag value` / `--flag` / 位置参数。重复 flag 取最后一个布尔语义的简单实现。 */
-export function parseArgs(argv) {
+/**
+ * 解析 `--flag value` / `--flag` / 位置参数。重复 flag 取最后一个布尔语义的简单实现。
+ * flagsOnly（compact/nightly 直跑壳共用）：出现位置参数立即抛用法错误（消息含调用方 usage），
+ * `--` 不作分隔符而按空 key 的 flag 处理——这两点与默认模式不同，勿混用。
+ */
+export function parseArgs(argv, { flagsOnly } = {}) {
   const positional = [];
   const opts = Object.create(null);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--') {
+    if (a === '--' && !flagsOnly) {
       positional.push(...argv.slice(i + 1));
       break;
     }
@@ -38,6 +42,9 @@ export function parseArgs(argv) {
       } else {
         opts[key] = true;
       }
+    } else if (flagsOnly) {
+      // 原两份本地实现就地抛错（compact 直接 new UsageError，nightly failLoud('E_USAGE')——同码同文）
+      throw new UsageError(`无法识别的参数: ${a}\n${flagsOnly}`);
     } else {
       positional.push(a);
     }
@@ -49,6 +56,34 @@ export function requireOpt(opts, name, usage) {
   const v = opts[name];
   if (v === undefined || v === true || v === '') throw new UsageError(`缺少 --${name}\n${usage}`);
   return String(v);
+}
+
+/**
+ * 打开 service 执行 fn（--scope 透传同 loadService），finally 关闭；fn 返回值/异常透传。
+ * 各命令 handler 里重复的 loadService+try/finally 样板的唯一实现。
+ */
+export async function withService(fn) {
+  const service = await loadService(serviceOpts());
+  try {
+    return await fn(service);
+  } finally {
+    await service.close();
+  }
+}
+
+/** 文本截断（人读表格用；不截 JSON 输出）。上限由调用方传：capture/conflicts 48、quarantine 80。 */
+export function clip(text, max) {
+  const s = String(text ?? '');
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+/** JSON.parse，失败抛 wrap(cause)——各调用方读 JSON 的错误码/文案不同，差异由 wrap 表达。 */
+export function parseJsonOr(text, wrap) {
+  try {
+    return JSON.parse(text);
+  } catch (cause) {
+    throw wrap(cause);
+  }
 }
 
 /**

@@ -20,3 +20,15 @@ export function createClock({ now } = {}) {
 
 /** 生产用系统时钟 */
 export const systemClock = createClock();
+
+/**
+ * 时钟端口的毫秒读数（兼容只实现 now() 的时钟端口；缺省系统时间）。
+ * 各模块原先各自实现的 `clockMs` 的唯一实现。
+ * @param {{nowMs?: () => number, now?: () => string}} [clock]
+ * @returns {number}
+ */
+export function clockMs(clock) {
+  if (clock && typeof clock.nowMs === 'function') return clock.nowMs();
+  if (clock && typeof clock.now === 'function') return Date.parse(clock.now());
+  return Date.now();
+}

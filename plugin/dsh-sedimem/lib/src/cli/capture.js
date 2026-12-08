@@ -9,6 +9,8 @@ import { extractCandidates } from '../capture/extract.js';
 import { createCaptureQueue } from '../capture/queue.js';
 import { createMemoryService } from '../api/service.js';
 import { resolveScope } from '../core/scope.js';
+import { invalidArg } from '../core/errors.js';
+import { clip } from './commands/shared.js';
 
 /** memoHome 解析：入参 > MEMO_HOME > ~/.memo（与 src/cli/memo.js 同口径） */
 function resolveMemoHome(explicit) {
@@ -64,7 +66,7 @@ export async function captureCli(args = {}) {
     process.stdout.write(`捕获队列（${resolvedScope}）：${rows.length} 条\n`);
     for (const r of rows) {
       process.stdout.write(
-        `  [${r.status}] ${r.id}  (${r.kind}) ${clip(r.text)}  ${r.reason}\n`,
+        `  [${r.status}] ${r.id}  (${r.kind}) ${clip(r.text, 48)}  ${r.reason}\n`,
       );
     }
     return rows;
@@ -93,9 +95,7 @@ export async function captureCli(args = {}) {
       out);
   }
 
-  const err = new Error(`capture: unknown subcommand ${JSON.stringify(sub)}（可用 scan|list|accept|reject）`);
-  err.code = 'E_INVALID_ARG';
-  throw err;
+  throw invalidArg(`capture: unknown subcommand ${JSON.stringify(sub)}（可用 scan|list|accept|reject）`);
 }
 
 /** accept/reject 目标：ids 数组或 --all（全部 pending） */
@@ -107,16 +107,6 @@ async function targetIds(args) {
     return queue.list({ status: 'pending' }).map((r) => r.id);
   }
   const ids = (Array.isArray(args.ids) ? args.ids : []).map(String).filter((s) => s !== '');
-  if (ids.length === 0) {
-    const err = new Error('capture: --ids <id...> or --all is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
+  if (ids.length === 0) throw invalidArg('capture: --ids <id...> or --all is required');
   return ids;
-}
-
-/** 文本截断（人读表格用；不截 JSON 输出） */
-function clip(text, max = 48) {
-  const s = String(text ?? '');
-  return s.length > max ? `${s.slice(0, max)}…` : s;
 }

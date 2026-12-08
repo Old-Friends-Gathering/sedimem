@@ -12,8 +12,9 @@
 // 零运行时依赖：只 import node: 内置与同仓模块。
 
 import path from 'node:path';
-import { systemClock } from '../core/clock.js';
+import { clockMs, systemClock } from '../core/clock.js';
 import { newId } from '../core/ids.js';
+import { coded } from '../core/errors.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
 import { appendSegment, coveredSeqs, deleteSegment, staleSegmentIds, SEGMENT_LIMITS } from './ledger.js';
@@ -23,7 +24,6 @@ import { findAgyConversationById, readAgyConversation } from './transcript-agy.j
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
 const SUMMARY_EDGE_CHARS = 120;
-/** summary 头尾各取几条 turn（SPEC §4） */
 
 /** 规则抽取的句子切分（中英文句末 + 换行） */
 const SENTENCE_SPLIT_RE = /[。！？!?；;\n]+/;
@@ -74,30 +74,20 @@ const GOTCHA_RE = /(坑|注意|踩了|原来|必须)/;
 const PENDING_RE = /(TODO|待|还没)/i;
 const NEXT_STEP_RE = /(下一步|接着|然后)/;
 
-const DECISION_CUE_RE = /(决定|改为|改成|采用|不再|确定用|统一为|统一用)/;
-
 /** 决策句判据：句首下结论，或 cue 出现在句首 12 字内（主语很短）且整句 ≤80、无假设/反问语气 */
 function isDecisionSentence(s) {
   if (HEDGE_RE.test(s)) return false;
   if (DECISION_HEAD_RE.test(s)) return true;
-  const idx = s.search(DECISION_CUE_RE);
+  const idx = s.search(DECISION_RE);
   return idx >= 0 && idx <= 12 && s.length <= 80;
 }
 
 /** 文件路径：只收 src/ tests/ docs/ 下的仓库相对路径（SPEC §4） */
 const FILE_RE = /(?:src|tests|docs)\/[A-Za-z0-9_.@%+\-/]+/g;
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
-/** clock 的毫秒读数（兼容只实现 now() 的时钟端口） */
-function clockMs(clock) {
-  if (clock && typeof clock.nowMs === 'function') return clock.nowMs();
-  if (clock && typeof clock.now === 'function') return Date.parse(clock.now());
-  return Date.now();
+/** 转录根参数：显式传了非空字符串就用它，否则用该来源的默认根。 */
+function rootOr(root, fallback) {
+  return typeof root === 'string' && root !== '' ? root : fallback;
 }
 
 function textsOf(turns) {
@@ -317,10 +307,10 @@ function asStringArray(v) {
 
 /** LLM 模式抽取：失败/未就绪一律回落规则，段上 mode='rules' + fallbackReason（永不抛） */
 async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, source }) {
+  // extractRules 经 finalizeSegment 固定产出 mode:'rules'，这里只需补 fallbackReason
   const rules = () => extractRules({ turns, fromSeq, toSeq, policy, anchor, source });
   if (!llmPort) {
     const seg = rules();
-    seg.mode = 'rules';
     seg.fallbackReason = '未提供 llmPort';
     return seg;
   }
@@ -361,7 +351,6 @@ async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, 
     return finalizeSegment(raw, { mode: 'llm', policy, fromSeq, toSeq, anchor, source });
   } catch (e) {
     const seg = rules();
-    seg.mode = 'rules';
     seg.fallbackReason = `llm 回落: ${e?.code ?? e?.message ?? String(e)}`;
     return seg;
   }
@@ -444,7 +433,7 @@ export function extractSegment({
   turns, fromSeq, toSeq, mode = 'rules', llmPort, policy, anchor, source,
 } = {}) {
   if (!Number.isInteger(fromSeq) || !Number.isInteger(toSeq) || fromSeq < 0 || fromSeq >= toSeq) {
-    throw err('E_INVALID_ARG', `extractSegment: 需要 0 <= fromSeq < toSeq，收到 [${fromSeq}, ${toSeq})`);
+    throw coded('E_INVALID_ARG', `extractSegment: 需要 0 <= fromSeq < toSeq，收到 [${fromSeq}, ${toSeq})`);
   }
   if (mode === 'llm') {
     return extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, source });
@@ -504,50 +493,36 @@ export async function captureTask({
   sourceKind = 'dsh', codexSessionsRoot, codexFile, claudeProjectsRoot, claudeFile,
   agyConversationsRoot, agyFile,
 } = {}) {
-  if (typeof memoHome !== 'string' || memoHome === '') {
-    throw err('E_INVALID_ARG', 'captureTask: memoHome 必填');
-  }
-  if (typeof taskId !== 'string' || taskId === '') {
-    throw err('E_INVALID_ARG', 'captureTask: taskId 必填');
-  }
-  if (typeof cwd !== 'string' || cwd === '') {
-    throw err('E_INVALID_ARG', 'captureTask: cwd 必填');
+  for (const [name, v] of [['memoHome', memoHome], ['taskId', taskId], ['cwd', cwd]]) {
+    if (typeof v !== 'string' || v === '') throw coded('E_INVALID_ARG', `captureTask: ${name} 必填`);
   }
 
   // 1) 读转录（失败抛 E_TRANSCRIPT_UNAVAILABLE；此时零写入 = fail-closed）
   let tx;
   if (sourceKind === 'codex') {
-    const root = typeof codexSessionsRoot === 'string' && codexSessionsRoot !== ''
-      ? codexSessionsRoot
-      : path.join(process.env.HOME ?? '', '.codex', 'sessions');
+    const root = rootOr(codexSessionsRoot, path.join(process.env.HOME ?? '', '.codex', 'sessions'));
     tx = readCodexSession({ sessionsRoot: root, file: codexFile, sessionId });
   } else if (sourceKind === 'claude') {
-    const root = typeof claudeProjectsRoot === 'string' && claudeProjectsRoot !== ''
-      ? claudeProjectsRoot
-      : path.join(claudeConfigRoot(), 'projects'); // B8：<CLAUDE_CONFIG_DIR ?? ~/.claude>/projects
+    const root = rootOr(claudeProjectsRoot, path.join(claudeConfigRoot(), 'projects')); // B8：<CLAUDE_CONFIG_DIR ?? ~/.claude>/projects
     tx = readClaudeSession({ projectsRoot: root, file: claudeFile, sessionId, cwd });
   } else if (sourceKind === 'agy') {
     let agyPath = agyFile;
     let agyById = false;
     if (!agyPath && sessionId) {
       agyById = true;
-      const root = typeof agyConversationsRoot === 'string' && agyConversationsRoot !== ''
-        ? agyConversationsRoot
-        : path.join(process.env.HOME ?? '', '.gemini', 'antigravity-cli', 'conversations');
+      const root = rootOr(agyConversationsRoot, path.join(process.env.HOME ?? '', '.gemini', 'antigravity-cli', 'conversations'));
       agyPath = findAgyConversationById(root, String(sessionId));
     }
     if (!agyPath) {
       // 只给了 sessionId 而会话库不存在 → 转录不可用（E_TRANSCRIPT_UNAVAILABLE）；
       // 连 sessionId 都没有才是参数缺失（E_INVALID_ARG）。B7 前两者曾误分类。
       throw agyById
-        ? err('E_TRANSCRIPT_UNAVAILABLE', `captureTask: sourceKind=agy 按 sessionId(${String(sessionId)}) 在 agyConversationsRoot 下未找到会话库`)
-        : err('E_INVALID_ARG', 'captureTask: sourceKind=agy 需要 agyFile 或 sessionId（经 agyConversationsRoot 解析）');
+        ? coded('E_TRANSCRIPT_UNAVAILABLE', `captureTask: sourceKind=agy 按 sessionId(${String(sessionId)}) 在 agyConversationsRoot 下未找到会话库`)
+        : coded('E_INVALID_ARG', 'captureTask: sourceKind=agy 需要 agyFile 或 sessionId（经 agyConversationsRoot 解析）');
     }
     tx = readAgyConversation({ file: agyPath });
   } else {
-    const root = typeof sessionsRoot === 'string' && sessionsRoot !== ''
-      ? sessionsRoot
-      : path.join(process.env.HOME ?? '', '.dsh', 'sessions');
+    const root = rootOr(sessionsRoot, path.join(process.env.HOME ?? '', '.dsh', 'sessions'));
     tx = readDshTranscript({ sessionsRoot: root, cwd, sessionId });
   }
 
@@ -607,17 +582,15 @@ export async function captureTask({
       if (firstTurn && typeof firstTurn.uuid === 'string' && firstTurn.uuid !== '') anchor.fromUuid = firstTurn.uuid;
       if (lastTurn && typeof lastTurn.uuid === 'string' && lastTurn.uuid !== '') anchor.toUuid = lastTurn.uuid;
     }
-    const source = sourceKind === 'codex'
-      ? { kind: 'codex', path: tx.file, sessionId: tx.sessionId, events: tx.events }
-      : sourceKind === 'claude'
-        ? { kind: 'claude', path: tx.file, sessionId: tx.sessionId, events: tx.events }
-        : sourceKind === 'agy'
-          ? {
-            kind: 'agy', path: tx.file, sessionId: tx.sessionId, events: tx.events,
-            skippedSteps: tx.skippedSteps, badPayloads: tx.badPayloads,
-            incompleteSteps: tx.incompleteSteps, unknownTypes: tx.unknownTypes,
-          }
-          : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
+    const source = sourceKind === 'agy'
+      ? {
+        kind: 'agy', path: tx.file, sessionId: tx.sessionId, events: tx.events,
+        skippedSteps: tx.skippedSteps, badPayloads: tx.badPayloads,
+        incompleteSteps: tx.incompleteSteps, unknownTypes: tx.unknownTypes,
+      }
+      : sourceKind === 'codex' || sourceKind === 'claude'
+        ? { kind: sourceKind, path: tx.file, sessionId: tx.sessionId, events: tx.events }
+        : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
     let extracted = extractSegment({
       turns: plan.turns,
       fromSeq: plan.fromSeq,

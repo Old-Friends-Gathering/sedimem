@@ -4,7 +4,8 @@
  */
 import process from 'node:process';
 import path from 'node:path';
-import { UsageError, resolveMemoHome, serviceOpts, loadService, printJson, parseNumber } from './shared.js';
+import { UsageError, withService, resolveMemoHome, printJson, parseNumber } from './shared.js';
+import { coded } from '../../core/errors.js';
 
 /** memo serve：只读 Web 服务（W3）。SIGINT/SIGTERM 优雅关闭 exit 0；EADDRINUSE 清晰报错 exit 1。 */
 export async function cmdServe(opts) {
@@ -69,8 +70,7 @@ export async function cmdMigrate(positional, opts, USAGE) {
 
 export async function cmdConflicts(positional, opts, asJson) {
   const { listConflicts, resolveConflicts } = await import('../../views/conflicts.js');
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     if (positional[0] === 'resolve') {
       const r = await resolveConflicts({
         service,
@@ -99,9 +99,7 @@ export async function cmdConflicts(positional, opts, asJson) {
       if (r.slots.length > 0) process.stdout.write('  用 memo conflicts resolve --slot <key> --winner <id> 裁决\n');
     }
     return 0;
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdBackfillVectors(opts, asJson) {
@@ -156,11 +154,7 @@ export async function llmCli(service, { action = 'status', json = false } = {}) 
     return { ok: true, ...status };
   }
 
-  if (action !== 'test') {
-    const err = new Error(`memo llm: 未知子命令 ${action}（支持 status / test）`);
-    err.code = 'E_USAGE';
-    throw err;
-  }
+  if (action !== 'test') throw coded('E_USAGE', `memo llm: 未知子命令 ${action}（支持 status / test）`);
 
   if (!port?.ready) {
     const msg = `LLM 未就绪：${status.reason}。把 key 写入 ~/.config/sedimem/llm-key（0600）`
@@ -200,8 +194,7 @@ export async function cmdVerifyDelete(opts, asJson) {
   if (agent === undefined && session === undefined && contentHash === undefined) {
     throw new UsageError('memo verify-delete 需要 --source-agent、--source-session 或 --content-hash 之一');
   }
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const out = await service.verifyDelete({ agent, session, contentHash });
     if (asJson) printJson(out);
     else if (out.ok) {
@@ -213,9 +206,7 @@ export async function cmdVerifyDelete(opts, asJson) {
       }
     }
     return out.ok ? 0 : 1;
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 /** B2：`memo trust promote <id> --to T0|T1 --reason "..." [--drop-taint a,b]` */
@@ -230,8 +221,7 @@ export async function cmdTrust(positional, opts, asJson) {
   const dropTaint = typeof opts['drop-taint'] === 'string'
     ? opts['drop-taint'].split(',').map((x) => x.trim()).filter(Boolean)
     : [];
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     const out = await service.promoteTrust({
       id, to: String(opts.to), reason: String(opts.reason), dropTaint,
     });
@@ -241,9 +231,7 @@ export async function cmdTrust(positional, opts, asJson) {
     if (asJson) printJson(result);
     else process.stdout.write(`${id}: ${out.from} → ${out.to}（taint −${out.taintRemoved}）\n`);
     return 0;
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 /**

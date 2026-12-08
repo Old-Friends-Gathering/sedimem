@@ -6,6 +6,7 @@
 // 价格读 policy.llm?.price（inPerM/outPerM，元/百万字符粗估），缺省 0.8 / 2.8。
 
 import { systemClock } from '../core/clock.js';
+import { coded } from '../core/errors.js';
 import { normalizeCheckpoint, writeCheckpoint } from './checkpoint.js';
 import { compactTranscript } from './transcript.js';
 
@@ -75,32 +76,34 @@ function fallbackIntent(turns) {
 /** 路径正则：抽文件路径（带扩展名，含目录斜杠，排除纯词） */
 const FILE_RE = /(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z][\w]{0,9}|[\w-]+\.(?:js|ts|jsx|tsx|mjs|cjs|json|md|py|go|rs|java|yaml|yml|html|css|sh|toml)\b/g;
 
-function fallbackFiles(turns) {
-  const seen = new Set();
-  const files = [];
-  for (const t of turns) {
-    for (const m of t.text.matchAll(FILE_RE)) {
-      const f = m[0];
-      if (!seen.has(f)) { seen.add(f); files.push(f); }
-    }
-    if (files.length >= 20) break;
-  }
-  return files;
-}
-
 /** 抽「TODO / 接下来 / 下一步」句子作 nextSteps */
 const NEXT_RE = /(?:TODO[:：]|接下来[:：,，]?|下一步[:：,，]?)([^。\n]{1,160})/g;
 
-function fallbackNextSteps(turns) {
-  const steps = [];
+/**
+ * 逐 turn 用 re 抽条目、按序收集，某 turn 凑满 limit 即停。
+ * pick 从 match 取值；files 去重（dedupe=true），nextSteps 保留重复（dedupe=false，两处语义不同）。
+ */
+function collectMatches(turns, re, limit, pick, dedupe) {
+  const seen = new Set();
+  const out = [];
   for (const t of turns) {
-    for (const m of t.text.matchAll(NEXT_RE)) {
-      const s = m[1].trim();
-      if (s !== '') steps.push(s);
+    for (const m of t.text.matchAll(re)) {
+      const v = pick(m);
+      if (v === '' || (dedupe && seen.has(v))) continue;
+      if (dedupe) seen.add(v);
+      out.push(v);
     }
-    if (steps.length >= 10) break;
+    if (out.length >= limit) break;
   }
-  return steps;
+  return out;
+}
+
+function fallbackFiles(turns) {
+  return collectMatches(turns, FILE_RE, 20, (m) => m[0], true);
+}
+
+function fallbackNextSteps(turns) {
+  return collectMatches(turns, NEXT_RE, 10, (m) => m[1].trim(), false);
 }
 
 /** 确定性 8 段：intent/files/nextSteps 有规则，其余诚实留空（不编造） */
@@ -132,17 +135,13 @@ export async function autoCheckpoint({
   service, transcriptPath, turns, llmPort,
   price, clock = systemClock,
 }) {
-  if (!service) {
-    const e = new Error('autoCheckpoint: service is required');
-    e.code = 'E_INVALID_ARG';
-    throw e;
-  }
+  if (!service) throw coded('E_INVALID_ARG', 'autoCheckpoint: service is required');
   // turns 来源：显式传入优先；否则读 transcriptPath（plain text 或 jsonl 都逐行当记录试）
   let src = Array.isArray(turns) ? turns : null;
   let fileRaw = '';
   if (!src) {
     if (!transcriptPath || typeof transcriptPath !== 'string') {
-      throw Object.assign(new Error('autoCheckpoint: 需要 turns 或 transcriptPath'), { code: 'E_INVALID_ARG' });
+      throw coded('E_INVALID_ARG', 'autoCheckpoint: 需要 turns 或 transcriptPath');
     }
     const { readFileSync } = await import('node:fs');
     try {

@@ -85,6 +85,19 @@ function hasTitle(rec) {
   return typeof rec?.title === 'string' && rec.title.trim() !== '';
 }
 
+// title 补丁行 + 审计事件一次落盘（retitle / retitle_apply 两条回填路径共用，仅 op 不同）；
+// 失败由调用方逐条记 failed 后 continue（绝不整批失败）。
+async function appendTitlePatch(svc, patched, op) {
+  await svc.store.appendImmediate(patched);
+  await svc.store.appendEventImmediate({
+    ts: nowIso(svc.clock),
+    op,
+    scope: svc.scope,
+    id: patched.id,
+    detail: { title: patched.title },
+  });
+}
+
 /**
  * 回填缺 title 的记录（dryRun 默认 false；limit=0 表示不限制）。
  *
@@ -118,7 +131,7 @@ export async function retitleRecords(svc, { dryRun = false, limit = 0 } = {}) {
   const planned = [];
   for (const rec of latest.values()) {
     if (hasTitle(rec)) continue; // 已有标题：不动
-    if (String(rec.subject ?? '').trim() === '') continue; // 没素材，写空标题是无意义变更
+    // subject 为空 / 去日期 slug 后为空时 deriveTitle 返回空串，同一条件在下一行统一兜住
     const title = deriveTitle(rec);
     if (title === '') continue;
     planned.push({ rec, title });
@@ -153,14 +166,7 @@ export async function retitleRecords(svc, { dryRun = false, limit = 0 } = {}) {
           continue;
         }
         try {
-          await svc.store.appendImmediate(patched);
-          await svc.store.appendEventImmediate({
-            ts: nowIso(svc.clock),
-            op: 'retitle',
-            scope: svc.scope,
-            id: patched.id,
-            detail: { title },
-          });
+          await appendTitlePatch(svc, patched, 'retitle');
         } catch (e) {
           failed.push({ id: current.id, error: e.message });
           continue;
@@ -247,14 +253,7 @@ export async function applyTitles(svc, list, { dryRun = false } = {}) {
           continue;
         }
         try {
-          await svc.store.appendImmediate(patched);
-          await svc.store.appendEventImmediate({
-            ts: nowIso(svc.clock),
-            op: 'retitle_apply',
-            scope: svc.scope,
-            id: patched.id,
-            detail: { title: p.title },
-          });
+          await appendTitlePatch(svc, patched, 'retitle_apply');
         } catch (e) {
           failed.push({ id: p.id, error: e.message });
           continue;

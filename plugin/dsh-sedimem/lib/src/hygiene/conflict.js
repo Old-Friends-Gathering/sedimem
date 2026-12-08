@@ -3,6 +3,7 @@
 
 import { normalizeText, tokenize, containment, charBigrams } from '../core/text.js';
 import { parseComparable } from '../core/time.js';
+import { coded, invalidArg } from '../core/errors.js';
 
 // W2 单点化：文本相似度实现搬至 core/text.js（charBigrams/signatureSimilarity
 // 经 re-export 保持既有导入路径），时间可比较解析搬至 core/time.js。
@@ -76,14 +77,10 @@ export function decideConflict(next, prev, _ctx = {}) {
  */
 export function monotonicDecay(ageMs, halfLifeMs) {
   if (!Number.isFinite(halfLifeMs) || halfLifeMs <= 0) {
-    const err = new Error(`monotonicDecay: halfLifeMs must be a positive finite number, got ${halfLifeMs}`);
-    err.code = 'E_INVALID_HALF_LIFE';
-    throw err;
+    throw coded('E_INVALID_HALF_LIFE', `monotonicDecay: halfLifeMs must be a positive finite number, got ${halfLifeMs}`);
   }
   if (!Number.isFinite(ageMs)) {
-    const err = new Error(`monotonicDecay: ageMs must be finite, got ${ageMs}`);
-    err.code = 'E_INVALID_AGE';
-    throw err;
+    throw coded('E_INVALID_AGE', `monotonicDecay: ageMs must be finite, got ${ageMs}`);
   }
   const age = ageMs < 0 ? 0 : ageMs;
   const v = 0.5 ** (age / halfLifeMs);
@@ -142,19 +139,13 @@ export function dedupeSlotKey(r) {
  */
 export function clusterNearDuplicates(records, { threshold = 0.45, diceThreshold = 0.15 } = {}) {
   if (!Array.isArray(records)) {
-    const err = new Error('clusterNearDuplicates: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('clusterNearDuplicates: records must be an array');
   }
   if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
-    const err = new Error(`clusterNearDuplicates: threshold must be in (0,1], got ${threshold}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`clusterNearDuplicates: threshold must be in (0,1], got ${threshold}`);
   }
   if (typeof diceThreshold !== 'number' || !Number.isFinite(diceThreshold) || diceThreshold <= 0 || diceThreshold > 1) {
-    const err = new Error(`clusterNearDuplicates: diceThreshold must be in (0,1], got ${diceThreshold}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`clusterNearDuplicates: diceThreshold must be in (0,1], got ${diceThreshold}`);
   }
 
   // 预分词/预切 2-gram 一次，映射为紧凑 int id（typed array 计数用）

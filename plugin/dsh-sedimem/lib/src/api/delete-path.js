@@ -12,12 +12,30 @@ import { createRequire } from 'node:module';
 import { withPatch, validateRecord } from '../core/record.js';
 import { withLock } from '../storage/lock.js';
 import { invalidArg } from '../core/errors.js';
+// 段账本逐行 JSON 的唯一解析实现（坏行跳过；与 verifyDelete 的账本扫描同一口径）
+import { parseJsonl } from '../core/jsonl.js';
 import {
   scopeKeyOf, briefFileName, scopeFromItemsFileName, itemsFileName,
 } from '../config/paths.js';
 
 const TOMBSTONE_TAG = 'source-deleted';
 const require = createRequire(import.meta.url);
+
+// readdir；目录缺失按空集处理（items/index/brief/sessions 四处扫描共用同一 ENOENT 口径），opts 原样透传。
+async function readdirSafe(dir, opts) {
+  try {
+    return await fsp.readdir(dir, opts);
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+}
+
+/** 段 source 是否命中删除选择器（agent/kind 命中 agent，session/sessionId 命中 session）。 */
+function sourceMatches(sel, src) {
+  return (sel.agent !== undefined && (src.agent === sel.agent || src.kind === sel.agent))
+    || (sel.session !== undefined && (src.session === sel.session || src.sessionId === sel.session));
+}
 
 /** 加载 node:sqlite（可选；索引后端为 sqlite 时必然可用）。 */
 function loadSqlite() {
@@ -66,13 +84,7 @@ function sqliteResidue(file, ids) {
 
 /** 列出 memoHome 下所有真实分库（items/*.jsonl → scope）。 */
 async function listScopes(memoHome) {
-  let names = [];
-  try {
-    names = await fsp.readdir(path.join(memoHome, 'items'));
-  } catch (e) {
-    if (e.code === 'ENOENT') return [];
-    throw e;
-  }
+  const names = await readdirSafe(path.join(memoHome, 'items'));
   return names
     .filter((name) => name.endsWith('.jsonl'))
     .map((name) => scopeFromItemsFileName(name))
@@ -89,17 +101,13 @@ async function latestByScope(svc, scope) {
 
 function selectorsOf({ agent, session, contentHash } = {}) {
   const sel = {};
-  if (agent !== undefined) {
-    if (typeof agent !== 'string' || agent.trim() === '') throw invalidArg('delete: --source-agent must be a non-empty string');
-    sel.agent = agent.trim();
-  }
-  if (session !== undefined) {
-    if (typeof session !== 'string' || session.trim() === '') throw invalidArg('delete: --source-session must be a non-empty string');
-    sel.session = session.trim();
-  }
-  if (contentHash !== undefined) {
-    if (typeof contentHash !== 'string' || contentHash.trim() === '') throw invalidArg('delete: --content-hash must be a non-empty string');
-    sel.contentHash = contentHash.trim();
+  // 三个选择器同一校验形状：给了就必须是非空字符串（trim 后取值）；
+  // 消息文案是 CLI 契约，逐字保持；键序 agent → session → contentHash 决定响应体键序，不得变。
+  for (const [field, flag] of [['agent', '--source-agent'], ['session', '--source-session'], ['contentHash', '--content-hash']]) {
+    const v = { agent, session, contentHash }[field];
+    if (v === undefined) continue;
+    if (typeof v !== 'string' || v.trim() === '') throw invalidArg(`delete: ${flag} must be a non-empty string`);
+    sel[field] = v.trim();
   }
   if (Object.keys(sel).length === 0) {
     throw invalidArg('delete: at least one of --source-agent / --source-session / --content-hash is required');
@@ -116,13 +124,7 @@ function matches(r, sel) {
 
 /** 任务账本目录（sessions/<taskId>/）与 meta（sessions/<taskId>.json）。 */
 async function taskLedgerDirs(memoHome) {
-  let names = [];
-  try {
-    names = await fsp.readdir(path.join(memoHome, 'sessions'), { withFileTypes: true });
-  } catch (e) {
-    if (e.code === 'ENOENT') return [];
-    throw e;
-  }
+  const names = await readdirSafe(path.join(memoHome, 'sessions'), { withFileTypes: true });
   return names.filter((d) => d.isDirectory()).map((d) => d.name);
 }
 
@@ -137,31 +139,17 @@ async function matchLedgers(memoHome, sel, { taskIds = [] } = {}) {
   let scanned = 0;
   for (const id of await taskLedgerDirs(memoHome)) {
     const file = path.join(memoHome, 'sessions', id, 'segments.jsonl');
-    let raw = '';
-    try {
-      raw = await fsp.readFile(file, 'utf8');
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e;
-    }
+    // ENOENT 按空内容处理（scanned 仍计数，与原 try/catch 口径一致）；其它读取错误照常上抛
+    const raw = (await readIfExists(file))?.toString('utf8') ?? '';
     scanned++;
     let hit = wanted.has(id);
     if (!hit) {
-      for (const line of raw.split('\n')) {
-        if (line.trim() === '') continue;
-        let seg;
-        try {
-          seg = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (sel.agent !== undefined && (seg?.source?.agent === sel.agent || seg?.source?.kind === sel.agent)) {
+      // 逐行解析（坏行跳过），source 命中选择器即视为该来源的账本
+      for (const seg of parseJsonl(raw).records) {
+        if (sourceMatches(sel, seg?.source ?? {})) {
           hit = true;
+          break;
         }
-        if (sel.session !== undefined
-          && (seg?.source?.session === sel.session || seg?.source?.sessionId === sel.session)) {
-          hit = true;
-        }
-        if (hit) break;
       }
     }
     if (hit) ids.push(id);
@@ -185,13 +173,10 @@ async function removeDerivedIndex(memoHome, scope) {
   const base = path.join(memoHome, 'index', `${scopeKeyOf(scope)}.sqlite`);
   const vec = path.join(memoHome, 'index', `${scopeKeyOf(scope)}.vectors.jsonl`);
   const removed = [];
+  // rm force:true 时 ENOENT 不抛（Node 语义，removeLedgers/removeBrief 同口径），无需捕获
   for (const file of [base, `${base}-wal`, `${base}-shm`, vec, `${vec}.bak`]) {
-    try {
-      await fsp.rm(file, { force: true });
-      removed.push(file);
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e;
-    }
+    await fsp.rm(file, { force: true });
+    removed.push(file);
   }
   return removed;
 }
@@ -199,13 +184,8 @@ async function removeDerivedIndex(memoHome, scope) {
 /** 删除 brief 文件（不重写成空文件：陈旧 brief 会继续泄露已删内容）。 */
 async function removeBrief(memoHome, scope) {
   const file = path.join(memoHome, 'brief', briefFileName(scope));
-  try {
-    await fsp.rm(file, { force: true });
-    return [file];
-  } catch (e) {
-    if (e.code === 'ENOENT') return [];
-    throw e;
-  }
+  await fsp.rm(file, { force: true }); // force:true 下 ENOENT 不抛
+  return [file];
 }
 
 /**
@@ -379,12 +359,7 @@ export async function verifyDelete(svc, { agent, session, contentHash } = {}) {
   }
 
   // 索引/向量：按 id 和 contentHash 在字节里找（sqlite/vectors 都存 id）。
-  let indexNames = [];
-  try {
-    indexNames = await fsp.readdir(path.join(memoHome, 'index'));
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
-  }
+  const indexNames = await readdirSafe(path.join(memoHome, 'index'));
   for (const name of indexNames) {
     // sqlite 的 -wal / -shm 是活库日志，DELETE 的旧帧会停留到 checkpoint；不按字节判残留。
     if (name.endsWith('.sqlite') || name.endsWith('.sqlite-wal') || name.endsWith('.sqlite-shm')) continue;
@@ -415,12 +390,7 @@ export async function verifyDelete(svc, { agent, session, contentHash } = {}) {
   }
 
   // brief：按正文/标题 substring 找（brief 不含 id）。
-  let briefNames = [];
-  try {
-    briefNames = await fsp.readdir(path.join(memoHome, 'brief'));
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
-  }
+  const briefNames = await readdirSafe(path.join(memoHome, 'brief'));
   for (const name of briefNames) {
     const buf = await readIfExists(path.join(memoHome, 'brief', name));
     if (!buf) continue;
@@ -445,8 +415,9 @@ export async function verifyDelete(svc, { agent, session, contentHash } = {}) {
         continue;
       }
       const src = seg?.source ?? {};
-      if ((sel.agent !== undefined && (src.agent === sel.agent || src.kind === sel.agent))
-        || (sel.session !== undefined && (src.session === sel.session || src.sessionId === sel.session))
+      // sourceMatches 只覆盖 agent/kind/session/sessionId 四个字段；targetSessions 的两类
+      // 目录名/来源命中与正文残留检查是 verifyDelete 独有的口径，不能并进来。
+      if (sourceMatches(sel, src)
         || (id !== undefined && targetSessions.has(id))
         || (typeof src.session === 'string' && targetSessions.has(src.session))
         || (typeof src.sessionId === 'string' && targetSessions.has(src.sessionId))) {

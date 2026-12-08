@@ -5,15 +5,7 @@
 // 调用方（hybrid 检索）负责降级为纯词法并打 degraded 标记，绝不静默假装有语义。
 // 维度一致性：首次调用记住 dim，后续批次维度漂移 → E_EMBED_DIM_MISMATCH（拒绝混合维度写入）。
 
-/**
- * @param {string} msg
- * @param {string} code
- */
-function embedErr(msg, code) {
-  const err = new Error(msg);
-  err.code = code;
-  return err;
-}
+import { coded } from '../core/errors.js';
 
 /**
  * 创建 EmbedderPort。策略全部来自 opts（不读 policy.json）。
@@ -29,10 +21,7 @@ export function createEmbedder({ policy, memoHome } = {}) {
   const kind = cfg.kind ?? 'none';
   if (kind === 'none') return nullEmbedder();
   if (kind !== 'http') {
-    throw embedErr(
-      `createEmbedder: unknown search.embedder.kind ${JSON.stringify(kind)} (expected 'none' | 'http')`,
-      'E_INVALID_ARG',
-    );
+    throw coded('E_INVALID_ARG', `createEmbedder: unknown search.embedder.kind ${JSON.stringify(kind)} (expected 'none' | 'http')`);
   }
   return httpEmbedder(cfg);
 }
@@ -44,7 +33,7 @@ function nullEmbedder() {
     dim: 0,
     ready: false,
     async embed() {
-      throw embedErr('embedder unavailable: search.embedder.kind is "none"', 'E_EMBED_UNAVAILABLE');
+      throw coded('E_EMBED_UNAVAILABLE', 'embedder unavailable: search.embedder.kind is "none"');
     },
     async close() {},
   };
@@ -66,13 +55,13 @@ function validatedEndpoint(raw) {
   try {
     parsed = new URL(String(raw));
   } catch {
-    throw embedErr(`createEmbedder: search.embedder.url is not a valid URL: ${JSON.stringify(raw)}`, 'E_INVALID_ARG');
+    throw coded('E_INVALID_ARG', `createEmbedder: search.embedder.url is not a valid URL: ${JSON.stringify(raw)}`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw embedErr(`createEmbedder: search.embedder.url must be http(s), got ${parsed.protocol}`, 'E_INVALID_ARG');
+    throw coded('E_INVALID_ARG', `createEmbedder: search.embedder.url must be http(s), got ${parsed.protocol}`);
   }
   if (parsed.hostname === '') {
-    throw embedErr('createEmbedder: search.embedder.url must include a host', 'E_INVALID_ARG');
+    throw coded('E_INVALID_ARG', 'createEmbedder: search.embedder.url must include a host');
   }
   return parsed.toString();
 }
@@ -82,10 +71,7 @@ function httpEmbedder(cfg) {
   const model = cfg.model ?? '';
   const timeoutMs = Number(cfg.timeoutMs ?? 3000);
   if (!url || !model) {
-    throw embedErr(
-      'createEmbedder: search.embedder.kind="http" requires url and model',
-      'E_INVALID_ARG',
-    );
+    throw coded('E_INVALID_ARG', 'createEmbedder: search.embedder.kind="http" requires url and model');
   }
   /** @type {number|null} 首次成功调用后锁定，防止混维度写入向量库 */
   let dim = null;
@@ -142,10 +128,7 @@ function httpEmbedder(cfg) {
         }
         if (dim === null) dim = v.length;
         else if (v.length !== dim) {
-          throw embedErr(
-            `embedder dim mismatch: expected ${dim}, got ${v.length} at item ${row?.index ?? i}`,
-            'E_EMBED_DIM_MISMATCH',
-          );
+          throw coded('E_EMBED_DIM_MISMATCH', `embedder dim mismatch: expected ${dim}, got ${v.length} at item ${row?.index ?? i}`);
         }
         out[typeof row.index === 'number' ? row.index : i] = v;
       });
@@ -160,7 +143,7 @@ function httpEmbedder(cfg) {
 }
 
 function unavailable(msg, cause) {
-  const err = embedErr(msg, 'E_EMBED_UNAVAILABLE');
+  const err = coded('E_EMBED_UNAVAILABLE', msg);
   if (cause) err.cause = cause;
   return err;
 }

@@ -5,8 +5,18 @@
 import { validateRecord } from '../core/record.js';
 // 错误工厂从 service.js 反向引用：三处工厂是唯一权威（错误文本被测试断言），
 // ESM 函数声明在实例化期即初始化，循环 import 在运行期取值是安全的。
-import { invalid } from '../core/errors.js';
+import { coded, invalid } from '../core/errors.js';
 import { enqueueDerive } from '../llm/outbox.js';
+
+// 内存 fold 的唯一实现（refreshIncremental / commit 共用）：_records 覆盖最新快照、_versions 追加
+// 版本链、索引按 live/tombstone 同步增删。reload 不走这里（它先 fold 全量再一次性 index.build）。
+function foldRecord(svc, r) {
+  svc._records.set(r.id, r);
+  if (!svc._versions.has(r.id)) svc._versions.set(r.id, []);
+  svc._versions.get(r.id).push(r);
+  if (r.status === 'tombstoned') svc.index.remove(r.id);
+  else svc.index.add(r);
+}
 
 /** 初始化：全量重载一次真相层（原 _init 方法体） */
 export async function init(svc) {
@@ -91,22 +101,14 @@ export async function refreshIncremental(svc) {
         && prev.contentHash === r.contentHash && prev.hits === r.hits) {
       continue;
     }
-    svc._records.set(r.id, r);
-    if (!svc._versions.has(r.id)) svc._versions.set(r.id, []);
-    svc._versions.get(r.id).push(r);
-    if (r.status === 'tombstoned') svc.index.remove(r.id);
-    else svc.index.add(r);
+    foldRecord(svc, r);
   }
   return records;
 }
 
 /** 开门检查（原 _ensureOpen）：closed 即抛；真相层损坏除 doctor 外 fail-loud */
 export function ensureOpen(svc) {
-  if (svc._closed) {
-    const err = new Error('MemoryService: already closed');
-    err.code = 'E_INVALID_RECORD';
-    throw err;
-  }
+  if (svc._closed) throw coded('E_INVALID_RECORD', 'MemoryService: already closed');
   // 真相层损坏（任务 A）：doctor 之外的操作照旧 fail-loud（错误信息含 file:line）
   if (svc._loadError && !svc._inDoctor) throw svc._loadError;
 }
@@ -126,17 +128,11 @@ export async function commit(svc, record, op = 'write', detail = {}) {
   // （repo:strata 时代写入、文件却被迁移到 repo:sedimem），若沿用旧 scope 落盘，
   // forget/supersede 会把状态写回旧文件 → 表现成「删除/取代没生效」，而且不报错。
   if (record.scope !== svc.scope) {
-    const err = new Error(`commit: record ${record.id} 的 scope=${record.scope} 与实例 ${svc.scope} 不一致（拒绝跨库写入）`);
-    err.code = 'E_SCOPE_MISMATCH';
-    throw err;
+    throw coded('E_SCOPE_MISMATCH', `commit: record ${record.id} 的 scope=${record.scope} 与实例 ${svc.scope} 不一致（拒绝跨库写入）`);
   }
   if (svc._inScopeLock) await svc.store.appendImmediate(record);
   else await svc.store.append(record);
-  svc._records.set(record.id, record);
-  if (!svc._versions.has(record.id)) svc._versions.set(record.id, []);
-  svc._versions.get(record.id).push(record);
-  if (record.status === 'tombstoned') svc.index.remove(record.id);
-  else svc.index.add(record);
+  foldRecord(svc, record);
   await event(svc, op, record.id, detail);
   // v1.0 W3：真相层落盘成功后只**入队**（裁决 84：写入路径绝不同步调 LLM）。
   // 入队失败不影响写入（派生层是可选投影，失败可由 rebuild 重建）。

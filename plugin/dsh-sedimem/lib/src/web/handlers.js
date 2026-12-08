@@ -1,15 +1,17 @@
 // web/handlers.js — 只读 HTTP 端点路由与分发（契约：docs/08-web-ui.md §4.2 + docs/02 §3.9 裁决 30–34）
 // 端点实现已拆分到 web/api/*（read / search / hygiene / today），本文件保留：
 // ROUTES 注册表、handleApi 分发与错误映射（E_INVALID_ARG → 400、E_CORRUPT_JSONL → 500 带 file/line）、
-// ENDPOINTS 导出、parseCorruptLocation，并 re-export 原公开接口（makeLabel / dayWindow / readMetrics）。
+// parseCorruptLocation，以及 8 路写端点名单 WRITE_PATHS（POST 分流进写通道）。
 
-import { makeLabel, dayWindow, readMetrics } from './api/shared.js';
 import { apiSummary, apiBrief, apiRecords, apiGraph, apiTimeline } from './api/read.js';
 import { apiSearch } from './api/search.js';
 import { apiHygiene, apiConflicts } from './api/hygiene.js';
 import { apiToday } from './api/today.js';
 import { apiTaskBrief, apiTaskContext, apiTaskSegments } from './api/task-ledger.js';
 import { handleWriteApi, readJsonBody, apiTasks } from './api/write.js';
+
+// 公开接口 re-export（tests/unit/label.test.js 等仍从这里取 makeLabel / readMetrics）。
+export { makeLabel, dayWindow, readMetrics } from './api/shared.js';
 
 /** 写端点（W7 + I52 + v1.2 A2）：POST /api/write|supersede|forget|tasks/rename|tasks/remove|
  *  tasks/capture|tasks/archive|records/tombstone，走 handleWriteApi 门禁（只读 403 / Origin 校验） */
@@ -90,8 +92,3 @@ export async function handleApi(service, url, req, opts = {}) {
     return { status: 500, body: { ok: false, code, message } };
   }
 }
-
-export const ENDPOINTS = [...ROUTES.keys()];
-
-// 公开接口 re-export（原 handlers.js 曾导出 makeLabel / dayWindow / readMetrics）
-export { makeLabel, dayWindow, readMetrics };

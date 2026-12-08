@@ -24,24 +24,12 @@
 // （首条带 uuid 记录的 uuid，整份无 uuid 取首行 sha256），供后续任务在宿主 compact / rewind
 // 改写转录后重新计数。
 
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { parseJsonl } from './transcript.js';
-
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
-function safeDirs(p) {
-  try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return []; }
-}
-function safeDirFiles(p) {
-  try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isFile()).map((d) => d.name); } catch { return []; }
-}
+import { coded } from '../core/errors.js';
+import { parseJsonl, safeDirs, safeDirFiles } from './transcript.js';
 
 /**
  * Claude Code 配置根目录（B8）：CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，再 NFC 规范化。
@@ -167,7 +155,7 @@ function claudeUserPieceText(piece) {
  */
 export function cwdToClaudeSlug(cwd) {
   if (typeof cwd !== 'string' || cwd === '') {
-    throw err('E_INVALID_ARG', 'cwdToClaudeSlug: cwd 必须是非空字符串');
+    throw coded('E_INVALID_ARG', 'cwdToClaudeSlug: cwd 必须是非空字符串');
   }
   // 逐字符替换、不折叠（`a//b` → `a--b`）；与 DSH slug 的 `+` 折叠写法刻意不同
   return cwd.normalize('NFC').replace(/[^A-Za-z0-9]/g, '-');
@@ -294,7 +282,7 @@ function claudeFirstRecordCwd(file) {
  * projectsRoot 缺省 <claudeConfigRoot()>/projects。没有候选返回 null。
  */
 export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2, now = Date.now() } = {}) {
-  if (!cwd) throw err('E_INVALID_ARG', 'findLatestClaudeTranscript: cwd 必填');
+  if (!cwd) throw coded('E_INVALID_ARG', 'findLatestClaudeTranscript: cwd 必填');
   const root = typeof projectsRoot === 'string' && projectsRoot !== ''
     ? projectsRoot
     : path.join(claudeConfigRoot(), 'projects');
@@ -383,7 +371,7 @@ export function readClaudeSession({ projectsRoot, file, sessionId, cwd } = {}) {
     target = findClaudeTranscriptById(root, sessionId);
     if (!target) {
       // B8：显式 sessionId 找不到 → fail-closed，绝不退「同 cwd 最新」（会把别的会话灌进账本）
-      throw err('E_TRANSCRIPT_UNAVAILABLE', `Claude Code 转录不存在（sessionId=${sessionId}，projectsRoot=${root}）`);
+      throw coded('E_TRANSCRIPT_UNAVAILABLE', `Claude Code 转录不存在（sessionId=${sessionId}，projectsRoot=${root}）`);
     }
   }
   if (!target && cwd) {
@@ -392,11 +380,11 @@ export function readClaudeSession({ projectsRoot, file, sessionId, cwd } = {}) {
   if (!target) {
     // 有 file/sessionId/cwd 之一才谈得上「文件不存在」；三个定位手段都没有是调用方传参错误
     if (!file && !sessionId && !cwd) {
-      throw err('E_INVALID_ARG', 'readClaudeSession: 需要 file/sessionId/cwd 之一');
+      throw coded('E_INVALID_ARG', 'readClaudeSession: 需要 file/sessionId/cwd 之一');
     }
-    throw err('E_TRANSCRIPT_UNAVAILABLE', `Claude Code 转录不存在（projectsRoot=${root}）`);
+    throw coded('E_TRANSCRIPT_UNAVAILABLE', `Claude Code 转录不存在（projectsRoot=${root}）`);
   }
-  if (!existsSync(target)) throw err('E_TRANSCRIPT_UNAVAILABLE', `Claude Code 转录不存在: ${target}`);
+  if (!existsSync(target)) throw coded('E_TRANSCRIPT_UNAVAILABLE', `Claude Code 转录不存在: ${target}`);
   const raw = readFileSync(target, 'utf8');
   const { records, badLines } = parseJsonl(raw);
   const turns = [];

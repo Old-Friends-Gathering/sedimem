@@ -178,7 +178,7 @@ export class MemoryService {
   async supersede(args) { return writePath.supersedeRecord(this, args); }
   async forget(args) { return writePath.forgetRecord(this, args); }
   async enforceQuota(opts) { return writePath.enforceQuota(this, opts); }
-  async _enforceQuota() { return writePath.enforceQuotaPrivate(this); }
+  async _enforceQuota() { return writePath.enforceQuota(this); }
   // B3：按来源删除（墓碑 + 清派生 + 删任务账本）与删除验证
   async deleteBySource(opts) { return deletePath.deleteBySource(this, opts); }
   async verifyDelete(opts) { return deletePath.verifyDelete(this, opts); }
@@ -291,5 +291,3 @@ export class MemoryService {
   // —— close（实现见 lifecycle）——
   async close() { return lifecycle.close(this); }
 }
-
-export { POLICY as _policy };

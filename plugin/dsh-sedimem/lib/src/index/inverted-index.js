@@ -2,6 +2,7 @@
 // search: BM25(k1=1.2, b=0.75)，filter 由调用方传入，score>0 才返回，score 降序取 limit。
 
 import { tokenize } from '../core/hash.js';
+import { invalid } from '../core/errors.js';
 
 const K1 = 1.2;
 const B = 0.75;
@@ -32,9 +33,7 @@ export class InvertedIndex {
 
   add(record) {
     if (!record || typeof record.id !== 'string') {
-      const err = new Error('InvertedIndex.add: record with string id required');
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid('InvertedIndex.add: record with string id required');
     }
     if (this._docs.has(record.id)) this.remove(record.id);
     const terms = this._docTerms(record);

@@ -18,6 +18,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
+import { coded } from '../core/errors.js';
 import { readSegments, readIndex } from './ledger.js';
 
 /** SPEC §5 默认预算（字符） */
@@ -30,13 +31,11 @@ export const DEFAULT_MAX_CHARS = 4000;
 const SUMMARY_SEGMENTS = 3;
 const SUMMARY_CHARS_PER_SEGMENT = 400;
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
-/** 注入时钟优先；未注入时退回系统时间（SPEC §5：asOf 默认 new Date().toISOString()） */
+/**
+ * 注入时钟优先；未注入时退回系统时间（SPEC §5：asOf 默认 new Date().toISOString()）。
+ * 注意不能换成 core/time.js 的 nowIso：那边优先 clock.nowMs()、不看 clock.now()，
+ * 对只实现 now() 的注入时钟（本模块契约）会退到墙钟，行为不同。
+ */
 function nowIso(clock) {
   if (clock && typeof clock.now === 'function') return clock.now();
   return new Date().toISOString();
@@ -44,10 +43,10 @@ function nowIso(clock) {
 
 function assertTaskArgs(memoHome, taskId) {
   if (typeof memoHome !== 'string' || memoHome === '') {
-    throw err('E_INVALID_ARG', `briefJson: memoHome 必须是非空字符串，收到 ${JSON.stringify(memoHome)}`);
+    throw coded('E_INVALID_ARG', `briefJson: memoHome 必须是非空字符串，收到 ${JSON.stringify(memoHome)}`);
   }
   if (typeof taskId !== 'string' || taskId === '') {
-    throw err('E_INVALID_ARG', `briefJson: taskId 必须是非空字符串，收到 ${JSON.stringify(taskId)}`);
+    throw coded('E_INVALID_ARG', `briefJson: taskId 必须是非空字符串，收到 ${JSON.stringify(taskId)}`);
   }
 }
 
@@ -91,12 +90,14 @@ function compareSegments(a, b) {
 }
 
 /**
- * 从段集合按字段抽条目（保持段顺序、条目顺序），按 text 去重（同一结论在多个段重复只留最早一条）。
+ * 从段集合按字段抽条目（保持段顺序、条目顺序），按内容去重（同一结论/文件在多个段重复只留最早一条）。
  * @param {object[]} segments 已按 SPEC 排序的「可用段」
- * @param {string} field 'decisions' | 'gotchas' | 'nextSteps'
- * @returns {Array<{text: string, segmentId: string, fromSeq: number}>}
+ * @param {string} field 'decisions' | 'gotchas' | 'nextSteps' | 'files'
+ * @param {string} key 输出条目的内容键名（文本条目 'text'，文件条目 'file'）
+ * @param {boolean} withSeq 是否带 fromSeq（文本条目带；references 不带——SPEC §5 形状）
+ * @returns {Array<{text?: string, file?: string, segmentId: string, fromSeq?: number}>}
  */
-function collectTexts(segments, field) {
+function collectEntries(segments, field, key, withSeq) {
   const out = [];
   const seen = new Set();
   for (const seg of segments) {
@@ -106,38 +107,12 @@ function collectTexts(segments, field) {
       const text = typeof raw === 'string' ? raw.trim() : '';
       if (text === '' || seen.has(text)) continue;
       seen.add(text);
-      out.push({ text, segmentId: seg.id, fromSeq: seg.fromSeq });
+      out.push(withSeq
+        ? { [key]: text, segmentId: seg.id, fromSeq: seg.fromSeq }
+        : { [key]: text, segmentId: seg.id });
     }
   }
   return out;
-}
-
-/**
- * references：段 files[] 摊平，按文件路径去重（保留最早出现段的 segmentId），保持段/文件原顺序。
- * @returns {Array<{file: string, segmentId: string}>}
- */
-function collectReferences(segments) {
-  const out = [];
-  const seen = new Set();
-  for (const seg of segments) {
-    const files = seg.files;
-    if (!Array.isArray(files)) continue;
-    for (const raw of files) {
-      const file = typeof raw === 'string' ? raw.trim() : '';
-      if (file === '' || seen.has(file)) continue;
-      seen.add(file);
-      out.push({ file, segmentId: seg.id });
-    }
-  }
-  return out;
-}
-
-/** 条目计价：文本/文件路径的 UTF-16 长度（与 String#length 一致，跨平台确定） */
-function costOfText(item) {
-  return item.text.length;
-}
-function costOfRef(item) {
-  return item.file.length;
 }
 
 /**
@@ -165,13 +140,13 @@ function costOfRef(item) {
 export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS, clock } = {}) {
   assertTaskArgs(memoHome, taskId);
   if (!Number.isFinite(maxChars) || maxChars < 0) {
-    throw err('E_INVALID_ARG', `briefJson: maxChars 必须是非负有限数，收到 ${JSON.stringify(maxChars)}`);
+    throw coded('E_INVALID_ARG', `briefJson: maxChars 必须是非负有限数，收到 ${JSON.stringify(maxChars)}`);
   }
   const limit = Math.floor(maxChars);
   const generatedAt = nowIso(clock);
   const asOfIso = asOf === undefined ? generatedAt : asOf;
   if (typeof asOfIso !== 'string' || !Number.isFinite(Date.parse(asOfIso))) {
-    throw err('E_INVALID_ARG', `briefJson: asOf 必须是可解析的 ISO 时间字符串，收到 ${JSON.stringify(asOfIso)}`);
+    throw coded('E_INVALID_ARG', `briefJson: asOf 必须是可解析的 ISO 时间字符串，收到 ${JSON.stringify(asOfIso)}`);
   }
   const asOfMs = Date.parse(asOfIso);
 
@@ -188,7 +163,7 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
   const index = readIndex({ memoHome, taskId });
   const indexCount = Array.isArray(index?.segments) ? index.segments.length : 0;
   if (segments.length === 0 && indexCount > 0) {
-    throw err('E_LEDGER_CORRUPT',
+    throw coded('E_LEDGER_CORRUPT',
       `briefJson: index.json 记录 ${indexCount} 段，但 segments.jsonl 读到 0 段（段文件缺失或损坏，index 无法恢复内容）`);
   }
 
@@ -214,24 +189,25 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
   usable.sort(compareSegments);
 
   // ---- 内容段（排序/去重确定）----
-  const decisionItems = collectTexts(usable, 'decisions');
-  const gotchaItems = collectTexts(usable, 'gotchas');
-  const nextStepItems = collectTexts(usable, 'nextSteps');
-  const referenceItems = collectReferences(usable);
+  const decisionItems = collectEntries(usable, 'decisions', 'text', true);
+  const gotchaItems = collectEntries(usable, 'gotchas', 'text', true);
+  const nextStepItems = collectEntries(usable, 'nextSteps', 'text', true);
+  const referenceItems = collectEntries(usable, 'files', 'file', false);
 
   // ---- 预算：decisions → gotchas → nextSteps → references（SPEC §5）----
   // 每段内部按顺序装填；某条装不下就截断该段尾部（不再尝试后面的条目），记一条 budget 排除。
+  // 计价取条目内容键的 UTF-16 长度（与 String#length 一致，跨平台确定）。
   const excluded = [];
   if (quarantined > 0) excluded.push({ kind: 'segment', reason: 'quarantined', count: quarantined });
   if (future > 0) excluded.push({ kind: 'segment', reason: 'future', count: future });
 
   let usedChars = 0;
   let truncated = false;
-  const take = (items, cost, kind) => {
+  const take = (items, key) => {
     const kept = [];
     let i = 0;
     for (; i < items.length; i++) {
-      const c = cost(items[i]);
+      const c = items[i][key].length;
       if (usedChars + c <= limit) {
         kept.push(items[i]);
         usedChars += c;
@@ -245,10 +221,10 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
     }
     return kept;
   };
-  const decisions = take(decisionItems, costOfText, 'decisions');
-  const gotchas = take(gotchaItems, costOfText, 'gotchas');
-  const nextSteps = take(nextStepItems, costOfText, 'nextSteps');
-  const references = take(referenceItems, costOfRef, 'references');
+  const decisions = take(decisionItems, 'text');
+  const gotchas = take(gotchaItems, 'text');
+  const nextSteps = take(nextStepItems, 'text');
+  const references = take(referenceItems, 'file');
 
   // ---- summary：最近 N 段段摘要（段 summary 是段自己 ≤400 字的「这段在做什么/结论」）----
   const summaryParts = [];
@@ -291,7 +267,7 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
  */
 export function renderBriefText(brief) {
   if (!brief || typeof brief !== 'object') {
-    throw err('E_INVALID_ARG', 'renderBriefText: brief 必须是 briefJson 的返回对象');
+    throw coded('E_INVALID_ARG', 'renderBriefText: brief 必须是 briefJson 的返回对象');
   }
   const lines = [];
   lines.push(`任务 ${brief.task.id}${brief.task.title ? `：${brief.task.title}` : ''}（${brief.task.state}）`);

@@ -10,13 +10,17 @@
 
 import path from 'node:path';
 import fsp from 'node:fs/promises';
+import {
+  mkdirSync, statSync, renameSync, rmSync, writeFileSync, readFileSync,
+} from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
+import { invalid } from '../core/errors.js';
 
 const POLL_MS = 25;
 const HEARTBEAT_MS = 5000;
 
-function pidAlive(pid) {
+export function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -41,9 +45,7 @@ async function readOwner(lockPath) {
  */
 export async function withLock(memoHome, fn, { staleMs = 30000, timeoutMs = 15000, heartbeatMs = HEARTBEAT_MS } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error(`withLock: memoHome required, got ${JSON.stringify(memoHome)}`);
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid(`withLock: memoHome required, got ${JSON.stringify(memoHome)}`);
   }
   await fsp.mkdir(memoHome, { recursive: true, mode: MEMO_DIR_MODE });
   const lockPath = path.join(memoHome, '.lock');
@@ -91,5 +93,70 @@ export async function withLock(memoHome, fn, { staleMs = 30000, timeoutMs = 1500
   } finally {
     clearInterval(heartbeat);
     try { await fsp.rm(lockPath, { recursive: true, force: true }); } catch { /* 尽力删除 */ }
+  }
+}
+
+// ── 同步数据锁（capture 队列专用）────────────────────────────────────────────
+// capture/queue.js 与 capture/quarantine.js 原本各持一份逐行相同的同步锁实现，收敛于此。
+// 与上方异步 withLock 的差异都是刻意的，勿混同：
+// - 同步 API 没有 await：拿不到锁忙等自旋（队列写入毫秒级），deadline 5s、陈旧判据 10s（异步版 30s）；
+// - 不写心跳（异步 withLock 的 pidAlive 检查已防「慢持有者」被误接管）；
+// - mkdir 不设 mode（异步版 0700/0600；锁目录短暂存在，capture 历史上就不设，保持不变）；
+// - 锁目录与 owner.json 形状、陈旧接管规则（rename 到本进程专属墓碑再删）与异步版一致。
+
+/** owner.json 读取（损坏/缺失 → null，视作无主）。 */
+function readOwnerSync(ownerFile) {
+  try { return JSON.parse(readFileSync(ownerFile, 'utf8')); } catch { return null; }
+}
+
+/**
+ * 同步互斥锁：与异步 withLock 共用 `<memoHome>/.lock`，写同样的 owner.json。
+ * @param {string} memoHome
+ * @param {() => any} fn 持锁期间执行的同步函数
+ * @param {{ensureDirs?: string[], label?: string}} opts
+ *   ensureDirs：竞锁前按序 mkdirSync(recursive)（capture 两队列原实现都先建 inbox 与 memoHome）；
+ *   label：超时错误消息前缀（quarantine 与 capture queue 原文案不同，参数表达差异）。
+ */
+export function withLockSync(memoHome, fn, { ensureDirs = [], label = 'lock' } = {}) {
+  for (const dir of ensureDirs) mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(memoHome, '.lock');
+  const ownerFile = path.join(lockPath, 'owner.json');
+  const nonce = randomUUID();
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      mkdirSync(lockPath); // 原子排他：已存在则 EEXIST
+      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, nonce, at: Date.now() }));
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let st = null;
+      try { st = statSync(lockPath); } catch { st = null; /* 刚被释放，重试 */ }
+      const owner = readOwnerSync(ownerFile);
+      const stale = st && Date.now() - st.mtimeMs > 10000 && (!owner || !pidAlive(owner.pid));
+      if (stale) {
+        // 先 rename 到本进程专属的墓碑，再删；不会误删另一个进程刚创建的新锁。
+        const grave = `${lockPath}.stale-${process.pid}-${nonce.slice(0, 8)}`;
+        try { renameSync(lockPath, grave); rmSync(grave, { recursive: true, force: true }); } catch { /* 被抢，重试 */ }
+        continue;
+      }
+      if (Date.now() > deadline) {
+        const err = new Error(`${label}: 取锁超时（${lockPath}）`);
+        err.code = 'E_LOCK_TIMEOUT';
+        throw err;
+      }
+      // 忙等 2–4ms：同步 API 没有 await 可用，队列写入是毫秒级操作
+      const until = Date.now() + 2 + Math.random() * 2;
+      while (Date.now() < until) { /* spin */ }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    // 只删自己持有的锁：避免接管后把下一个持有者的锁删掉。
+    try {
+      const owner = readOwnerSync(ownerFile);
+      if (owner?.nonce === nonce) rmSync(lockPath, { recursive: true, force: true });
+    } catch { /* 已被剥夺 */ }
   }
 }

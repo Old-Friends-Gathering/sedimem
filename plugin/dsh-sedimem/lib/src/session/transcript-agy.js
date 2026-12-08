@@ -1,9 +1,9 @@
 // session/transcript-agy.js — Antigravity CLI 会话转录（agy / Gemini，v1.4.4，B4 自 transcript.js 拆出，B9 对齐真实布局）
 //
-// 【实验性支持】以下格式事实逆向自单机 agy 1.5.23 的一个含对话会话（样本有限）；本机 agy 已自动
-// 升级到 1.5.25，新版本写入的会话未经真实库验证。格式一旦变化（字段迁移 / 步类型扩充），本读取器
-// 按 fail-loud 抛 E_AGY_FORMAT_UNSUPPORTED，绝不静默解出空文本——因此 Antigravity 的会话捕获
-// 属实验性支持，稳定之前不要依赖它的捕获结果。
+// 【实测口径】以下格式事实最初逆向自单机 agy 1.5.23 的一个含对话会话（样本有限）；B14 已在 agy 1.5.25
+// （macOS，print 模式）端到端实测：1.5.25 写入的会话库可读，挂车捕获与收官捕获走通（交互式长会话
+// 未测）。格式一旦变化（字段迁移 / 步类型扩充），本读取器按 fail-loud 抛 E_AGY_FORMAT_UNSUPPORTED，
+// 绝不静默解出空文本。
 //
 // 布局（agy 1.5.23）：每个会话是 SQLite 库 ~/.gemini/antigravity-cli/conversations/<uuid>.db，
 // 对话正文在 steps.step_payload（protobuf）；元数据在 conversation_summaries.db。
@@ -26,18 +26,14 @@
 // 打开方式：node:sqlite 只读连接（22.13 起免 flag）。真实库以 WAL 模式运行；只读连接会在 agy
 // 目录留下 -wal / -shm 文件（属正常现象，SQLite 会话结束后由宿主清理）。
 
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
-const require = createRequire(import.meta.url);
+import { coded } from '../core/errors.js';
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
+const require = createRequire(import.meta.url);
 
 /** 惰性加载 node:sqlite（缺失时返回 null；Node 22 会打印 ExperimentalWarning，属正常）。 */
 function loadSqliteMod() {
@@ -57,9 +53,8 @@ const AGY_STEP_SOURCE_SYSTEM = 5;
 const AGY_SOURCE_ENUM_MAX = 5;
 
 function agyErr(msg) {
-  const e = new Error(`E_AGY_FORMAT_UNSUPPORTED: ${msg}`);
-  e.code = 'E_AGY_FORMAT_UNSUPPORTED';
-  return e;
+  // 错误文本自带错误码前缀（历史契约：message 以 E_AGY_FORMAT_UNSUPPORTED 开头）
+  return coded('E_AGY_FORMAT_UNSUPPORTED', `E_AGY_FORMAT_UNSUPPORTED: ${msg}`);
 }
 
 /** 枚举越界（m5a）：格式漂移的一种，与「单条载荷解不开」（计 badPayloads）不同——
@@ -249,7 +244,7 @@ export function agyStepToTurn({ stepType, payload, idx, status } = {}) {
 function openAgyDbReadOnly(file) {
   const DatabaseSync = loadSqliteMod()?.DatabaseSync;
   if (typeof DatabaseSync !== 'function') {
-    return { db: null, error: err('E_NO_SQLITE', '当前 Node 版本的 node:sqlite 不可用（需 Node >= 22.13，免 flag）') };
+    return { db: null, error: coded('E_NO_SQLITE', '当前 Node 版本的 node:sqlite 不可用（需 Node >= 22.13，免 flag）') };
   }
   try {
     return { db: new DatabaseSync(file, { readOnly: true }), error: null };
@@ -258,12 +253,31 @@ function openAgyDbReadOnly(file) {
   }
 }
 
+/**
+ * 会话库的「内容字节数」：steps.step_payload 的长度之和（B14）。给自动捕获的守卫链当增长量
+ * 用——会话库是 WAL 模式，按「主库 + WAL」文件大小计会在 checkpoint（宿主进程退出 / WAL 超过
+ * 自动阈值）时回落，增长量变成负数、下一次捕获被推迟；内容字节数只增不减。
+ * 库打不开 / 没有 steps 表 → null，调用方退回文件大小。
+ */
+export function agyContentBytes(file) {
+  const { db } = openAgyDbReadOnly(file);
+  if (!db) return null;
+  try {
+    const row = db.prepare('SELECT SUM(length(step_payload)) AS n FROM steps').get();
+    return Number.isFinite(row?.n) ? row.n : null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
 /** 只读打开 + 基础可用性探针。打不开（含非 SQLite 文件——node:sqlite 打开是惰性的，
  * 首条查询才报「file is not a database」）→ 抛 E_TRANSCRIPT_UNAVAILABLE，底层错误挂 .cause。 */
 function openAgyDbOrThrow(file) {
   const { db, error } = openAgyDbReadOnly(file);
   if (!db) {
-    const unavailable = err('E_TRANSCRIPT_UNAVAILABLE',
+    const unavailable = coded('E_TRANSCRIPT_UNAVAILABLE',
       `agy 会话库无法只读打开（node:sqlite 需 Node >= 22.13；WAL 库的只读连接要求目录可写或已有 -shm；`
       + `只读连接会在同目录留下 -wal/-shm）: ${file}`);
     unavailable.cause = error;
@@ -273,7 +287,7 @@ function openAgyDbOrThrow(file) {
     db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
   } catch (e) {
     try { db.close(); } catch { /* 已失效的连接关闭失败忽略 */ }
-    const unavailable = err('E_TRANSCRIPT_UNAVAILABLE',
+    const unavailable = coded('E_TRANSCRIPT_UNAVAILABLE',
       `agy 会话库不是可用的 SQLite 库（可能不是库文件 / WAL 目录不可写 / 文件损坏）: ${file}`);
     unavailable.cause = e;
     throw unavailable;
@@ -297,8 +311,8 @@ function openAgyDbOrThrow(file) {
  *   全步未被识别、已知正文步零正文、status 或来源枚举取值越界）
  */
 export function readAgyConversation({ file } = {}) {
-  if (typeof file !== 'string' || file === '') throw err('E_INVALID_ARG', 'readAgyConversation: file 必填');
-  if (!existsSync(file)) throw err('E_TRANSCRIPT_UNAVAILABLE', `agy 会话库不存在: ${file}`);
+  if (typeof file !== 'string' || file === '') throw coded('E_INVALID_ARG', 'readAgyConversation: file 必填');
+  if (!existsSync(file)) throw coded('E_TRANSCRIPT_UNAVAILABLE', `agy 会话库不存在: ${file}`);
   const db = openAgyDbOrThrow(file);
   let turns = [], events = 0, badPayloads = 0, incompleteSteps = 0, systemSteps = 0, knownBodySteps = 0;
   const skippedSteps = {};
@@ -404,7 +418,25 @@ function agyTimeToMs(v) {
  * 的次序不能反——解码会把 URI 里的空格误当分隔符。
  * 命中条件（B9）：decoded === want、raw === wantEnc、或各自加 '/' 前缀（子路径）——
  * 宿主把 # 等保留字符编成 %23，decodeURI 不会还原它们，所以编码形态也要比对一次。
+ * decoded 与 want 另做一次 realpath 等价比对（B14，见 agyPathHits）。
  */
+/**
+ * 解码后的 URI 是否就是 want 或它的子路径（两者都是 file:// URI）。B14（agy 1.5.25 端到端
+ * 实测）：字面不等时两边各去掉 file:// 再做一次 realpath 比对——agy 记的 workspace 是启动时的
+ * $PWD 形态，MCP server 的 process.cwd() 是内核规范形态；macOS 上从 /tmp/… 启动时两者是
+ * `/tmp/x` 与 `/private/tmp/x`，同一目录却字面不等，只按字面比对时 cwd 兜底永远找不到会话。
+ * realpath 失败（目录已删 / 无权限 / 不是本地路径）的一侧保持原样。
+ */
+function agyPathHits(decodedUri, wantUri) {
+  if (decodedUri === wantUri || decodedUri.startsWith(`${wantUri}/`)) return true;
+  if (!decodedUri.startsWith('file://') || !wantUri.startsWith('file://')) return false;
+  let a = decodedUri.slice('file://'.length);
+  let b = wantUri.slice('file://'.length);
+  try { a = realpathSync(a); } catch { /* 保持原样 */ }
+  try { b = realpathSync(b); } catch { /* 保持原样 */ }
+  return a === b || a.startsWith(`${b}/`);
+}
+
 function agyUrisMatch(raw, want) {
   const s = String(raw ?? '');
   if (s === '') return false;
@@ -428,7 +460,7 @@ function agyUrisMatch(raw, want) {
     if (typeof u !== 'string') return false;
     let decoded = u;
     try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
-    return decoded === wantRaw || decoded.startsWith(`${wantRaw}/`) || matchesEncoded(u);
+    return agyPathHits(decoded, wantRaw) || matchesEncoded(u);
   });
 }
 
@@ -442,7 +474,7 @@ function agyUrisMatch(raw, want) {
  */
 export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, lookbackDays = 2, now = Date.now() } = {}) {
   if (!conversationsRoot || !summariesDb || !cwd) {
-    throw err('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
+    throw coded('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
   }
   if (!existsSync(summariesDb)) return null;
   const opened = openAgyDbReadOnly(summariesDb);
@@ -472,15 +504,13 @@ export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd,
     scored.push({ t, f: path.join(String(conversationsRoot), `${id}.db`) });
   }
   scored.sort((a, b) => b.t - a.t);
-  const usable = (c) => {
+  for (const c of scored) {
     try {
       const st = statSync(c.f);
-      return st.isFile() && st.size > 0;
-    } catch {
-      return false;
-    }
-  };
-  return scored.find(usable)?.f ?? null;
+      if (st.isFile() && st.size > 0) return c.f;
+    } catch { /* stat 失败按不可用，看下一个 */ }
+  }
+  return null;
 }
 
 /** agy 会话库根（~/.gemini/antigravity-cli/conversations）。 */

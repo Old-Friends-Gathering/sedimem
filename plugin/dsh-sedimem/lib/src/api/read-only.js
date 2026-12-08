@@ -7,6 +7,8 @@ import path from 'node:path';
 
 import { SUSPICIOUS_MASK as MASK } from './mask.js';
 import { effectiveTrust, effectiveTaint } from '../core/trust.js';
+// 事件流逐行解析的唯一实现（坏行跳过并计入 badLines；scanned 口径见 queryEvents）
+import { parseJsonl } from '../core/jsonl.js';
 
 /**
  * 只读事件查询。读 $MEMO_HOME/events.jsonl（每行 {ts,op,scope,id,detail}），
@@ -26,24 +28,16 @@ export async function queryEvents(service, { since, until, ops, limit = 200 } = 
     throw e;
   }
   const opSet = Array.isArray(ops) && ops.length > 0 ? new Set(ops.filter((o) => typeof o === 'string')) : null;
-  const hits = [];
-  let scanned = 0;
-  for (const line of raw.split('\n')) {
-    if (line.trim() === '') continue;
-    scanned++;
-    let ev;
-    try {
-      ev = JSON.parse(line);
-    } catch {
-      continue; // 坏行跳过但已计入 scanned
-    }
-    if (!ev || typeof ev !== 'object' || typeof ev.ts !== 'string') continue;
-    if (ev.scope !== service.scope) continue;
-    if (since !== undefined && !(ev.ts >= since)) continue;
-    if (until !== undefined && !(ev.ts < until)) continue;
-    if (opSet && !opSet.has(ev.op)) continue;
-    hits.push(ev);
-  }
+  // parseJsonl 语义与原逐行循环逐字等价：空行跳过、坏行/非对象行跳过；
+  // scanned = 非空行总数 = records + badLines（坏行与非对象行都计入，不丢口径）。
+  const { records, badLines } = parseJsonl(raw);
+  const scanned = records.length + badLines;
+  const hits = records.filter((ev) =>
+    typeof ev.ts === 'string'
+    && ev.scope === service.scope
+    && (since === undefined || ev.ts >= since)
+    && (until === undefined || ev.ts < until)
+    && (!opSet || opSet.has(ev.op)));
   hits.sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0));
   const truncated = hits.length > limit;
   return { events: truncated ? hits.slice(0, limit) : hits, scanned, truncated };

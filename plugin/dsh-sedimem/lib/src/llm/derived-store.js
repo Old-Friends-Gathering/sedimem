@@ -11,6 +11,8 @@
 import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { scopeKeyOf } from '../config/paths.js';
+import { parseJsonl } from '../core/jsonl.js';
+import { invalidArg } from '../core/errors.js';
 
 /** deriveStatus 合法取值（契约） */
 export const DERIVE_STATUSES = new Set([
@@ -28,25 +30,8 @@ export function derivedFilePath(memoHome, scope) {
 }
 
 /**
- * 逐行解析 JSONL；坏行（半行 JSON / 空行）跳过不抛异常（崩溃残留不阻塞读取）。
- * @param {string} text
- * @returns {object[]}
- */
-function parseLines(text) {
-  const out = [];
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && typeof obj === 'object') out.push(obj);
-    } catch { /* 坏行：跳过 */ }
-  }
-  return out;
-}
-
-/**
- * 读原始行列表（loadDerived / rebuild 共用）。
+ * 读原始行列表（loadDerived / rebuild 共用）：容错读文件（ENOENT = 无派生），
+ * 逐行解析走 core/jsonl.js 的 parseJsonl（空行/坏行跳过，崩溃残留不阻塞读取——I46）。
  * @param {string} filePath
  * @returns {Promise<object[]>}
  */
@@ -58,7 +43,7 @@ async function readRows(filePath) {
     if (e.code !== 'ENOENT') throw e;
     return []; // 文件不存在 = 无派生
   }
-  return parseLines(text);
+  return parseJsonl(text).records;
 }
 
 /**
@@ -69,12 +54,10 @@ async function readRows(filePath) {
  */
 export async function loadDerived({ memoHome, scope } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error(`loadDerived: memoHome required, got ${JSON.stringify(memoHome)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`loadDerived: memoHome required, got ${JSON.stringify(memoHome)}`);
   }
   // 派生 sidecar 是纯投影：坏行（半行 JSON / 未来字段）只跳过，绝不让读端崩溃（I46）。
-  const rows = await readRowsTolerant(derivedFilePath(memoHome, scope));
+  const rows = await readRows(derivedFilePath(memoHome, scope));
   const latest = new Map();
   for (const row of rows) {
     if (typeof row.id !== 'string' || typeof row.validFrom !== 'string') continue;
@@ -96,16 +79,12 @@ export async function loadDerived({ memoHome, scope } = {}) {
  */
 export async function appendDerived({ memoHome, scope, record } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error(`appendDerived: memoHome required, got ${JSON.stringify(memoHome)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`appendDerived: memoHome required, got ${JSON.stringify(memoHome)}`);
   }
   if (!record || typeof record !== 'object'
     || typeof record.id !== 'string' || typeof record.validFrom !== 'string'
     || !DERIVE_STATUSES.has(record.deriveStatus)) {
-    const err = new Error('appendDerived: record 必须含 id/validFrom/deriveStatus(ok|failed|...)');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('appendDerived: record 必须含 id/validFrom/deriveStatus(ok|failed|...)');
   }
   const filePath = derivedFilePath(memoHome, scope);
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
@@ -121,9 +100,7 @@ export async function appendDerived({ memoHome, scope, record } = {}) {
  */
 export async function rebuildDerived({ memoHome, scope } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error(`rebuildDerived: memoHome required, got ${JSON.stringify(memoHome)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`rebuildDerived: memoHome required, got ${JSON.stringify(memoHome)}`);
   }
   const filePath = derivedFilePath(memoHome, scope);
   const rows = await readRows(filePath);
@@ -139,29 +116,4 @@ export async function rebuildDerived({ memoHome, scope } = {}) {
   await fsp.writeFile(tmpPath, body, 'utf8');
   await fsp.rename(tmpPath, filePath); // 同目录 rename：原子替换
   return { keys: latest.size };
-}
-
-/**
- * 容错读取：坏行跳过并计数（派生层损坏可由 rebuild 重建，不值得 fail-loud）。
- * @param {string} file 派生 sidecar 路径
- * @returns {Promise<object[]>}
- */
-async function readRowsTolerant(file) {
-  let text;
-  try {
-    text = await fsp.readFile(file, "utf8");
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return [];
-    throw err;
-  }
-  const out = [];
-  for (const line of text.split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      const row = JSON.parse(t);
-      if (row && typeof row === 'object') out.push(row);
-    } catch { /* 坏行跳过 */ }
-  }
-  return out;
 }

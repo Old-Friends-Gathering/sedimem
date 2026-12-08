@@ -3,6 +3,7 @@
 // 我们只提供模板校验、DSH 摘要解析和追加落盘三个动作。
 
 import { systemClock } from '../core/clock.js';
+import { coded } from '../core/errors.js';
 import { createRecord, withPatch } from '../core/record.js';
 import { withLock } from '../storage/lock.js';
 import { assertWritableKind, assertSessionOpen, isSessionScope } from './lifecycle.js';
@@ -20,12 +21,6 @@ export const ARRAY_SECTIONS = new Set(['concepts', 'files', 'errorsAndFixes', 'p
 export const CHECKPOINT_SECTION_MAX_CHARS = 2000;
 export const CHECKPOINT_TOTAL_MAX_CHARS = 8000;
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
 /**
  * 校验并归一化 checkpoint：8 段必须齐、类型必须对（数组型五段 / 字符串型三段），
  * 数组元素折成字符串。非法抛 E_INVALID_ARG。多余键丢弃（模板冻结）。
@@ -34,34 +29,24 @@ function err(code, msg) {
  */
 export function normalizeCheckpoint(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw err('E_INVALID_ARG', `normalizeCheckpoint: 需要 8 段对象，收到 ${typeof input}`);
+    throw coded('E_INVALID_ARG', `normalizeCheckpoint: 需要 8 段对象，收到 ${typeof input}`);
   }
   const out = {};
   const errors = [];
   for (const section of CHECKPOINT_SECTIONS) {
     const raw = input[section];
-    if (ARRAY_SECTIONS.has(section)) {
-      if (raw === undefined || raw === null) {
-        out[section] = [];
-      } else if (Array.isArray(raw)) {
-        out[section] = raw.map((x) => String(x));
-      } else {
-        out[section] = null;
-        errors.push(`${section}: 需要数组，收到 ${typeof raw}`);
-      }
+    const isArray = ARRAY_SECTIONS.has(section);
+    if (raw === undefined || raw === null) {
+      out[section] = isArray ? [] : '';
+    } else if (isArray ? Array.isArray(raw) : typeof raw === 'string') {
+      out[section] = isArray ? raw.map((x) => String(x)) : raw;
     } else {
-      if (raw === undefined || raw === null) {
-        out[section] = '';
-      } else if (typeof raw === 'string') {
-        out[section] = raw;
-      } else {
-        out[section] = null;
-        errors.push(`${section}: 需要字符串，收到 ${typeof raw}`);
-      }
+      out[section] = null;
+      errors.push(`${section}: 需要${isArray ? '数组' : '字符串'}，收到 ${typeof raw}`);
     }
   }
   if (errors.length > 0) {
-    throw err('E_INVALID_ARG', `normalizeCheckpoint: 段类型错误 — ${errors.join('; ')}`);
+    throw coded('E_INVALID_ARG', `normalizeCheckpoint: 段类型错误 — ${errors.join('; ')}`);
   }
   // 体积上限（对抗审核 B-01 checkpoint 面）：checkpoint 走 _commit 不经 write 门禁，
   // 超长 value 会绕过粒度契约无限落盘；这里在入口硬拦，报错指明是哪一段超了。
@@ -75,10 +60,10 @@ export function normalizeCheckpoint(input) {
     }
   }
   if (overs.length > 0) {
-    throw err('E_INVALID_ARG', `normalizeCheckpoint: 段超限 — ${overs.join('; ')}`);
+    throw coded('E_INVALID_ARG', `normalizeCheckpoint: 段超限 — ${overs.join('; ')}`);
   }
   if (total > CHECKPOINT_TOTAL_MAX_CHARS) {
-    throw err('E_INVALID_ARG',
+    throw coded('E_INVALID_ARG',
       `normalizeCheckpoint: 8 段合计 ${total} 字 > ${CHECKPOINT_TOTAL_MAX_CHARS}，请精简后再写`);
   }
   return out;
@@ -95,11 +80,11 @@ export function parseDshSummary(json) {
   let payload = json;
   if (typeof json === 'string') {
     try { payload = JSON.parse(json); } catch {
-      throw err('E_INVALID_ARG', 'parseDshSummary: 入参不是合法 JSON');
+      throw coded('E_INVALID_ARG', 'parseDshSummary: 入参不是合法 JSON');
     }
   }
   if (!payload || typeof payload !== 'object') {
-    throw err('E_INVALID_ARG', `parseDshSummary: 需要 compaction/summary payload 对象，收到 ${typeof payload}`);
+    throw coded('E_INVALID_ARG', `parseDshSummary: 需要 compaction/summary payload 对象，收到 ${typeof payload}`);
   }
   const blocks = Array.isArray(payload.summary) ? payload.summary : [];
   // ContentBlock 里只有 text 块能进草稿；其余类型（tool_use 等）没有可读文本
@@ -128,14 +113,14 @@ export function parseDshSummary(json) {
  * @returns {Promise<{action: string, record: object, checkpoint: object}>}
  */
 export async function writeCheckpoint({ service, scope, checkpoint, compactionId, clock = systemClock }) {
-  if (!service) throw err('E_INVALID_ARG', 'writeCheckpoint: service is required');
+  if (!service) throw coded('E_INVALID_ARG', 'writeCheckpoint: service is required');
   const targetScope = scope ?? service.scope;
   if (!isSessionScope(targetScope)) {
-    throw err('E_INVALID_ARG',
+    throw coded('E_INVALID_ARG',
       `writeCheckpoint: 只能写进 session scope（session:<id>），收到 ${JSON.stringify(targetScope)}`);
   }
   if (targetScope !== service.scope) {
-    throw err('E_INVALID_ARG',
+    throw coded('E_INVALID_ARG',
       `writeCheckpoint: service.scope (${service.scope}) 与目标 scope (${targetScope}) 不一致，请开绑定该 scope 的服务`);
   }
   const normalized = normalizeCheckpoint(checkpoint);
