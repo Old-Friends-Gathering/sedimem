@@ -20,6 +20,7 @@ import path from 'node:path';
 
 import { defaultPolicy } from '../config/policy.js';
 import { systemClock } from '../core/clock.js';
+import { pidAlive } from '../storage/lock.js';
 import { cwdToSessionSlug, findCodexRolloutById, findLatestCodexRollout } from './transcript.js';
 import { readBoundSessionIds, rememberSession } from './ledger.js';
 import { claudeConfigRoot, findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
@@ -217,6 +218,32 @@ export function probeAgyConversation({ file } = {}) {
   }
 }
 
+/** 按宿主 kind 分发的三个小助手（codex / claude / agy 同构；dsh 走 probeTranscript 的 cwd slug 路径）。
+ * resolveSessionSource / scanHostCwdTranscript / maybeAutoCapture 三处共用同一套「找文件 → 探测 → 组装」。 */
+function probeHostTranscript(kind, { file, cwd, sessionsRoot, sessionId } = {}) {
+  if (kind === 'codex') return probeCodexTranscript({ file });
+  if (kind === 'claude') return probeClaudeTranscript({ file });
+  if (kind === 'agy') return probeAgyConversation({ file });
+  return probeTranscript({ cwd, sessionsRoot, sessionId });
+}
+
+function hostIdFromPath(kind, file) {
+  if (kind === 'codex') return codexIdFromPath(file);
+  if (kind === 'claude') return claudeSessionIdFromPath(file);
+  return agySessionIdFromPath(file);
+}
+
+function findLatestHostTranscript(kind, {
+  cwd, now, lookbackDays, codexRoot, claudeRoot, agyRoot, agySummariesDb,
+}) {
+  if (kind === 'codex') return findLatestCodexRollout({ sessionsRoot: codexRoot || codexSessionsRoot(), cwd, lookbackDays, now });
+  if (kind === 'claude') return findLatestClaudeTranscript({ projectsRoot: claudeRoot || claudeProjectsRoot(), cwd, lookbackDays, now });
+  return findLatestAgyConversation({
+    conversationsRoot: agyRoot || defaultAgyConversationsRoot(), summariesDb: agySummariesDb || defaultAgySummariesDb(),
+    cwd, lookbackDays, now,
+  });
+}
+
 /**
  * 解析一个绑定会话的来源：先 DSH，再 Codex、Claude Code，最后 Antigravity CLI。
  * 返回 {kind:'dsh'|'codex'|'claude'|'agy', file?} 或 null；不读全文，只做 stat/文件名/元数据库。
@@ -239,31 +266,16 @@ export function resolveSessionSource({
   if (cwd) {
     const dsh = probeTranscript({ cwd, sessionsRoot });
     if (dsh) return { kind: 'dsh', probe: dsh };
-    const codexFile = findLatestCodexRollout({ sessionsRoot: codexRoot || codexSessionsRoot(), cwd, lookbackDays, now });
-    if (codexFile) return { kind: 'codex', file: codexFile, probe: probeCodexTranscript({ file: codexFile }), sessionId: codexIdFromPath(codexFile) };
-    const claudeFile = findLatestClaudeTranscript({ projectsRoot: claudeRoot || claudeProjectsRoot(), cwd, lookbackDays, now });
-    if (claudeFile) {
-      return {
-        kind: 'claude',
-        file: claudeFile,
-        probe: probeClaudeTranscript({ file: claudeFile }),
-        sessionId: claudeSessionIdFromPath(claudeFile),
-      };
-    }
-    const agyFile = findLatestAgyConversation({
-      conversationsRoot: agyRoot || defaultAgyConversationsRoot(),
-      summariesDb: agySummariesDb || defaultAgySummariesDb(),
-      cwd,
-      lookbackDays,
-      now,
-    });
-    if (agyFile) {
-      return {
-        kind: 'agy',
-        file: agyFile,
-        probe: probeAgyConversation({ file: agyFile }),
-        sessionId: agySessionIdFromPath(agyFile),
-      };
+    for (const kind of ['codex', 'claude', 'agy']) {
+      const file = findLatestHostTranscript(kind, { cwd, now, lookbackDays, codexRoot, claudeRoot, agyRoot, agySummariesDb });
+      if (file) {
+        return {
+          kind,
+          file,
+          probe: probeHostTranscript(kind, { file }),
+          sessionId: hostIdFromPath(kind, file),
+        };
+      }
     }
   }
   return null;
@@ -351,25 +363,10 @@ function scanHostCwdTranscript(kind, {
   const minMtimeMs = now - max;
   const maxMtimeMs = now + CWD_FALLBACK_FUTURE_SLACK_MS;
   const fresh = (probe) => (probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= maxMtimeMs ? probe : null);
-  if (kind === 'codex') {
-    const file = findLatestCodexRollout({ sessionsRoot: codexRoot || codexSessionsRoot(), cwd, now });
-    const probe = fresh(probeCodexTranscript({ file }));
-    return probe ? { kind, probe, sessionId: codexIdFromPath(file), file } : null;
-  }
-  if (kind === 'claude') {
-    const file = findLatestClaudeTranscript({ projectsRoot: claudeRoot || claudeProjectsRoot(), cwd, now });
-    const probe = fresh(probeClaudeTranscript({ file }));
-    return probe ? { kind, probe, sessionId: claudeSessionIdFromPath(file), file } : null;
-  }
-  if (kind === 'agy') {
-    const file = findLatestAgyConversation({
-      conversationsRoot: agyRoot || defaultAgyConversationsRoot(),
-      summariesDb: agySummariesDb || defaultAgySummariesDb(),
-      cwd,
-      now,
-    });
-    const probe = fresh(probeAgyConversation({ file }));
-    return probe ? { kind, probe, sessionId: agySessionIdFromPath(file), file } : null;
+  if (kind === 'codex' || kind === 'claude' || kind === 'agy') {
+    const file = findLatestHostTranscript(kind, { cwd, now, codexRoot, claudeRoot, agyRoot, agySummariesDb });
+    const probe = fresh(probeHostTranscript(kind, { file }));
+    return probe ? { kind, probe, sessionId: hostIdFromPath(kind, file), file } : null;
   }
   // dsh：进程 cwd 折算 slug 目录下 mtime 最新的转录（绑定顺序 ③）。只在兜底链末位走到
   //（注册表里 dsh 没有 envMark，有 DSH_SESSION_ID 时已经拿到 sid）。
@@ -432,13 +429,7 @@ export async function maybeAutoCapture({
     }
     const kind = resolved?.kind ?? 'dsh';
     const resolvedFile = resolved?.file ?? (kind === 'claude' ? claudeFile : kind === 'agy' ? agyFile : codexFile);
-    const tx = probe ?? (kind === 'codex'
-      ? probeCodexTranscript({ file: resolvedFile })
-      : kind === 'claude'
-        ? probeClaudeTranscript({ file: resolvedFile })
-        : kind === 'agy'
-          ? probeAgyConversation({ file: resolvedFile })
-          : probeTranscript({ cwd, sessionsRoot, sessionId: sid }));
+    const tx = probe ?? probeHostTranscript(kind, { file: resolvedFile, cwd, sessionsRoot, sessionId: sid });
     const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx, state, force, requireLedger });
     if (!d.ok) return { ran: false, reason: d.reason, ...(d.waitMs !== undefined ? { waitMs: d.waitMs } : {}) };
     // B10：没有任何会话 id（显式参数 / 宿主 env / 绑定 id 都没有）而按 cwd 兜底解析到转录时，
@@ -619,14 +610,11 @@ export async function postToolAutoCapture({ state, toolName, args, meta, overrid
           agyRoot: overrides.agyRoot, agySummariesDb: overrides.agySummariesDb,
         });
         if (!found) return null;
+        // 已知宿主把找到的转录文件带回给 maybeAutoCapture（键名 = `<kind>File`：codexFile /
+        // claudeFile / agyFile）；dsh 无 file——读转录时按 cwd slug 再定位。
         return {
           sid: found.sessionId,
-          source: {
-            sourceKind: kind,
-            ...(kind === 'codex' ? { codexFile: found.file } : {}),
-            ...(kind === 'claude' ? { claudeFile: found.file } : {}),
-            ...(kind === 'agy' ? { agyFile: found.file } : {}),
-          },
+          source: kind === 'dsh' ? { sourceKind: kind } : { sourceKind: kind, [`${kind}File`]: found.file },
         };
       };
       const order = harness ? [harness.kind] : ['codex', 'claude', 'agy', 'dsh'];
@@ -662,16 +650,6 @@ export async function postToolAutoCapture({ state, toolName, args, meta, overrid
 // ===== 周期扫描（v1.4.1）：不依赖 memory_* 工具调用，后台按转录增长触发 =====
 
 const WATCHER_PID_NAME = 'autocapture-watch.pid';
-
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === 'EPERM';
-  }
-}
 
 /** 列出 open 任务 id（读登记文件；不看目录，避免把已删任务算进来）。 */
 export function listOpenTaskIds(memoHome) {

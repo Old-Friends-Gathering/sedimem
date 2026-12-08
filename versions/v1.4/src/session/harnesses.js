@@ -172,11 +172,8 @@ export function classifyAncestorLine(line) {
   if (typeof line !== 'string' || line.trim() === '') return 'other';
   const tokens = line.trim().split(/\s+/);
   if (WRAP_EXES.has(exeBase(tokens[0]))) return 'wrapper';
-  const exe = tokens[0] !== undefined && exeBase(tokens[0]) === 'node' ? exeBase(tokens[1]) : exeBase(tokens[0]);
-  for (const h of HARNESSES) {
-    if (Array.isArray(h.exeNames) && h.exeNames.includes(exe)) return 'host';
-  }
-  if (harnessMatchesProcess(harnessByKind('dsh'), line)) return 'host';
+  // 剩余判据（exe 名表 + DSH App/Helper 路径）与 harnessMatchesProcess 完全同一套，直接复用
+  if (HARNESSES.some((h) => harnessMatchesProcess(h, line))) return 'host';
   return 'other';
 }
 
@@ -252,11 +249,8 @@ function sessionEnvValue(h, e) {
 export function detectHarnessEnv(env = process.env, { ancestry } = {}) {
   const e = env && typeof env === 'object' ? env : {};
   const marked = HARNESSES.filter((h) => h.envMark && envValue(e, h.envMark) !== null);
-  const sessionHits = [];
-  for (const h of HARNESSES) {
-    if (sessionEnvValue(h, e) !== null) sessionHits.push(h);
-  }
-  const hitKinds = new Set([...marked.map((h) => h.kind), ...sessionHits.map((h) => h.kind)]);
+  const sessionHits = HARNESSES.filter((h) => sessionEnvValue(h, e) !== null);
+  const hitKinds = new Set([...marked, ...sessionHits].map((h) => h.kind));
   if (hitKinds.size === 0) return null;
   const hitList = HARNESSES.filter((h) => hitKinds.has(h.kind));
   const envOnly = () => (hitList.length === 1

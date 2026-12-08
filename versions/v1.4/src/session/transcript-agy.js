@@ -31,13 +31,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
-const require = createRequire(import.meta.url);
+import { coded } from '../core/errors.js';
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
+const require = createRequire(import.meta.url);
 
 /** 惰性加载 node:sqlite（缺失时返回 null；Node 22 会打印 ExperimentalWarning，属正常）。 */
 function loadSqliteMod() {
@@ -57,9 +53,8 @@ const AGY_STEP_SOURCE_SYSTEM = 5;
 const AGY_SOURCE_ENUM_MAX = 5;
 
 function agyErr(msg) {
-  const e = new Error(`E_AGY_FORMAT_UNSUPPORTED: ${msg}`);
-  e.code = 'E_AGY_FORMAT_UNSUPPORTED';
-  return e;
+  // 错误文本自带错误码前缀（历史契约：message 以 E_AGY_FORMAT_UNSUPPORTED 开头）
+  return coded('E_AGY_FORMAT_UNSUPPORTED', `E_AGY_FORMAT_UNSUPPORTED: ${msg}`);
 }
 
 /** 枚举越界（m5a）：格式漂移的一种，与「单条载荷解不开」（计 badPayloads）不同——
@@ -249,7 +244,7 @@ export function agyStepToTurn({ stepType, payload, idx, status } = {}) {
 function openAgyDbReadOnly(file) {
   const DatabaseSync = loadSqliteMod()?.DatabaseSync;
   if (typeof DatabaseSync !== 'function') {
-    return { db: null, error: err('E_NO_SQLITE', '当前 Node 版本的 node:sqlite 不可用（需 Node >= 22.13，免 flag）') };
+    return { db: null, error: coded('E_NO_SQLITE', '当前 Node 版本的 node:sqlite 不可用（需 Node >= 22.13，免 flag）') };
   }
   try {
     return { db: new DatabaseSync(file, { readOnly: true }), error: null };
@@ -263,7 +258,7 @@ function openAgyDbReadOnly(file) {
 function openAgyDbOrThrow(file) {
   const { db, error } = openAgyDbReadOnly(file);
   if (!db) {
-    const unavailable = err('E_TRANSCRIPT_UNAVAILABLE',
+    const unavailable = coded('E_TRANSCRIPT_UNAVAILABLE',
       `agy 会话库无法只读打开（node:sqlite 需 Node >= 22.13；WAL 库的只读连接要求目录可写或已有 -shm；`
       + `只读连接会在同目录留下 -wal/-shm）: ${file}`);
     unavailable.cause = error;
@@ -273,7 +268,7 @@ function openAgyDbOrThrow(file) {
     db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
   } catch (e) {
     try { db.close(); } catch { /* 已失效的连接关闭失败忽略 */ }
-    const unavailable = err('E_TRANSCRIPT_UNAVAILABLE',
+    const unavailable = coded('E_TRANSCRIPT_UNAVAILABLE',
       `agy 会话库不是可用的 SQLite 库（可能不是库文件 / WAL 目录不可写 / 文件损坏）: ${file}`);
     unavailable.cause = e;
     throw unavailable;
@@ -297,8 +292,8 @@ function openAgyDbOrThrow(file) {
  *   全步未被识别、已知正文步零正文、status 或来源枚举取值越界）
  */
 export function readAgyConversation({ file } = {}) {
-  if (typeof file !== 'string' || file === '') throw err('E_INVALID_ARG', 'readAgyConversation: file 必填');
-  if (!existsSync(file)) throw err('E_TRANSCRIPT_UNAVAILABLE', `agy 会话库不存在: ${file}`);
+  if (typeof file !== 'string' || file === '') throw coded('E_INVALID_ARG', 'readAgyConversation: file 必填');
+  if (!existsSync(file)) throw coded('E_TRANSCRIPT_UNAVAILABLE', `agy 会话库不存在: ${file}`);
   const db = openAgyDbOrThrow(file);
   let turns = [], events = 0, badPayloads = 0, incompleteSteps = 0, systemSteps = 0, knownBodySteps = 0;
   const skippedSteps = {};
@@ -460,7 +455,7 @@ function agyUrisMatch(raw, want) {
  */
 export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, lookbackDays = 2, now = Date.now() } = {}) {
   if (!conversationsRoot || !summariesDb || !cwd) {
-    throw err('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
+    throw coded('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
   }
   if (!existsSync(summariesDb)) return null;
   const opened = openAgyDbReadOnly(summariesDb);
@@ -490,15 +485,13 @@ export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd,
     scored.push({ t, f: path.join(String(conversationsRoot), `${id}.db`) });
   }
   scored.sort((a, b) => b.t - a.t);
-  const usable = (c) => {
+  for (const c of scored) {
     try {
       const st = statSync(c.f);
-      return st.isFile() && st.size > 0;
-    } catch {
-      return false;
-    }
-  };
-  return scored.find(usable)?.f ?? null;
+      if (st.isFile() && st.size > 0) return c.f;
+    } catch { /* stat 失败按不可用，看下一个 */ }
+  }
+  return null;
 }
 
 /** agy 会话库根（~/.gemini/antigravity-cli/conversations）。 */
