@@ -1,7 +1,7 @@
 // web/api/read.js — 只读端点：summary / brief / records / graph / timeline（从 web/handlers.js 拆出）。
 
 import { defaultPolicy as POLICY } from '../../config/policy.js';
-import { appVersion, intArg, invalidArg, dayWindow, parseTzOffset, todayInTz, decisionKey, readMetrics, MERGE_OPS, dateShift, makeLabel } from './shared.js';
+import { appVersion, classifyEvent, intArg, invalidArg, dayWindow, parseTzOffset, todayInTz, readMetrics, dateShift, makeLabel } from './shared.js';
 
 async function apiSummary(service) {
   const stats = await service.stats();
@@ -138,10 +138,6 @@ async function apiGraph(service, query) {
     }
   }
   const nodes = [...groupOf.values()];
-  for (const n of nodes) {
-    if (n.title) n.label = makeLabel({ title: n.title, subject: n.subject, predicate: n.predicates[0] });
-    delete n.title;
-  }
   const nodeId = (recId) => nodeIdOf.get(recId) ?? null;
 
   const edges = [];
@@ -254,7 +250,11 @@ async function apiGraph(service, query) {
     }
   }
 
+  // 节点收尾装饰一次做完：label（组内有 title 就用它当标签）、degree、repr、chain 排序。
+  // 都不依赖边构建，合并成一个循环（原实现拆在边构建前后两轮遍历）。
   for (const n of nodes) {
+    if (n.title) n.label = makeLabel({ title: n.title, subject: n.subject, predicate: n.predicates[0] });
+    delete n.title;
     n.degree = degree.get(n.id) ?? 0;
     if (n.reprId) n.repr = n.reprId; // 代表记录 id（前端可拿去 /api/records 深挖）
     delete n.reprId;
@@ -275,7 +275,7 @@ async function apiTimeline(service, query) {
     limit: 1000000,
   });
 
-  // 按自然日（tz 偏移后）分桶
+  // 按自然日（tz 偏移后）分桶；created/superseded/merged 的口径与 /api/today 共用 classifyEvent
   const seenMergedKeys = new Set();
   const byDate = new Map();
   for (let i = 0; i < days; i++) byDate.set(dateShift(today, -i), { created: 0, superseded: 0, merged: 0 });
@@ -283,15 +283,8 @@ async function apiTimeline(service, query) {
     const d = new Date(Date.parse(ev.ts) - tzOffset * 60000).toISOString().slice(0, 10);
     const bucket = byDate.get(d);
     if (!bucket) continue;
-    if (ev.op === 'write' && ev.detail?.action === 'created') bucket.created++;
-    else if (ev.op === 'supersede') bucket.superseded++;
-    else if (MERGE_OPS.has(ev.op)) {
-      if (ev.detail?.side === 'loser') continue;
-      const key = decisionKey(ev);
-      if (seenMergedKeys.has(key)) continue;
-      seenMergedKeys.add(key);
-      bucket.merged++;
-    }
+    const kind = classifyEvent(ev, seenMergedKeys);
+    if (kind) bucket[kind]++;
   }
 
   const series = [];

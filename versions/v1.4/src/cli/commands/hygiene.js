@@ -4,8 +4,9 @@
  */
 import process from 'node:process';
 import {
-  UsageError, requireOpt, serviceOpts, loadService, printJson, parseNumber,
+  UsageError, requireOpt, printJson, parseNumber, withService, parseJsonOr,
 } from './shared.js';
+import { coded } from '../../core/errors.js';
 
 /** memo dedupe scan / apply（任务 B，裁决 22/23）。
  *  scan 只读：走 service.dedupeScan；apply 走 service.curateApply（非破坏落盘）。 */
@@ -13,17 +14,14 @@ export async function cmdDedupe(sub, opts, asJson, USAGE) {
   if (sub !== 'scan' && sub !== 'apply') {
     throw new UsageError(`未知的 dedupe 子命令: ${sub ?? '(空)'}\n${USAGE}`);
   }
-  const service = await loadService(serviceOpts());
-  try {
+  return withService(async (service) => {
     if (sub === 'scan') {
       const threshold = parseNumber(opts, 'threshold');
       if (threshold !== undefined && (threshold < 0 || threshold > 1)) {
         throw new UsageError(`--threshold 需在 [0,1] 内，收到: ${threshold}`);
       }
       if (typeof service.dedupeScan !== 'function') {
-        const e = new Error('E_MISSING_DEDUPE_SCAN: MemoryService 尚未提供 dedupeScan（src/api/service.js 同事并行实现中）');
-        e.code = 'E_MISSING_DEDUPE_SCAN';
-        throw e;
+        throw coded('E_MISSING_DEDUPE_SCAN', 'E_MISSING_DEDUPE_SCAN: MemoryService 尚未提供 dedupeScan（src/api/service.js 同事并行实现中）');
       }
       const diceThreshold = parseNumber(opts, 'dice');
       if (diceThreshold !== undefined && (diceThreshold < 0 || diceThreshold > 1)) {
@@ -58,11 +56,12 @@ export async function cmdDedupe(sub, opts, asJson, USAGE) {
     // dedupe apply --file decisions.json
     const file = requireOpt(opts, 'file', 'memo dedupe apply --file decisions.json');
     const { readFile } = await import('node:fs/promises');
+    // 读文件与解析在同一个 try 里：读不到（路径不存在 / 是目录）也按用法错误报，而不是裸 fs 错误
     let parsed;
     try {
       parsed = JSON.parse(await readFile(file, 'utf8'));
-    } catch (err) {
-      throw new UsageError(`--file 不是合法 JSON (${file}): ${err.message}`);
+    } catch (cause) {
+      throw new UsageError(`--file 不是合法 JSON (${file}): ${cause.message}`);
     }
     const batchId = parsed && typeof parsed === 'object' && typeof parsed.batchId === 'string' ? parsed.batchId : undefined;
     const idShaped = Array.isArray(parsed.decisions) && parsed.decisions.some((d) => d && Array.isArray(d.ids));
@@ -74,31 +73,24 @@ export async function cmdDedupe(sub, opts, asJson, USAGE) {
     if (!Array.isArray(parsed.decisions)) throw new UsageError('--file 内容需含 decisions 数组 [{ids|pairIndex, decision, note}]');
     const result = await service.curateApply({ batchId, decisions: parsed.decisions });
     printJson(result);
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 /** memo curate（B 路，docs/02 附录 B）：prompt/status 为新增；apply 兼容两个形状——
  *  旧：`curate apply <batchId> --decisions <file|->`；新：`curate apply --file <pkg.json>`。 */
 export async function cmdCurate(sub, positional, opts, asJson, USAGE) {
-  // 新增子命令走 src/cli/curate.js（任务包生成/状态/严格校验应用）
-  if (sub === 'auto') {
-    const curate = await import('../curate.js');
-    const service = await loadService(serviceOpts());
-    try {
+  // 新增子命令走 src/cli/curate.js（任务包生成/状态/严格校验应用）；
+  // 三段子命令原先各开各的 service，开合语义相同，收敛为一个 withService。
+  return withService(async (service) => {
+    if (sub === 'auto') {
+      const curate = await import('../curate.js');
       await curate.curateAutoCli(service, {
         limit: parseNumber(opts, 'limit'), dryRun: opts['dry-run'] === true, json: asJson,
       });
-    } finally {
-      await service.close();
+      return;
     }
-    return;
-  }
-  if (sub === 'prompt' || sub === 'status' || (sub === 'apply' && opts.file !== undefined)) {
-    const curate = await import('../curate.js');
-    const service = await loadService(serviceOpts());
-    try {
+    if (sub === 'prompt' || sub === 'status' || (sub === 'apply' && opts.file !== undefined)) {
+      const curate = await import('../curate.js');
       if (sub === 'prompt') {
         const out = await curate.curatePrompt(service, {
           limit: parseNumber(opts, 'limit'), json: asJson,
@@ -124,15 +116,9 @@ export async function cmdCurate(sub, positional, opts, asJson, USAGE) {
       }
       // curate apply --file <pkg.json>
       const file = requireOpt(opts, 'file', 'memo curate apply --file <任务包.json>');
-      const result = await curate.curateApplyFile(service, file);
-      printJson(result);
+      printJson(await curate.curateApplyFile(service, file));
       return;
-    } finally {
-      await service.close();
     }
-  }
-  const service = await loadService(serviceOpts());
-  try {
     if (sub === 'export') {
       const batch = await service.curateExport({ limit: parseNumber(opts, 'limit') });
       if (!batch) {
@@ -157,26 +143,18 @@ export async function cmdCurate(sub, positional, opts, asJson, USAGE) {
         const { readFile } = await import('node:fs/promises');
         decisionsText = await readFile(decisionsSrc, 'utf8');
       }
-      let decisions;
-      try {
-        decisions = JSON.parse(decisionsText);
-      } catch (err) {
-        throw new UsageError(`decisions 不是合法 JSON: ${err.message}`);
-      }
+      const decisions = parseJsonOr(decisionsText, (cause) => new UsageError(`decisions 不是合法 JSON: ${cause.message}`));
       if (!Array.isArray(decisions)) throw new UsageError('decisions 必须是 JSON 数组 [{pairIndex, decision, note}]');
       printJson(await service.curateApply({ batchId, decisions }));
     } else {
       throw new UsageError(`未知的 curate 子命令: ${sub}\n${USAGE}`);
     }
-  } finally {
-    await service.close();
-  }
+  });
 }
 
 export async function cmdRetitle(opts, asJson) {
-  const { retitleRecords } = await import('../../api/retitle.js');
-  const service = await loadService(serviceOpts());
-  try {
+  const { retitleRecords, applyTitles } = await import('../../api/retitle.js');
+  return withService(async (service) => {
     const dryRun = opts['dry-run'] === true;
     const limit = opts.limit === undefined || opts.limit === true ? 0 : Number(opts.limit);
     // --from-file：Agent 批量产出 [{id,title}] 后一次性写入（LLM 给的标题比纯规则更像人话）
@@ -185,7 +163,6 @@ export async function cmdRetitle(opts, asJson) {
       const raw = await fsp.readFile(String(opts['from-file']), 'utf8');
       const list = JSON.parse(raw);
       if (!Array.isArray(list)) throw new UsageError('--from-file 需要 JSON 数组：[{id,title}]');
-      const { applyTitles } = await import('../../api/retitle.js');
       const r = await applyTitles(service, list, { dryRun });
       if (asJson) printJson(r);
       else process.stdout.write(`retitle(from-file): changed=${r.changed} skipped=${r.skipped} failed=${r.failed.length}${dryRun ? ' (dry-run)' : ''}\n`);
@@ -198,8 +175,6 @@ export async function cmdRetitle(opts, asJson) {
       process.stdout.write(`retitle: 候选 ${r.total} 条，已补 ${r.changed} 条${r.failed?.length ? `，失败 ${r.failed.length}` : ''}${tag}\n`);
       for (const s of r.samples ?? []) process.stdout.write(`  · ${s.title}\n`);
     }
-  } finally {
-    await service.close();
-  }
-  return 0;
+    return 0;
+  });
 }

@@ -21,6 +21,7 @@
 // - 本函数永不抛异常，任何失败都返回一条 deriveStatus 非 ok 的派生记录。
 
 import { createHash } from 'node:crypto';
+import { invalidArg } from '../core/errors.js';
 
 export const DERIVE_PROMPT_VERSION = 'd1-v1';
 
@@ -52,9 +53,10 @@ function fallbackSummary(record) {
 
 /**
  * 从 LLM 输出文本里提取第一个 JSON 对象（容忍代码围栏 / 前后废话）。
+ * 唯一实现（供本模块与后续 session/capture.js 复用——那边原有一份逐行相同的实现）。
  * @returns {object|null} 解析失败返回 null
  */
-function extractJson(text) {
+export function extractJson(text) {
   const raw = String(text ?? '');
   const start = raw.indexOf('{');
   if (start === -1) return null;
@@ -124,9 +126,7 @@ function failedRecord({ record, deriveStatus, model, promptVersion, clock, reaso
  */
 export function buildDerivePrompt({ record } = {}) {
   if (!record || typeof record !== 'object') {
-    const err = new Error('buildDerivePrompt: record is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('buildDerivePrompt: record is required');
   }
   const system = [
     '你是记忆条目的派生摘要器。只输出一个 JSON 对象，不要输出任何其他文字。',

@@ -1,7 +1,7 @@
 // web/api/hygiene.js — /api/hygiene 与 /api/conflicts 端点（从 web/handlers.js 拆出）。
 
 import { listConflicts } from '../../views/conflicts.js';
-import { decisionKey, recordIndex, makeLabel, readMetrics } from './shared.js';
+import { decisionKey, invalidArg, recordIndex, makeLabel, readMetrics } from './shared.js';
 
 async function apiHygiene(service) {
   const scan = await service.dedupeScan({ limit: 50 });
@@ -90,9 +90,7 @@ async function apiConflicts(service, params) {
   const raw = params?.get?.('limit');
   if (raw === null || raw === undefined || raw === '') return listConflicts({ service });
   const limit = Number(raw);
-  if (!Number.isInteger(limit) || limit < 1) {
-    throw Object.assign(new Error('conflicts: limit must be a positive integer'), { code: 'E_INVALID_ARG' });
-  }
+  if (!Number.isInteger(limit) || limit < 1) throw invalidArg('conflicts: limit must be a positive integer');
   return listConflicts({ service, limit });
 }
 

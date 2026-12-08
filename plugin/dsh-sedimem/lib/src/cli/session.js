@@ -7,28 +7,29 @@ import { readFile } from 'node:fs/promises';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { itemsFileName } from '../config/paths.js';
+import { coded } from '../core/errors.js';
 import { systemClock } from '../core/clock.js';
 import { defaultPolicy } from '../config/policy.js';
-import { PROMOTE_KINDS } from '../session/cli-support.js';
+import { parseArgs, parseJsonOr } from './commands/shared.js';
+import { PROMOTE_KINDS, closeSessionWithPromotion } from '../session/cli-support.js';
 
 // 兼容旧导出路径：常量本体已迁到 session/cli-support.js（arch 边界：mcp 不依赖 cli）。
 export { PROMOTE_KINDS };
 import {
   SESSION_PREFIX, isSessionScope,
   startSession, sessionStatus, sweepSessions,
-  resolveParentScope, updateSessionRegistry,
+  resolveParentScope,
   listSessions, renameSession, removeSession,
 } from '../session/lifecycle.js';
 import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../session/checkpoint.js';
 import { autoCheckpoint } from '../session/checkpoint-llm.js';
-import { renderHandoff, writeHandoff } from '../session/handoff.js';
 
 const USAGE = `memo session —— 会话临时记忆库（可丢弃、可晋升）
 
 用法:
   memo session start --title <t> [--repo <path>] [--json]        建临时库，返回 scope 与提示
   memo session checkpoint --scope session:<id> (--file <json> | --from-summary <dsh.json> | --auto [--transcript <path>] [--llm]) [--json]
-  memo session capture --scope session:<id> [--cwd <path>] [--session-id <id>] [--codex <file>] [--llm|--rules] [--dry-run] [--json]
+  memo session capture --scope session:<id> [--cwd <path>] [--session-id <id>] [--codex <file>] [--claude <file>] [--agy <file>] [--llm|--rules] [--dry-run] [--json]
   memo session status --scope session:<id> [--json]
   memo session close --scope session:<id> [--json]               晋升 decision/gotcha → 主库 + 写交接 + 其余 tombstone
   memo session sweep [--older-than 14d] [--json]                 只报告僵尸 session 候选，不删
@@ -42,12 +43,6 @@ const USAGE = `memo session —— 会话临时记忆库（可丢弃、可晋升
 提示: 临时库 close 时只晋升 decision/gotcha；fact 禁止写入（E_SCRATCH_KIND_FORBIDDEN）。`;
 
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
 class UsageError extends Error {
   constructor(msg) {
     super(msg);
@@ -55,22 +50,8 @@ class UsageError extends Error {
   }
 }
 
-/** 解析 `--flag value` / `--flag` / 位置参数（与 cli/memo.js 同款简单实现） */
-function parseArgs(argv) {
-  const positional = [];
-  const opts = Object.create(null);
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--') { positional.push(...argv.slice(i + 1)); break; }
-    if (a.startsWith('--')) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) { opts[key] = next; i++; }
-      else opts[key] = true;
-    } else positional.push(a);
-  }
-  return { positional, opts };
-}
+// UsageError 保持本地类（与 commands/shared.js 同形同码）：memo.js 按 instanceof 判定
+// UsageError 决定退出码 2；session 子命令的历史行为是走兜底分支（E_USAGE、退出码 1），不能变。
 
 /** `14d`/`48h`/`30m`/`10s`/`500ms` → 毫秒；非法抛用法错误 */
 function parseDuration(raw, fallback) {
@@ -99,11 +80,7 @@ async function readJsonFile(file) {
   } catch (e) {
     throw new UsageError(`无法读取 ${file}: ${e.message}`);
   }
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    throw new UsageError(`${file} 不是合法 JSON: ${e.message}`);
-  }
+  return parseJsonOr(raw, (e) => new UsageError(`${file} 不是合法 JSON: ${e.message}`));
 }
 
 /**
@@ -114,8 +91,8 @@ async function readJsonFile(file) {
  * @returns {Promise<object>} 结构化结果（供测试与 --json 复用）
  */
 export async function sessionCli(args, { service, memoHome, clock = systemClock, out } = {}) {
-  if (!service) throw err('E_INVALID_ARG', 'sessionCli: service is required');
-  if (!memoHome) throw err('E_INVALID_ARG', 'sessionCli: memoHome is required');
+  if (!service) throw coded('E_INVALID_ARG', 'sessionCli: service is required');
+  if (!memoHome) throw coded('E_INVALID_ARG', 'sessionCli: memoHome is required');
   // out 既接受 Node 的 stream（有 .write），也接受简单函数（便于测试注入）
   const writeOut = typeof out === 'function' ? out : (out?.write ? (s) => out.write(s) : (s) => process.stdout.write(s));
   const [sub, ...rest] = Array.isArray(args) ? args : [];
@@ -128,16 +105,13 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
     return payload;
   };
 
-  // 现开一个绑定指定 session scope 的服务（主 service 保持绑定主库）
-  const openScoped = async (scope) => {
-    const { createMemoryService } = await import('../api/service.js');
-    return createMemoryService({ memoHome, scope, clock });
-  };
-  // startSession 的依赖注入形状是 ({memoHome, scope, clock}) → 服务；这里适配到 openScoped
+  // startSession 的依赖注入形状是 ({memoHome, scope, clock}) → 服务；openScoped 是绑定指定
+  // session scope 的服务（主 service 保持绑定主库）。一个工厂两处用，避免两份 createMemoryService 适配。
   const sessionServiceFactory = async ({ memoHome: mh, scope, clock: ck }) => {
     const { createMemoryService } = await import('../api/service.js');
     return createMemoryService({ memoHome: mh, scope, clock: ck });
   };
+  const openScoped = (scope) => sessionServiceFactory({ memoHome, scope, clock });
 
   switch (sub) {
     case 'start': {
@@ -250,7 +224,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
         //（回落时只接受非 session 型且匹配 SCOPE_PATTERN 的 parentScope，对抗 B-02 重定向）
         const { parentScope, source } = resolveParentScope(memoHome, scope, status.meta);
         if (!parentScope) {
-          throw err('E_INVALID_ARG',
+          throw coded('E_INVALID_ARG',
             `session ${sessionId} 缺少有效的 parentScope（主库 scope，来源=${source}），无法安全晋升；` +
               `请用 start 重开 session 或手动迁移记录。`);
         }
@@ -258,82 +232,11 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
           : await (await import('../api/service.js'))
             .createMemoryService({ memoHome, scope: parentScope, clock });
 
-        const records = [...svc._records.values()].filter((r) => r.status === 'active');
-
-        // ① 白名单 kind 晋升主库（tags 加 from-session:<id>）
-        const promoted = [];
-        for (const r of records) {
-          // meta/checkpoint 是会话自身骨架，不晋升（checkpoint 内容走 handoff 文档/state）
-          if (r.subject === 'session' && (r.predicate === 'meta' || r.predicate === 'checkpoint')) continue;
-          if (!PROMOTE_KINDS.has(r.kind)) continue;
-          const tags = Array.isArray(r.tags) ? [...r.tags] : [];
-          const tag = `from-session:${sessionId}`;
-          if (!tags.includes(tag)) tags.push(tag);
-          const w = await main.write({
-            text: r.text,
-            ...(typeof r.title === 'string' && r.title !== '' ? { title: r.title } : {}),
-            kind: r.kind,
-            subject: r.subject,
-            predicate: r.predicate,
-            value: r.value,
-            confidence: r.confidence,
-            tags,
-            privacy: r.privacy,
-            source: { agent: r.source?.agent ?? 'cli' },
-          });
-          promoted.push({ kind: r.kind, id: w.record.id, title: r.title, text: r.text });
-        }
-
-        // 取最后一个 checkpoint（createdAt 最大）做交接底稿
-        const lastCpRecord = records
-          .filter((r) => r.subject === 'session' && r.predicate === 'checkpoint')
-          .sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''))[0];
-        let checkpoint = null;
-        if (lastCpRecord) {
-          try {
-            const v = JSON.parse(lastCpRecord.value);
-            checkpoint = normalizeCheckpoint(v);
-          } catch { /* 坏 checkpoint 不阻断 close，只是交接缺底稿 */ }
-        }
-
-        // ② nextSteps 写成主库一条 handoff state（§2.5）
-        if (checkpoint && Array.isArray(checkpoint.nextSteps) && checkpoint.nextSteps.length > 0) {
-          await main.write({
-            text: `session ${sessionId} handoff: ${checkpoint.nextSteps.join('；')}`,
-            kind: 'state',
-            subject: 'session',
-            predicate: 'handoff',
-            value: JSON.stringify({ sessionId, nextSteps: checkpoint.nextSteps }),
-            tags: [`from-session:${sessionId}`],
-            source: { agent: 'cli' },
-          });
-        }
-
-        // ③ 写交接文档 <memoHome>/handoffs/<id>.md
-        const meta = status.meta ?? { id: sessionId };
-        const markdown = renderHandoff({ sessionId, meta, checkpoint, promoted, pending: [] });
-        const handoffPath = writeHandoff({ memoHome, sessionId, markdown });
-
-        // ④ meta 置 closed（同 slot 新值 → write 门禁走 supersede；内部旁路写 meta），其余记录 tombstone
-        const closedMeta = { ...meta, status: 'closed', closedAt: clock.now() };
-        await svc.write({
-          text: `session ${sessionId} 关闭`,
-          kind: 'state',
-          subject: 'session',
-          predicate: 'meta',
-          value: JSON.stringify(closedMeta),
-          source: { agent: 'cli' },
-          _sessionInternal: true, // lifecycle 内部写 meta 旁路（E_SESSION_META_PROTECTED 不拦）
+        // ① 晋升 → ② handoff state → ③ 交接文档 → ④ closed meta + tombstone
+        //（与 MCP memory_session_close 的公共主体，见 session/cli-support.js）
+        const { promoted, checkpoint, handoffPath, forgotten } = await closeSessionWithPromotion({
+          service: svc, main, memoHome, scope, meta: status.meta, closedAt: () => clock.now(),
         });
-        // 登记文件同步置 closed（close/status 的状态真相源；B-03：此后该 scope 写入被拒）
-        updateSessionRegistry(memoHome, scope, { status: 'closed', closedAt: closedMeta.closedAt });
-        let forgotten = 0;
-        for (const r of svc._records.values()) {
-          if (r.status !== 'active') continue;
-          if (r.subject === 'session' && r.predicate === 'meta') continue; // 保留 closed meta
-          await svc.forget({ id: r.id, reason: 'session-closed' });
-          forgotten++;
-        }
 
         return emit(
           `session ${sessionId} 已关闭：晋升 ${promoted.length} 条到主库，` +
@@ -379,10 +282,19 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
           writeOut('提示：LLM 未就绪（缺 key 或 provider=none），本次将回落到规则抽取\n');
         }
       }
-      // --codex <file>：从 Codex rollout 捕获；--codex 不带值则配合 --session-id 按 id 找。
+      // --codex <file> / --claude <file> / --agy <file>：从对应宿主转录捕获；不带值则配合 --session-id 按 id 找。
+      // 优先级：显式 --agy > --claude > --codex > 默认 dsh。
+      const agyOpt = opts.agy;
+      const claudeOpt = opts.claude;
       const codexOpt = opts.codex;
-      const sourceKind = codexOpt === undefined || codexOpt === false ? 'dsh' : 'codex';
+      const sourceKind = agyOpt !== undefined && agyOpt !== false
+        ? 'agy'
+        : claudeOpt !== undefined && claudeOpt !== false
+          ? 'claude'
+          : codexOpt !== undefined && codexOpt !== false ? 'codex' : 'dsh';
       const codexFile = typeof codexOpt === 'string' ? codexOpt : undefined;
+      const claudeFile = typeof claudeOpt === 'string' ? claudeOpt : undefined;
+      const agyFile = typeof agyOpt === 'string' ? agyOpt : undefined;
       const res = await captureTask({
         memoHome,
         taskId,
@@ -390,15 +302,28 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
         sessionId: typeof opts['session-id'] === 'string' ? opts['session-id'] : undefined,
         sourceKind,
         codexFile,
+        claudeFile,
+        agyFile,
         mode,
         llmPort,
         dryRun: opts['dry-run'] === true,
       });
+      // B12（终审零散项）：结构化输出里有 staleTombstoneErrors / sourceStats 时文本也带一行
+      //（非空才带）；agy 全部步未完成时不写「已覆盖全部 turn」（按 incompleteSteps 给出步数）。
+      const stats = res.sourceStats;
+      const incomplete = stats && Number.isFinite(stats.incompleteSteps) ? stats.incompleteSteps : 0;
       const tail = res.segments.length === 0
-        ? '没有新的对话可捕获（已覆盖全部 turn）'
+        ? (incomplete > 0
+          ? `没有新的对话可捕获；${incomplete} 步尚未完成`
+          : '没有新的对话可捕获（已覆盖全部 turn）')
         : res.segments.map((g) => `  ${g.fromSeq}–${g.toSeq} · ${g.summary.slice(0, 48)}`).join('\n');
+      const tombs = Array.isArray(res.staleTombstoneErrors) ? res.staleTombstoneErrors : [];
+      const tombLine = tombs.length > 0
+        ? `警告：${tombs.length} 个失效旧段打墓碑失败（旧段暂与新段并列，下次捕获会重试）：`
+          + `${tombs.map((t) => `${String(t.id).slice(-6)}${t.code ? `(${t.code})` : ''}`).join(', ')}\n`
+        : '';
       return emit(
-        `capture ${scope}: created=${res.created} skipped=${res.skipped}${opts['dry-run'] === true ? '（dry-run，未落盘）' : ''}\n${tail}\n`,
+        `${tombLine}capture ${scope}: created=${res.created} skipped=${res.skipped}${opts['dry-run'] === true ? '（dry-run，未落盘）' : ''}\n${tail}\n`,
         { scope, ...res },
       );
     }
@@ -535,7 +460,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
           path.join(memoHome, 'sessions', `${sessionId}.json`),
         ].filter((p) => existsSync(p));
         if (candidates.length === 0) {
-          throw err('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
+          throw coded('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
         }
         writeOut(`将移动以下文件到 ${path.join(memoHome, 'trash', '<yyyymmdd-HHMMSS>')}/：\n`);
         for (const p of candidates) writeOut(`  ${path.basename(p)}\n`);

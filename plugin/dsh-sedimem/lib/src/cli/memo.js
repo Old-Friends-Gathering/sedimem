@@ -6,7 +6,7 @@
  * 退出码：0 成功 / 1 业务失败 / 2 用法错误
  */
 import process from 'node:process';
-import { UsageError, parseArgs, setCurrentOpts, serviceOpts, loadService, resolveMemoHome } from './commands/shared.js';
+import { UsageError, parseArgs, setCurrentOpts, withService, resolveMemoHome } from './commands/shared.js';
 import { cmdWrite, cmdSearch, cmdBrief, cmdGet, cmdSupersede, cmdForget, withStats, cmdScope, cmdDoctor } from './commands/memory.js';
 import { cmdDedupe, cmdCurate, cmdRetitle } from './commands/hygiene.js';
 import { cmdServe, cmdMigrate, cmdConflicts, cmdBackfillVectors, cmdVerifyDelete, cmdTrust } from './commands/ops.js';
@@ -94,17 +94,14 @@ async function main() {
       return 0;
     case 'brief': {
       if (opts.tier0) {
-        const service = await loadService(serviceOpts());
-        try { await cmdBriefTier0(opts, asJson, service); } finally { await service.close(); }
+        await withService((service) => cmdBriefTier0(opts, asJson, service));
         return 0;
       }
       await cmdBrief(opts);
       return 0;
     }
-    case 'view': {
-      const service = await loadService(serviceOpts());
-      try { return await cmdView(positional, opts, asJson, service); } finally { await service.close(); }
-    }
+    case 'view':
+      return await withService((service) => cmdView(positional, opts, asJson, service));
     case 'get':
       await cmdGet(positional);
       return 0;
@@ -136,32 +133,20 @@ async function main() {
       return 0;
     case 'compact': {
       const { compactCli } = await import('./compact.js');
-      const service = await loadService(serviceOpts());
-      try {
+      return await withService(async (service) => {
         // grace 不写死 7d：交给 policy.quota.purgeGraceMs（契约裁决 51），CLI 只透传用户显式值
         await compactCli(service, { dryRun: opts['dry-run'] === true, grace: opts.grace, json: asJson });
-      } finally {
-        await service.close();
-      }
-      return 0;
+        return 0;
+      });
     }
     case 'derive': {
       const { deriveCli } = await import('./derive.js');
-      const service = await loadService(serviceOpts());
-      try {
-        return await deriveCli(service, { drain: opts.drain === true, rebuild: opts.rebuild === true, limit: opts.limit, json: asJson });
-      } finally {
-        await service.close();
-      }
+      return await withService((service) =>
+        deriveCli(service, { drain: opts.drain === true, rebuild: opts.rebuild === true, limit: opts.limit, json: asJson }));
     }
     case 'llm': {
       const { llmCli } = await import('./commands/ops.js');
-      const service = await loadService(serviceOpts());
-      try {
-        return await llmCli(service, { action: positional[0] ?? 'status', json: asJson });
-      } finally {
-        await service.close();
-      }
+      return await withService((service) => llmCli(service, { action: positional[0] ?? 'status', json: asJson }));
     }
     case 'retitle':
       return await cmdRetitle(opts, asJson);
@@ -171,8 +156,7 @@ async function main() {
       return await cmdConflicts(positional, opts, asJson);
     case 'session': {
       const { sessionCli } = await import('./session.js');
-      const service = await loadService(serviceOpts());
-      try {
+      return await withService(async (service) => {
         // sessionCli 自己解析 argv（与 --scope/--file 等混排更稳），这里把原始参数整段交出去
         const res = await sessionCli(argv.slice(1), {
           service,
@@ -182,9 +166,7 @@ async function main() {
           out: (line) => process.stdout.write(`${line}\n`),
         });
         return typeof res === 'number' ? res : 0;
-      } finally {
-        await service.close();
-      }
+      });
     }
     case 'capture': {
       const { captureCli } = await import('./capture.js');

@@ -23,3 +23,10 @@ export function invalidArg(msg) {
   err.code = 'E_INVALID_ARG';
   return err;
 }
+
+/** 任意错误码（各模块原先各自实现的 `err(code, msg)` / `ecode` / `coded` 的唯一实现）。 */
+export function coded(code, msg) {
+  const err = new Error(msg);
+  err.code = code;
+  return err;
+}

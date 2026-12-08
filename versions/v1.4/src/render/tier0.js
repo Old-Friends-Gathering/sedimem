@@ -6,6 +6,7 @@
 
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { loadPolicy } from '../config/policy.js';
+import { invalidArg } from '../core/errors.js';
 
 const DEFAULT_TIER0_CHARS = 800;
 // 模式必须显式传入：detectSuspicious 的第二参是必填的 patterns，
@@ -77,9 +78,7 @@ function entryLine(r) {
  */
 export function renderTier0(records, { policy, now } = {}) {
   if (!Array.isArray(records)) {
-    const err = new Error('renderTier0: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('renderTier0: records must be an array');
   }
   const limit = policy?.brief?.tier0Chars ?? DEFAULT_TIER0_CHARS;
   const nowMs = nowMsOf(now);

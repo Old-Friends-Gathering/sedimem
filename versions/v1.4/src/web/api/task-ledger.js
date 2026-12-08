@@ -94,19 +94,21 @@ export function readCheckpoints(memoHome, taskId) {
   }
   // 去重（issue #233）：① 同 id 重复行只保留最后一行（与存储层「同 id 最后一行胜出」语义一致）；
   // ② 同「createdAt 分钟 + value」的不同 id（历史双写换过 id）也只保留最后一行。
-  // 两把钥匙都取「最后出现者胜」；一个记录必须同时是两把钥匙的最后一行才保留。
+  // 两把钥匙都取「最后出现者胜」；一个记录必须同时是两把钥匙的最后一行才保留。必须先对全部 seen 行
+  // 登记两把钥匙的最后位置再过滤：单遍边扫边登记只登记「被保留行」的键，会让被压掉的旧版本复活。
   const lastById = new Map();
   const lastByContent = new Map();
+  const contentKeyOf = (rec) => `${String(rec.createdAt ?? '').slice(0, 16)}\u0000${String(rec.value ?? '')}`;
   for (let i = 0; i < seen.length; i++) {
     const rec = seen[i];
     if (typeof rec.id === 'string' && rec.id) lastById.set(rec.id, i);
-    lastByContent.set(`${String(rec.createdAt ?? '').slice(0, 16)}\u0000${String(rec.value ?? '')}`, i);
+    lastByContent.set(contentKeyOf(rec), i);
   }
   const out = [];
   for (let i = 0; i < seen.length; i++) {
     const rec = seen[i];
     if (typeof rec.id === 'string' && rec.id && lastById.get(rec.id) !== i) continue;
-    if (lastByContent.get(`${String(rec.createdAt ?? '').slice(0, 16)}\u0000${String(rec.value ?? '')}`) !== i) continue;
+    if (lastByContent.get(contentKeyOf(rec)) !== i) continue;
     let sections = null;
     try {
       sections = typeof rec.value === 'string' ? JSON.parse(rec.value) : rec.value;

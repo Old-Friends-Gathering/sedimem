@@ -13,11 +13,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
+import { coded } from '../core/errors.js';
+import { parseJsonl } from '../core/jsonl.js';
 
 /** 跳过的事件类型：这些不是对话 turn（工具调用/审批/沙箱/状态机事件） */
 const SKIP_TYPES = new Set(['turn/start', 'turn/end', 'session']);
@@ -40,7 +37,7 @@ function isSkippedType(type) {
  */
 export function cwdToSessionSlug(cwd) {
   if (typeof cwd !== 'string' || cwd === '') {
-    throw err('E_INVALID_ARG', 'cwdToSessionSlug: cwd 必须是非空字符串');
+    throw coded('E_INVALID_ARG', 'cwdToSessionSlug: cwd 必须是非空字符串');
   }
   const core = cwd.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
   return `--${core}--`;
@@ -140,26 +137,10 @@ function recordToTurn(rec) {
 }
 
 /**
- * 逐行解析 JSONL 文本，坏行跳过并计数。
- * @param {string} raw
- * @returns {{records: object[], badLines: number}}
+ * 逐行解析 JSONL 文本，坏行跳过并计数（唯一实现在 core/jsonl.js；expand.js /
+ * transcript-claude.js 经这里再导出取用，行为与原实现逐行相同）。
  */
-export function parseJsonl(raw) {
-  const records = [];
-  let badLines = 0;
-  for (const line of String(raw).split('\n')) {
-    const t = line.trim();
-    if (t === '') continue;
-    try {
-      const rec = JSON.parse(t);
-      if (rec && typeof rec === 'object') records.push(rec);
-      else badLines++;
-    } catch {
-      badLines++;
-    }
-  }
-  return { records, badLines };
-}
+export { parseJsonl };
 
 /** zstd 帧 magic：0x28 0xB5 0x2F 0xFD */
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
@@ -179,10 +160,11 @@ function findFrameStarts(buf) {
  * 多帧 zstd → 完整 UTF-8 文本：按 magic 切帧、逐帧解压、数组 push 后 join。
  * 压缩载荷里偶然出现 magic 时先按下一个 magic 切会解压失败；此时把结束点扩到
  * 更后面的 magic 重试，避免把一帧误切成两帧而丢数据。
+ * 唯一实现（readDshTranscript 与 session/expand.js 的重读路径共用）。
  * @param {Buffer} buf
  * @returns {{text: string, frames: number, badFrames: number, bytes: number}}
  */
-function decompressZstdFrames(buf) {
+export function decompressZstdFrames(buf) {
   let starts = findFrameStarts(buf);
   if (starts.length === 0) starts = [0]; // 没有 magic（旧格式/异常）：整块当一帧试一次
   const chunks = [];
@@ -263,11 +245,11 @@ function findTranscriptById(sessionsRoot, sessionId, fileName) {
  */
 export function readDshTranscript({ sessionsRoot, cwd, sessionId }) {
   if (typeof zlib.zstdDecompressSync !== 'function') {
-    throw err('E_TRANSCRIPT_UNAVAILABLE',
+    throw coded('E_TRANSCRIPT_UNAVAILABLE',
       '当前 Node 版本的 node:zlib 不提供 zstdDecompressSync，无法解压 DSH 转录（需 Node >= 22.15）');
   }
   if (!sessionsRoot || !cwd) {
-    throw err('E_INVALID_ARG', 'readDshTranscript: sessionsRoot/cwd 必填');
+    throw coded('E_INVALID_ARG', 'readDshTranscript: sessionsRoot/cwd 必填');
   }
   const fileName = 'session.v4.jsonl.zstd';
   const tried = [];
@@ -294,7 +276,7 @@ export function readDshTranscript({ sessionsRoot, cwd, sessionId }) {
         .sort((a, b) => b.mtime - a.mtime)
       : [];
     if (cands.length === 0) {
-      throw err('E_TRANSCRIPT_UNAVAILABLE', `DSH 会话目录里没有 ${fileName}: ${baseDir}`);
+      throw coded('E_TRANSCRIPT_UNAVAILABLE', `DSH 会话目录里没有 ${fileName}: ${baseDir}`);
     }
     resolvedId = cands[0].id;
   }
@@ -306,7 +288,7 @@ export function readDshTranscript({ sessionsRoot, cwd, sessionId }) {
     if (found) file = found;
   }
   if (!existsSync(file)) {
-    throw err('E_TRANSCRIPT_UNAVAILABLE',
+    throw coded('E_TRANSCRIPT_UNAVAILABLE',
       `DSH 转录不存在（已尝试 ${tried.join(' ; ')} 下的 ${resolvedId}/${fileName}）`);
   }
   const { text, frames, badFrames, bytes } = decompressZstdFrames(readFileSync(file));
@@ -316,26 +298,19 @@ export function readDshTranscript({ sessionsRoot, cwd, sessionId }) {
 }
 
 /**
- * 读 Codex 会话 rollout：~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl。
- * @param {{sessionsRoot: string, date?: string, file?: string}} args
- *   date 形如 'YYYY-MM-DD'（省略 file 时按日期定位目录，取目录里第一个 rollout-*.jsonl）
- * @returns {{records: object[], badLines: number, file: string}}
- */
-
-/**
  * 读 Codex 会话并转成统一 turns。
  * 优先 file；否则按 sessionId 在 sessionsRoot 下找 rollout-*<id>*.jsonl。
  * @param {{sessionsRoot: string, file?: string, sessionId?: string}} args
  * @returns {{turns: Array<{role: string, text: string, ts?: string}>, events: number, file: string, sessionId: string}}
  */
 export function readCodexSession({ sessionsRoot, file, sessionId } = {}) {
-  if (!sessionsRoot) throw err('E_INVALID_ARG', 'readCodexSession: sessionsRoot 必填');
+  if (!sessionsRoot) throw coded('E_INVALID_ARG', 'readCodexSession: sessionsRoot 必填');
   let target = file;
   if (!target && sessionId) {
     target = findCodexRolloutById(sessionsRoot, sessionId);
   }
-  if (!target) throw err('E_INVALID_ARG', 'readCodexSession: 需要 file 或 sessionId');
-  if (!existsSync(target)) throw err('E_TRANSCRIPT_UNAVAILABLE', `Codex rollout 不存在: ${target}`);
+  if (!target) throw coded('E_INVALID_ARG', 'readCodexSession: 需要 file 或 sessionId');
+  if (!existsSync(target)) throw coded('E_TRANSCRIPT_UNAVAILABLE', `Codex rollout 不存在: ${target}`);
   const { records, badLines } = parseJsonl(readFileSync(target, 'utf8'));
   const { turns } = toTurns(records);
   const meta = records.find((r) => r && r.type === 'session_meta')?.payload ?? {};
@@ -372,7 +347,7 @@ export function findCodexRolloutById(sessionsRoot, sessionId) {
  * 只扫最近 lookbackDays 天；按 mtime 降序，读首条 session_meta 的 cwd 匹配。
  */
 export function findLatestCodexRollout({ sessionsRoot, cwd, lookbackDays = 2, now = Date.now() } = {}) {
-  if (!sessionsRoot || !cwd) throw err('E_INVALID_ARG', 'findLatestCodexRollout: sessionsRoot/cwd 必填');
+  if (!sessionsRoot || !cwd) throw coded('E_INVALID_ARG', 'findLatestCodexRollout: sessionsRoot/cwd 必填');
   const want = path.resolve(cwd);
   const seen = [];
   for (let i = 0; i < Math.max(1, lookbackDays); i += 1) {
@@ -391,10 +366,12 @@ export function findLatestCodexRollout({ sessionsRoot, cwd, lookbackDays = 2, no
   return null;
 }
 
-function safeDirs(p) {
+/** 列目录名（目录项；打不开返回 []）。transcript-claude.js 共用同一实现。 */
+export function safeDirs(p) {
   try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return []; }
 }
-function safeDirFiles(p) {
+/** 列文件名（文件项；打不开返回 []）。transcript-claude.js 共用同一实现。 */
+export function safeDirFiles(p) {
   try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isFile()).map((d) => d.name); } catch { return []; }
 }
 function readFirstCodexMeta(file) {
@@ -404,23 +381,6 @@ function readFirstCodexMeta(file) {
     const rec = JSON.parse(first);
     return rec?.payload && typeof rec.payload === 'object' ? rec.payload : null;
   } catch { return null; }
-}
-
-export function readCodexRollout({ sessionsRoot, date, file }) {
-  if (!sessionsRoot) throw err('E_INVALID_ARG', 'readCodexRollout: sessionsRoot 必填');
-  let target = file;
-  if (!target) {
-    const m = typeof date === 'string' && /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
-    if (!m) throw err('E_INVALID_ARG', 'readCodexRollout: 需要 file 或形如 YYYY-MM-DD 的 date');
-    const dir = path.join(sessionsRoot, m[1], m[2], m[3]);
-    if (!existsSync(dir)) throw err('E_TRANSCRIPT_UNAVAILABLE', `Codex rollout 目录不存在: ${dir}`);
-    const names = readdirSync(dir).filter((n) => n.startsWith('rollout-') && n.endsWith('.jsonl')).sort();
-    if (names.length === 0) throw err('E_TRANSCRIPT_UNAVAILABLE', `目录里没有 rollout-*.jsonl: ${dir}`);
-    target = path.join(dir, names[0]);
-  }
-  if (!existsSync(target)) throw err('E_TRANSCRIPT_UNAVAILABLE', `Codex rollout 不存在: ${target}`);
-  const { records, badLines } = parseJsonl(readFileSync(target, 'utf8'));
-  return { records, badLines, file: target };
 }
 
 /**
@@ -483,3 +443,5 @@ export function compactTranscript(turns, { maxChars = 12000 } = {}) {
     ...tail,
   ].join('\n');
 }
+
+// ── Claude Code / Antigravity（agy）读取器已拆出本文件：见 transcript-claude.js / transcript-agy.js（B4）──

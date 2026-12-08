@@ -226,11 +226,13 @@ export async function compact(svc, { dryRun = false, purgeGraceMs } = {}) {
 /** 裁决导出：把 disputed 对交给 curate 队列；无候选返回 null */
 export async function curateExport(svc, { limit = 20 } = {}) {
   svc._ensureOpen();
-  const disputed = [...svc._records.values()].filter((r) => r.status === 'disputed');
+  // 全量快照只取一次：disputed 集与每条 disputed 的 prev 候选都从它过滤（原实现对每条 disputed 重取一次）
+  const all = [...svc._records.values()];
+  const disputed = all.filter((r) => r.status === 'disputed');
   if (disputed.length === 0) return null;
   const pairs = [];
   for (const d of disputed) {
-    const prev = [...svc._records.values()]
+    const prev = all
       .filter((r) => r.id !== d.id && r.subject === d.subject && r.predicate === d.predicate && r.scope === d.scope && r.status === 'active')
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
     if (prev) pairs.push({ a: prev, b: d, reason: 'same-slot conflict, values not comparable' });
@@ -306,21 +308,18 @@ export async function commitPairVerdict(svc, a, b, d, detail) {
   // 合并/胜负裁决都会让一条记录代表另一条：污点并集、trust 取更弱者。
   const face = mergeTrustFace(a, b);
   const facePatch = { trust: face.trust, ...(face.taint.length > 0 ? { taint: face.taint } : {}) };
-  if (d === 'a_wins' || d === 'merge') {
-    const winnerTags = d === 'merge' && !(a.tags ?? []).includes('merged')
-      ? [...(a.tags ?? []), 'merged'] : a.tags;
-    const loser = withPatch(b, { status: 'superseded', validTo: b.validTo ?? now });
-    newRecord = withPatch(a, {
-      status: 'active', validTo: null, confidence: maxConf, tags: winnerTags, ...facePatch,
+  if (d === 'a_wins' || d === 'merge' || d === 'b_wins') {
+    // a_wins/merge：a 胜（merge 额外给胜者打 merged）；b_wins 是镜像（b 胜、a 败者）。
+    const [winner, loser] = d === 'b_wins' ? [b, a] : [a, b];
+    const winnerTags = d === 'merge' && !(winner.tags ?? []).includes('merged')
+      ? [...(winner.tags ?? []), 'merged'] : winner.tags;
+    const closedLoser = withPatch(loser, { status: 'superseded', validTo: loser.validTo ?? now });
+    // 键序/键集逐字节保持原实现：a_wins/merge 显式带 tags 键，b_wins 原实现不带
+    newRecord = withPatch(winner, {
+      status: 'active', validTo: null, confidence: maxConf,
+      ...(d === 'b_wins' ? {} : { tags: winnerTags }), ...facePatch,
     });
-    await svc._commit(loser, 'curate_apply', { ...detail, decision: d, side: 'loser' });
-    await svc._commit(newRecord, 'curate_apply', { ...detail, decision: d, side: 'winner' });
-  } else if (d === 'b_wins') {
-    const loser = withPatch(a, { status: 'superseded', validTo: a.validTo ?? now });
-    newRecord = withPatch(b, {
-      status: 'active', validTo: null, confidence: maxConf, ...facePatch,
-    });
-    await svc._commit(loser, 'curate_apply', { ...detail, decision: d, side: 'loser' });
+    await svc._commit(closedLoser, 'curate_apply', { ...detail, decision: d, side: 'loser' });
     await svc._commit(newRecord, 'curate_apply', { ...detail, decision: d, side: 'winner' });
   } else { // keep_both
     const bTags = (b.tags ?? []).includes('coexist') ? b.tags : [...(b.tags ?? []), 'coexist'];
@@ -413,11 +412,11 @@ export async function dedupeScan(svc, {
   limit = 50,
 } = {}) {
   svc._ensureOpen();
-  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
-    throw invalidArg(`dedupeScan: threshold must be in (0,1], got ${JSON.stringify(threshold)}`);
-  }
-  if (typeof diceThreshold !== 'number' || !Number.isFinite(diceThreshold) || diceThreshold <= 0 || diceThreshold > 1) {
-    throw invalidArg(`dedupeScan: diceThreshold must be in (0,1], got ${JSON.stringify(diceThreshold)}`);
+  // threshold 与 diceThreshold 同一校验契约：(0,1] 内的有限数字（校验顺序 threshold → diceThreshold 保持原样）
+  for (const [name, v] of [['threshold', threshold], ['diceThreshold', diceThreshold]]) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > 1) {
+      throw invalidArg(`dedupeScan: ${name} must be in (0,1], got ${JSON.stringify(v)}`);
+    }
   }
   if (!Number.isInteger(limit) || limit < 0) {
     throw invalidArg(`dedupeScan: limit must be a non-negative integer, got ${JSON.stringify(limit)}`);

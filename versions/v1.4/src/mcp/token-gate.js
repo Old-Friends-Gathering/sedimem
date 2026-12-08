@@ -16,6 +16,7 @@
 //   _meta.headers.authorization = 'Bearer <token>'      （模拟 HTTP header）
 //   _meta.headers['x-memo-token'] = '<token>'           （备用）
 
+import { coded } from '../core/errors.js';
 import { readWebToken, tokensEqual } from '../config/web-token.js';
 import { MEMO_HOME } from './session-tools.js';
 
@@ -55,11 +56,10 @@ export async function createMcpTokenGate({ env = process.env, memoHome = MEMO_HO
 
   const expected = envToken !== '' ? envToken : await readWebToken(memoHome);
   if (!expected) {
-    const err = new Error(
+    throw coded(
+      'E_MCP_TOKEN_MISSING',
       `E_MCP_TOKEN_MISSING: ${MCP_REQUIRE_ENV}=1 但没有可用的 token（${memoHome}/web-token 不存在，且未设置 ${MCP_TOKEN_ENV}）`,
     );
-    err.code = 'E_MCP_TOKEN_MISSING';
-    throw err;
   }
   return { required: true, expected };
 }

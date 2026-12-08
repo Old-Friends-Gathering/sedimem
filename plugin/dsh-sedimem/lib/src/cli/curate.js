@@ -8,18 +8,13 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync } from 
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { defaultPolicy } from '../config/policy.js';
+import { invalidArg } from '../core/errors.js';
 
 const DECISIONS = new Set(['a_wins', 'b_wins', 'merge', 'keep_both']);
 
 /** 排序后的 pair 键（裁决 36 裁决键语义：顺序无关） */
 export function pairKeyOf(ids) {
   return [...ids].map(String).sort().join(',');
-}
-
-function invalidArg(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INVALID_ARG';
-  return err;
 }
 
 /** batchId 形如 batch-<ISO 去冒号>-<4 位随机>，如 batch-2026-11-02T10-15-00-ab12 */
@@ -135,11 +130,10 @@ export async function curatePrompt(service, { limit, json = false } = {}) {
   const createdAt = service.clock.now();
   // 已裁决过的 pair 不再进新批次（对抗审核 S1：不过滤会让 prompt 永不收敛、批次文件无界增长）
   const decided = await decidedKeys(service);
-  const fresh = projected.pairs.filter((p) => !decided.has(pairKeyOf(p.ids)));
-  const pairs = fresh;
+  const pairs = projected.pairs.filter((p) => !decided.has(pairKeyOf(p.ids)));
   const clusters = projected.clusters;
-  const strong = fresh.filter((p) => p.strength === 'strong').length;
-  const weak = fresh.length - strong;
+  const strong = pairs.filter((p) => p.strength === 'strong').length;
+  const weak = pairs.length - strong;
   if (pairs.length === 0) {
     const empty = { batchId: null, createdAt, scope: service.scope, pairs: [], written: false };
     if (json) return empty;
@@ -230,7 +224,7 @@ export function readBatchPkg(memoHome, batchId) {
     throw invalidArg(`未知批次: ${batchId}（任务包 ${p} 不存在，请重新 memo curate prompt）`);
   }
   try {
-    return JSON.parse(readFileSync(p, 'utf8'));
+    return JSON.parse(readFileSync(p, 'utf8')); // 读失败（是目录 / 无权限）同样按「不是合法 JSON」报
   } catch (cause) {
     throw invalidArg(`任务包不是合法 JSON（${p}）: ${cause.message}`);
   }
@@ -260,7 +254,7 @@ export async function curateApplyFile(service, filePath) {
   const { readFile } = await import('node:fs/promises');
   let parsed;
   try {
-    parsed = JSON.parse(await readFile(filePath, 'utf8'));
+    parsed = JSON.parse(await readFile(filePath, 'utf8')); // 读失败同样按「不是合法 JSON」报
   } catch (cause) {
     throw invalidArg(`--file 不是合法 JSON (${filePath}): ${cause.message}`);
   }

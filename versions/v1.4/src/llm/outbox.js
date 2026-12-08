@@ -10,6 +10,8 @@
 import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { scopeKeyOf } from '../config/paths.js';
+import { parseJsonl } from '../core/jsonl.js';
+import { invalidArg } from '../core/errors.js';
 // Q15：llm 层不得 import storage/**，锁用本层 llm/lock.js 的 withPathLock
 import { withPathLock } from './lock.js';
 
@@ -20,23 +22,12 @@ function queueFilePath(memoHome, scope) {
   return path.join(memoHome, 'derive-queue', `${scopeKeyOf(scope)}.jsonl`);
 }
 
-/** 逐行解析；坏行跳过 */
-function parseLines(text) {
-  const out = [];
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && typeof obj === 'object' && typeof obj.op === 'string') out.push(obj);
-    } catch { /* 坏行：跳过 */ }
-  }
-  return out;
-}
-
 async function readOps(filePath) {
   try {
-    return parseLines(await fsp.readFile(filePath, 'utf8'));
+    // 逐行解析走 core/jsonl.js 的 parseJsonl（坏行跳过）；与它的差异点：op 流只收
+    // op 为字符串的行（非 op 行与坏行同样跳过，不进状态机）。
+    return parseJsonl(await fsp.readFile(filePath, 'utf8')).records
+      .filter((obj) => typeof obj.op === 'string');
   } catch (e) {
     if (e.code !== 'ENOENT') throw e;
     return [];
@@ -86,9 +77,7 @@ function buildState(ops) {
  */
 export async function enqueueDerive({ memoHome, scope, id, validFrom, record, clock } = {}) {
   if (!memoHome || typeof memoHome !== 'string' || typeof id !== 'string' || typeof validFrom !== 'string') {
-    const err = new Error('enqueueDerive: memoHome/id/validFrom 均为必填字符串');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('enqueueDerive: memoHome/id/validFrom 均为必填字符串');
   }
   const now = clock?.now ?? (() => new Date().toISOString());
   return withPathLock(path.join(memoHome, "derive-queue"), `${scopeKeyOf(scope)}.lock`, async () => {
@@ -112,9 +101,7 @@ export async function enqueueDerive({ memoHome, scope, id, validFrom, record, cl
  */
 export async function claimBatch({ memoHome, scope, limit = 10, clock } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error(`claimBatch: memoHome required, got ${JSON.stringify(memoHome)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`claimBatch: memoHome required, got ${JSON.stringify(memoHome)}`);
   }
   const now = clock?.now ?? (() => new Date().toISOString());
   return withPathLock(path.join(memoHome, "derive-queue"), `${scopeKeyOf(scope)}.lock`, async () => {
@@ -150,9 +137,7 @@ export async function claimBatch({ memoHome, scope, limit = 10, clock } = {}) {
  */
 export async function completeItem({ memoHome, scope, id, validFrom, ok = true, reason, clock } = {}) {
   if (!memoHome || typeof memoHome !== 'string' || typeof id !== 'string' || typeof validFrom !== 'string') {
-    const err = new Error('completeItem: memoHome/id/validFrom 均为必填字符串');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('completeItem: memoHome/id/validFrom 均为必填字符串');
   }
   const now = clock?.now ?? (() => new Date().toISOString());
   return withPathLock(path.join(memoHome, "derive-queue"), `${scopeKeyOf(scope)}.lock`, async () => {
@@ -180,9 +165,7 @@ export async function completeItem({ memoHome, scope, id, validFrom, ok = true, 
  */
 export async function deriveQueueStats({ memoHome, scope } = {}) {
   if (!memoHome || typeof memoHome !== 'string') {
-    const err = new Error(`queueStats: memoHome required, got ${JSON.stringify(memoHome)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`queueStats: memoHome required, got ${JSON.stringify(memoHome)}`);
   }
   const filePath = queueFilePath(memoHome, scope);
   const stats = { pending: 0, claimed: 0, done: 0, dead: 0, total: 0 };

@@ -5,6 +5,7 @@ import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { withLock } from './lock.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
+import { coded, invalid, invalidArg } from '../core/errors.js';
 import { readAuditHead, withAuditFields, verifyEventChain } from './audit.js';
 import { itemsFileName, scopeFromItemsFileName } from '../config/paths.js';
 
@@ -21,13 +22,39 @@ export function isSafeScopeName(scope) {
   return true;
 }
 
+/**
+ * 逐行 parse 的 fail-loud 唯一实现（坏行抛 E_CORRUPT_JSONL）。三处调用（增量读 / 全量读 /
+ * 读事件）原先各写一遍同构循环，这里收敛；差异点参数化：
+ * - requireId=true：按 id fold（最后一行胜出，items 语义）；false：按序收集（events 语义）；
+ * - where(i)：错误消息里的位置片段（loadScope 是 `file:i`，增量读是 `file (offset .., chunk line i)`）。
+ */
+function parseStrictLines(text, op, where, requireId) {
+  const byId = requireId ? new Map() : null;
+  const out = requireId ? null : [];
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch (e) {
+      throw coded('E_CORRUPT_JSONL', `${op}: bad JSON at ${where(i)}: ${e.message}`);
+    }
+    if (requireId && (!rec || typeof rec.id !== 'string')) {
+      throw coded('E_CORRUPT_JSONL', `${op}: record without id at ${where(i)}`);
+    }
+    if (requireId) byId.set(rec.id, rec); // 同 id 最后一行胜出（含墓碑版本 → 重建不复活）
+    else out.push(rec);
+  }
+  return requireId ? byId : out;
+}
+
 export class JsonlStore {
   /** @param {{memoHome: string}} opts */
   constructor({ memoHome }) {
     if (!memoHome || typeof memoHome !== 'string') {
-      const err = new Error(`JsonlStore: memoHome required, got ${JSON.stringify(memoHome)}`);
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid(`JsonlStore: memoHome required, got ${JSON.stringify(memoHome)}`);
     }
     this.memoHome = memoHome;
     this.itemsDir = path.join(memoHome, 'items');
@@ -43,9 +70,7 @@ export class JsonlStore {
    */
   _scopePath(scope) {
     if (!isSafeScopeName(scope)) {
-      const err = new Error(`invalid scope for storage: ${JSON.stringify(scope)}（不得含路径分隔符、不得以 . 开头、长度 ≤128）`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`invalid scope for storage: ${JSON.stringify(scope)}（不得含路径分隔符、不得以 . 开头、长度 ≤128）`);
     }
     return this._rawScopePath(scope);
   }
@@ -108,26 +133,11 @@ export class JsonlStore {
     const nextOffset = start + lastNl + 1;
     const text = slice.subarray(0, lastNl + 1).toString('utf8');
 
-    const byId = new Map();
-    const lines = text.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line.trim()) continue;
-      let rec;
-      try {
-        rec = JSON.parse(line);
-      } catch (e) {
-        const err = new Error(`loadScopeIncremental: bad JSON at ${file} (offset ${start}, chunk line ${i + 1}): ${e.message}`);
-        err.code = 'E_CORRUPT_JSONL';
-        throw err;
-      }
-      if (!rec || typeof rec.id !== 'string') {
-        const err = new Error(`loadScopeIncremental: record without id at ${file} (offset ${start}, chunk line ${i + 1})`);
-        err.code = 'E_CORRUPT_JSONL';
-        throw err;
-      }
-      byId.set(rec.id, rec); // 同 id 最后一行胜出
-    }
+    const byId = parseStrictLines(
+      text, 'loadScopeIncremental',
+      (i) => `${file} (offset ${start}, chunk line ${i + 1})`,
+      true,
+    );
     return { records: [...byId.values()], nextOffset };
   }
 
@@ -145,26 +155,7 @@ export class JsonlStore {
       if (e.code === 'ENOENT') return [];
       throw e;
     }
-    const byId = new Map();
-    const lines = raw.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line.trim()) continue;
-      let rec;
-      try {
-        rec = JSON.parse(line);
-      } catch (e) {
-        const err = new Error(`loadScope: bad JSON at ${file}:${i + 1}: ${e.message}`);
-        err.code = 'E_CORRUPT_JSONL';
-        throw err;
-      }
-      if (!rec || typeof rec.id !== 'string') {
-        const err = new Error(`loadScope: record without id at ${file}:${i + 1}`);
-        err.code = 'E_CORRUPT_JSONL';
-        throw err;
-      }
-      byId.set(rec.id, rec); // 同 id 最后一行胜出（含墓碑版本 → 重建不复活）
-    }
+    const byId = parseStrictLines(raw, 'loadScope', (i) => `${file}:${i + 1}`, true);
     return [...byId.values()].sort((a, b) =>
       String(a.createdAt).localeCompare(String(b.createdAt)));
   }
@@ -281,18 +272,7 @@ export class JsonlStore {
       if (e.code === 'ENOENT') return [];
       throw e;
     }
-    const events = [];
-    const lines = raw.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (!lines[i].trim()) continue;
-      try {
-        events.push(JSON.parse(lines[i]));
-      } catch (e) {
-        const err = new Error(`readEvents: bad JSON at ${this.eventsPath}:${i + 1}: ${e.message}`);
-        err.code = 'E_CORRUPT_JSONL';
-        throw err;
-      }
-    }
+    const events = parseStrictLines(raw, 'readEvents', (i) => `${this.eventsPath}:${i + 1}`, false);
     return typeof limit === 'number' && limit >= 0 ? events.slice(-limit) : events;
   }
 }

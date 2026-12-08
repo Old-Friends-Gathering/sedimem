@@ -2,8 +2,8 @@
 
 > doc-kind: contract
 > doc-version: 1.4
-> verified-at: 2026-11-17
-> verified-against: versions/CURRENT（v1.4 / 1.4.0）
+> verified-at: 2026-12-08
+> verified-against: main @ 79aec35（origin/main）+ 本地分支 feat/v1.4.4-cli-compat（B14 与 Q2 去重重构后的工作区，未发布；§七基线数字为 2026-12-08 在该工作区实测）
 
 本文件是**门禁的权威说明**：每一项指标怎么算、阈值多少、失败时怎么处理、谁能改阈值。
 脚本是实现，本文件是契约——两者不一致时以本文件为准，并提 issue 修脚本。
@@ -23,7 +23,7 @@ cd "$(cat versions/CURRENT)" && node eval/run.js   # 行为（I1–I56）
 
 | 项 | 指标 | 阈值 | 失败含义 |
 |---|---|---|---|
-| `test (22)` / `test (24)` | `node --test 'tests/**/*.test.js'` | **0 失败**（2026-11-18 实测 870 用例） | 行为回归，或测试自身有竞态（历史上 I8 就因此偶发红，已修根因） |
+| `test (22)` / `test (24)` | `node --test 'tests/**/*.test.js'` | **0 失败**（2026-12-08 实测 1054 用例） | 行为回归，或测试自身有竞态（历史上 I8 就因此偶发红，已修根因） |
 | `eval (I1–I56)` | `eval/run.js` 退出码 | **全 PASS**（最近一次见 `eval/results/LATEST.json`） | 注入式行为契约破了：重复/冲突/过时/删除/投毒/配额/改写/并发/时区/遮蔽/裁决回路/中文改写等 56 条 |
 | `windows-smoke` | `node tools/windows-smoke.mjs`（`windows-latest`） | **全部 PASS** | Windows 真相层文件名 / 分库枚举 / `compact` / `nightly` 之一回归（见 §一.1） |
 | 关键指标 | `dupRatio` / `conflictRate` | `dupRatio = 0`；`conflictRate` 只允许由**真冲突用例**产生 | 冗余或冲突治理失效 |
@@ -65,8 +65,8 @@ cd "$(cat versions/CURRENT)" && node eval/run.js   # 行为（I1–I56）
 
 | ID | 检查 | 判定 | 为什么这条值得占一个门禁 |
 |---|---|---|---|
-| Q1 | 零运行时依赖 | 当前版本与 `packages/*` 的 `dependencies/devDependencies/peerDependencies/optionalDependencies` 全空；`type=module`；有 `engines.node`；`src/` 里无外部 `import`（冻结快照不在此列；adapters/plugin 在 G6 落地前不得引入运行时依赖） | 便携性是本项目的前提（三端装得上、无需联网装包）。想引库必须先改架构文档 |
-| Q2 | 源码规模 | 单文件 **≤ 900 行**；`src` 总量 **≤ 21000 行**（v1.4 P0b 新增 trust/taint、删除/profile、Web 鉴权、注入审计、隔离区与读预算约 2000 行；单文件硬线不动） | 防上帝模块。`api/service.js` 868 行已登记 v0.2 拆分 |
+| Q1 | 零运行时依赖 | 当前版本与 `packages/*` 的 `dependencies/devDependencies/peerDependencies/optionalDependencies` 全空；`type=module`；有 `engines.node`；`src/` 里无外部 `import`（冻结快照不在此列；adapters/plugin 在 G6 落地前不得引入运行时依赖） | 便携性是本项目的前提（多端装得上、无需联网装包）。想引库必须先改架构文档 |
+| Q2 | 源码规模 | 单文件 **≤ 900 行**；`src` 总量 **≤ 22000 行**（v1.4.4：多 CLI 会话捕获适配器与宿主注册表；此前 v1.4 P0b 为 trust/taint、删除/profile、Web 鉴权、注入审计、隔离区与读预算放宽过一次；单文件硬线不动） | 防上帝模块。`api/service.js` 868 行已登记 v0.2 拆分 |
 | Q3 | 测试清单 | 测试文件 ≥ 8；`tests/unit` 与 `tests/injection` 都非空 | 防"只有单元测试没有行为测试"或反之 |
 | Q4 | 评测对齐 | `eval/run.js` 里声明的每个 I 用例都要有注入测试文件；被引用的 `eval/cases/*.json` 必须存在 | 防"删了用例只留 runner 还显示全绿" |
 | Q5 | 契约覆盖 | `src/` 每个 `export` 必须出现在 `docs/`（不含 research）中；**≥ 90%** | 防"导出即隐形契约"。内部工具写进 docs/02 §3.8，对外 API 写正文 |
@@ -88,7 +88,7 @@ cd "$(cat versions/CURRENT)" && node eval/run.js   # 行为（I1–I56）
 | S1 | 个人绝对路径 | 全仓无 `/Users/<name>`、`/home/<name>`、`C:\Users\<name>`（`docs/research/readmes/` 快照豁免） | 公开仓库不泄露本机用户名/目录结构 |
 | S2 | 凭据/私钥 | 无 `ghp_`/`github_pat_`/`gho_`/`sk-`/`AKIA`/`xox?-`/`BEGIN PRIVATE KEY` | |
 | S3 | 内部资产 | 无公司内部域名后缀、无内网 IP 段（RFC1918 三段） | 公开仓库不泄露组织内部主机名与网段；规则模式见 `tools/security-check.mjs` S3 |
-| S4 | 配置模板可移植 | `versions/**` 内不得残留真实 home 路径 | 三端配置必须换机可用 |
+| S4 | 配置模板可移植 | `versions/**` 内不得残留真实 home 路径 | 多端配置必须换机可用 |
 | S5 | `.gitignore` | 必须覆盖 `.memo/`、`node_modules/`、`.DS_Store`、`*.log`、`.env` | 记忆正文永不入库 |
 | S6 | 许可证与元数据 | `LICENSE` 为 MIT 且版权行正确；`package.json` 有 `license` 与 `repository.url` | 可追溯性 |
 | S7 | 大文件/二进制 | 单文件 ≤ 1MB；非图片白名单内不得有 NUL 字节 | 防误提交数据库/日志/产物 |
@@ -153,13 +153,13 @@ Pages 构建是异步的（实测 2–5 分钟），脚本默认重试 20×15s�
   指标发生漂移就更新本文件（指标漂移本身就是信号，不要静默改阈值让数字好看）。
 - **禁止**：删除检查项、加 `// q-check-ignore` 式逃逸、把失败改成 warning 了事。
 
-## 七、当前基线（2026-11-17 实测，v1.4.0）
+## 七、当前基线（2026-12-08 实测，v1.4.4 本地分支）
 
 | 门禁 | 结果 |
 |---|---|
-| 单元 + 注入式 | **870 tests pass**（1 skipped，Windows 权限用例）（`node --test 'tests/**/*.test.js'`） |
-| 评测 | **eval I1–I56 全 PASS**（`node eval/run.js`；最近一次结果归档于 `eval/results/LATEST.json`，2026-11-17T04:06Z，56/56 通过） |
-| 质量 | **15/15**（Q1–Q11 + Q13–Q16） |
+| 单元 + 注入式 | **1054 tests**（1053 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-08 本地分支实跑，中性祖先链与本会话真实链两种环境同数）（`node --test 'tests/**/*.test.js'`） |
+| 评测 | **eval I1–I56 全 PASS**（`node eval/run.js`；2026-12-08 本地分支实跑 56 / 56；归档值 `eval/results/LATEST.json`（2026-11-18T15:33:59Z，56/56 通过）） |
+| 质量 | **15/15**（Q2：源码总量 21987/22000 行——两轮去重重构后回到上限内，上限未动；其余 Q1–Q16 达标） |
 | 安全 | 9/9（含 S9：src/web 无写接口、只绑回环） |
 | 覆盖率 | 数值不落盘，跑 `node tools/coverage-gate.mjs` 实时采集（阈值 lines ≥ 85% / branches ≥ 70% / functions ≥ 90%）；eval 基线见 `eval/results/LATEST.json` |
 | Windows | `tools/windows-smoke.mjs` 全 PASS（`windows-latest` job 见 §一.1） |
@@ -168,7 +168,8 @@ Pages 构建是异步的（实测 2–5 分钟），脚本默认重试 20×15s�
 > Q2 单文件上限仍是 900 行；源码总量上限的变动史：v0.4 从 9000 调到 12000（新增语义道 / 捕获 /
 > 分歧 / 注入 / 脱敏 / 搜索页共 8 个模块约 1450 行），v0.6 从 12000 调到 **13000**（新增会话临时库
 > `src/session/*` 约 450 行、`cli/session` 130 行、`core/record` 写侧契约约 60 行），v1.4 P0b 从 19000 调到 **21000**
-> （trust/taint、按来源删除、profile、Web 鉴权、注入审计、隔离区、读预算）。
+> （trust/taint、按来源删除、profile、Web 鉴权、注入审计、隔离区、读预算），v1.4.2 从 21000 调到 21200，
+> v1.4.4 从 21200 调到 **22000**（多 CLI 会话捕获适配器与宿主注册表）。
 > 放宽的始终是总量，不是单文件——理由是「宁要多个职责单一的小文件，不要一个变大的文件」。
 
 ### 覆盖率为何 exclude `src/cli/memo.js`

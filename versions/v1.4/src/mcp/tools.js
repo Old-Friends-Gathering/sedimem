@@ -5,6 +5,7 @@
  * memory_* 工具的纯数据（name/description/inputSchema）与 handler 在此；会话工具在 session-tools.js。
  */
 import { readFileSync } from 'node:fs';
+import { coded, invalid, notFound } from '../core/errors.js';
 import { isSessionScope } from '../session/lifecycle.js';
 import { dropService, getService, scopeToolHandler, SESSION_TOOL_DEFS } from './session-tools.js';
 import { sessionStatus } from '../session/lifecycle.js';
@@ -69,15 +70,31 @@ const SOURCE_PROPERTY = {
 };
 const AGENT_ALIAS_PROPERTY = { type: 'string', pattern: AGENT_PATTERN };
 
+/** inputSchema 样板收敛：返回的对象与手写 `{type:'object', properties, required?, additionalProperties:false}`
+ *  键序一致，JSON.stringify 后进 tools/list 与快照的文本逐字不变。 */
+function schemaOf(properties, required) {
+  return { type: 'object', properties, ...(required ? { required } : {}), additionalProperties: false };
+}
+
+/** 取任务库 service 并确认存在；不存在则丢弃缓存并抛 E_SESSION_NOT_FOUND
+ *  （memory_write 的「当前库是 session:」与「显式 scope=session:」两条路径共用，文案逐字不变）。 */
+async function requireSessionService(sc) {
+  const svc = await getService(sc);
+  if (sessionStatus({ service: svc }).status === 'unknown') {
+    dropService(sc);
+    throw coded('E_SESSION_NOT_FOUND', `任务库 ${sc} 不存在：先 memory_session_start({ title }) 创建，再写。`);
+  }
+  return svc;
+}
+
 /** 把 args 里的 source / agent 归一成 service 需要的 source 对象。
  *  冲突时抛 code='E_SOURCE_CONFLICT'。 */
 function normalizeSource(a) {
   if (a.source && a.agent !== undefined && a.source.agent !== a.agent) {
-    const e = new Error(
+    throw coded(
+      'E_SOURCE_CONFLICT',
       `E_SOURCE_CONFLICT: source.agent=${JSON.stringify(a.source.agent)} 与顶层 agent=${JSON.stringify(a.agent)} 不一致，请只传其一`,
     );
-    e.code = 'E_SOURCE_CONFLICT';
-    throw e;
   }
   if (a.source) {
     return { session: undefined, quote: undefined, ...a.source, agent: a.source.agent || a.agent || 'unknown' };
@@ -89,54 +106,36 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_write',
     description: '写入一条记忆到当前 scope；也可用 scope:"session:<id>" 一次性写入任务库（不改变当前库）。返回 action（created/noop_duplicate/noop_same_value/supersede/disputed）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        text: { type: 'string', description: '人类可读原句（必填，≤4000 字）' },
-        title: {
-          type: 'string',
-          description: '一句话标题（强烈建议填，≤40 字、单行）：图谱与 brief 上显示的就是它；不填会从 subject/正文里截，可读性差',
-        },
-        kind: { type: 'string', enum: ['fact', 'pref', 'decision', 'gotcha', 'state'] },
-        subject: { type: 'string' },
-        predicate: { type: 'string' },
-        value: { type: 'string' },
-        confidence: { type: 'number', minimum: 0, maximum: 1 },
-        tags: { type: 'array', items: { type: 'string' } },
-        privacy: { type: 'string', enum: ['private', 'shared'] },
-        scope: {
-          type: 'string',
-          pattern: '^session:[a-z0-9][a-z0-9._-]{0,63}$',
-          description: '可选：只接受任务库 session:<id>；传了就写该任务库，不改变当前分库。长期事实仍写当前库。',
-        },
-        agent: AGENT_ALIAS_PROPERTY,
-        source: SOURCE_PROPERTY,
+    inputSchema: schemaOf({
+      text: { type: 'string', description: '人类可读原句（必填，≤4000 字）' },
+      title: {
+        type: 'string',
+        description: '一句话标题（强烈建议填，≤40 字、单行）：图谱与 brief 上显示的就是它；不填会从 subject/正文里截，可读性差',
       },
-      required: ['text'],
-      additionalProperties: false,
-    },
+      kind: { type: 'string', enum: ['fact', 'pref', 'decision', 'gotcha', 'state'] },
+      subject: { type: 'string' },
+      predicate: { type: 'string' },
+      value: { type: 'string' },
+      confidence: { type: 'number', minimum: 0, maximum: 1 },
+      tags: { type: 'array', items: { type: 'string' } },
+      privacy: { type: 'string', enum: ['private', 'shared'] },
+      scope: {
+        type: 'string',
+        pattern: '^session:[a-z0-9][a-z0-9._-]{0,63}$',
+        description: '可选：只接受任务库 session:<id>；传了就写该任务库，不改变当前分库。长期事实仍写当前库。',
+      },
+      agent: AGENT_ALIAS_PROPERTY,
+      source: SOURCE_PROPERTY,
+    }, ['text']),
     handler: async (s, a, state) => {
       const source = normalizeSource(a);
       const { agent, source: _s, scope, ...rest } = a;
       let svc = s;
       if (!scope && state && isSessionScope(state.scope)) {
-        const cur = await getService(state.scope);
-        if (sessionStatus({ service: cur }).status === 'unknown') {
-          dropService(state.scope);
-          const e = new Error(`任务库 ${state.scope} 不存在：先 memory_session_start({ title }) 创建，再写。`);
-          e.code = 'E_SESSION_NOT_FOUND';
-          throw e;
-        }
+        await requireSessionService(state.scope);
       }
       if (scope) {
-        svc = await getService(scope);
-        const st = sessionStatus({ service: svc });
-        if (st.status === 'unknown') {
-          dropService(scope);
-          const e = new Error(`任务库 ${scope} 不存在：先 memory_session_start({ title }) 创建，再写。`);
-          e.code = 'E_SESSION_NOT_FOUND';
-          throw e;
-        }
+        svc = await requireSessionService(scope);
       }
       const r = await svc.write({ ...rest, source });
       return { text: `action=${r.action} id=${r.record.id}${r.supersededId ? ` superseded=${r.supersededId}` : ''}`, structured: r };
@@ -145,18 +144,13 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_search',
     description: '按关键词检索记忆（BM25）。默认只返回 active 且未过期的记录。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string' },
-        limit: { type: 'number', minimum: 1 },
-        kind: { type: 'string', enum: ['fact', 'pref', 'decision', 'gotcha', 'state'] },
-        asOf: { type: 'string', description: 'ISO-8601，返回当时有效版本' },
-        includeDisputed: { type: 'boolean' },
-      },
-      required: ['query'],
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      query: { type: 'string' },
+      limit: { type: 'number', minimum: 1 },
+      kind: { type: 'string', enum: ['fact', 'pref', 'decision', 'gotcha', 'state'] },
+      asOf: { type: 'string', description: 'ISO-8601，返回当时有效版本' },
+      includeDisputed: { type: 'boolean' },
+    }, ['query']),
     handler: (s, a) =>
       s.search(a.query, { limit: a.limit, kind: a.kind, asOf: a.asOf, includeDisputed: a.includeDisputed }).then((r) => {
         // B6 读预算：正文已是 ≤snippetChars 的片段；截断要显式告诉模型，别让它以为记忆只有这么短。
@@ -174,28 +168,21 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_brief',
     description: '返回当前 scope 的确定性 brief（Markdown，≤lines 行）。',
-    inputSchema: {
-      type: 'object',
-      properties: { lines: { type: 'number', minimum: 1 } },
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      lines: { type: 'number', minimum: 1 },
+    }),
     handler: (s, a) => s.brief(a).then((text) => ({ text })),
   },
   {
     name: 'memory_get',
     description: '按 id 取一条记忆记录。',
-    inputSchema: {
-      type: 'object',
-      properties: { id: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' } },
-      required: ['id'],
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      id: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
+    }, ['id']),
     handler: async (s, a) => {
       const record = await s.get(a.id);
       if (!record) {
-        const e = new Error(`E_NOT_FOUND: ${a.id}`);
-        e.code = 'E_NOT_FOUND';
-        throw e;
+        throw notFound(`E_NOT_FOUND: ${a.id}`);
       }
       // B5 读取审计：kind:'read' 进 events.jsonl，不进 items（不含被读内容）。
       await s._event('read', record.id, { surface: 'mcp', recordId: record.id });
@@ -205,19 +192,14 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_supersede',
     description: '用新值取代旧记录（旧记录追加 valid_to，新记录写入）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        oldId: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
-        value: { type: 'string' },
-        text: { type: 'string' },
-        agent: AGENT_ALIAS_PROPERTY,
-        source: SOURCE_PROPERTY,
-        reason: { type: 'string' },
-      },
-      required: ['oldId', 'value'],
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      oldId: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
+      value: { type: 'string' },
+      text: { type: 'string' },
+      agent: AGENT_ALIAS_PROPERTY,
+      source: SOURCE_PROPERTY,
+      reason: { type: 'string' },
+    }, ['oldId', 'value']),
     handler: (s, a) => {
       const source = normalizeSource(a);
       const { agent, source: _s, ...rest } = a;
@@ -229,16 +211,11 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_forget',
     description: '删除一条记忆（默认写墓碑，不物理删除）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
-        mode: { type: 'string', enum: ['tombstone', 'purge'] },
-        reason: { type: 'string' },
-      },
-      required: ['id'],
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      id: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
+      mode: { type: 'string', enum: ['tombstone', 'purge'] },
+      reason: { type: 'string' },
+    }, ['id']),
     handler: (s, a) =>
       s.forget({ id: a.id, mode: a.mode || 'tombstone', reason: a.reason }).then((r) => ({
         text: `forgot ${r.id}: ${r.status}`,
@@ -248,36 +225,26 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_curate',
     description: '离线裁决：action="export" 导出待裁决批次；action="apply" 应用裁决决定。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['export', 'apply'] },
-        limit: { type: 'number', minimum: 1 },
-        batchId: { type: 'string' },
-        decisions: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              pairIndex: { type: 'number', description: 'curate export 批次的 pair 下标（与 ids 二选一）' },
-              ids: {
-                type: 'array',
-                items: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
-                minItems: 2,
-                maxItems: 2,
-                description: 'memory_dedupe_scan 返回的 pairs[].aId/bId（与 pairIndex 二选一）',
-              },
-              decision: { type: 'string', enum: ['a_wins', 'b_wins', 'merge', 'keep_both'] },
-              note: { type: 'string' },
-            },
-            required: ['decision'],
-            additionalProperties: false,
+    inputSchema: schemaOf({
+      action: { type: 'string', enum: ['export', 'apply'] },
+      limit: { type: 'number', minimum: 1 },
+      batchId: { type: 'string' },
+      decisions: {
+        type: 'array',
+        items: schemaOf({
+          pairIndex: { type: 'number', description: 'curate export 批次的 pair 下标（与 ids 二选一）' },
+          ids: {
+            type: 'array',
+            items: { type: 'string', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$' },
+            minItems: 2,
+            maxItems: 2,
+            description: 'memory_dedupe_scan 返回的 pairs[].aId/bId（与 pairIndex 二选一）',
           },
-        },
+          decision: { type: 'string', enum: ['a_wins', 'b_wins', 'merge', 'keep_both'] },
+          note: { type: 'string' },
+        }, ['decision']),
       },
-      required: ['action'],
-      additionalProperties: false,
-    },
+    }, ['action']),
     handler: (s, a) => {
       if (a.action === 'export') {
         return s.curateExport({ limit: a.limit }).then((batch) => ({
@@ -290,9 +257,7 @@ const MEMORY_TOOL_DEFS = [
       // 或 pairIndex + batchId（来自 memory_curate export 的批次）。混合形状交给 service 拒绝。
       const allIdsShape = decisions.length > 0 && decisions.every((d) => d && Array.isArray(d.ids));
       if (!a.batchId && !allIdsShape) {
-        const e = new Error('E_INVALID_RECORD: apply 需要 batchId（批次形状）或全部 decisions 带 ids（扫描形状）');
-        e.code = 'E_INVALID_RECORD';
-        throw e;
+        throw invalid('E_INVALID_RECORD: apply 需要 batchId（批次形状）或全部 decisions 带 ids（扫描形状）');
       }
       return s.curateApply({ batchId: a.batchId, decisions }).then((r) => ({
         text: `applied ${r.applied.filter((x) => x.applied).length} decisions`,
@@ -304,20 +269,14 @@ const MEMORY_TOOL_DEFS = [
     name: 'memory_dedupe_scan',
     description:
       '只读扫描近重复候选簇（裁决 22/23）：按 slot 分组 + 两两相似度并查集聚簇，返回候选供 Agent 裁决。绝不改数据。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        threshold: { type: 'number', minimum: 0, maximum: 1, description: 'containment 阈值，默认 policy.dedupe.scanThreshold=0.45' },
-        diceThreshold: { type: 'number', minimum: 0, maximum: 1, description: '字符二元组 Dice 阈值（中文改写召回），默认 policy.dedupe.scanDiceThreshold=0.15' },
-        limit: { type: 'number', minimum: 1, description: '最多返回簇数，默认 50' },
-      },
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      threshold: { type: 'number', minimum: 0, maximum: 1, description: 'containment 阈值，默认 policy.dedupe.scanThreshold=0.45' },
+      diceThreshold: { type: 'number', minimum: 0, maximum: 1, description: '字符二元组 Dice 阈值（中文改写召回），默认 policy.dedupe.scanDiceThreshold=0.15' },
+      limit: { type: 'number', minimum: 1, description: '最多返回簇数，默认 50' },
+    }),
     handler: (s, a) => {
       if (typeof s.dedupeScan !== 'function') {
-        const e = new Error('E_MISSING_DEDUPE_SCAN: MemoryService 尚未提供 dedupeScan（src/api/service.js 同事并行实现中）');
-        e.code = 'E_MISSING_DEDUPE_SCAN';
-        throw e;
+        throw coded('E_MISSING_DEDUPE_SCAN', 'E_MISSING_DEDUPE_SCAN: MemoryService 尚未提供 dedupeScan（src/api/service.js 同事并行实现中）');
       }
       return s.dedupeScan({ threshold: a.threshold, diceThreshold: a.diceThreshold, limit: a.limit }).then((r) => ({
         text:
@@ -337,7 +296,7 @@ const MEMORY_TOOL_DEFS = [
   {
     name: 'memory_stats',
     description: '返回当前 scope 的统计（total/active/superseded/disputed/tombstoned/dupRatio/conflictRate/avgHits）。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    inputSchema: schemaOf({}),
     handler: (s) => s.stats().then((r) => ({ text: JSON.stringify(r), structured: r })),
   },
   {
@@ -349,16 +308,11 @@ const MEMORY_TOOL_DEFS = [
       '常驻进程（如 DSH 的 MCP server）cwd 固定，会导致「同一个项目被记到不同分库」。' +
       '当你要与其它客户端共享同一分库时：先 get 看当前值，再 use({path:"<项目根目录>"}) 对齐（解析规则与 cwd 自动解析完全一致）。' +
       '选择按客户端持久化到 $MEMO_HOME/.scope.<client>.json，重启后本客户端仍生效；传 scope 可直接指定（repo:名字 / dir:名字 / session:<id>）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['get', 'use'], description: 'get=查看当前 scope；use=切换' },
-        path: { type: 'string', description: 'use 时可选：项目根目录（按与 cwd 相同的规则解析成 repo:/dir:）' },
-        scope: { type: 'string', description: 'use 时可选：显式 scope，形如 repo:my-project / dir:work / session:<id>' },
-      },
-      required: ['action'],
-      additionalProperties: false,
-    },
+    inputSchema: schemaOf({
+      action: { type: 'string', enum: ['get', 'use'], description: 'get=查看当前 scope；use=切换' },
+      path: { type: 'string', description: 'use 时可选：项目根目录（按与 cwd 相同的规则解析成 repo:/dir:）' },
+      scope: { type: 'string', description: 'use 时可选：显式 scope，形如 repo:my-project / dir:work / session:<id>' },
+    }, ['action']),
     handler: (s, a, ctx) => scopeToolHandler(a, ctx),
   },
 ];

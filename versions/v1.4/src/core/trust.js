@@ -37,12 +37,8 @@ export function trustRank(value) {
  * @param {...(string|undefined|null)} levels
  */
 export function weakestTrust(...levels) {
-  let out = null;
-  for (const level of levels) {
-    if (!isTrustLevel(level)) continue;
-    if (out === null || trustRank(level) > trustRank(out)) out = level;
-  }
-  return out ?? DEFAULT_TRUST;
+  const valid = levels.filter(isTrustLevel);
+  return valid.length ? valid.reduce((a, b) => (trustRank(b) > trustRank(a) ? b : a)) : DEFAULT_TRUST;
 }
 
 /**
@@ -82,11 +78,9 @@ export function normalizeTaint(taint) {
  * @returns {string[]}
  */
 export function unionTaint(...lists) {
-  const out = new Set();
-  for (const list of lists) {
-    for (const item of normalizeTaint(list)) out.add(item);
-  }
-  return [...out].sort();
+  // 只并数组（非数组的列表整项忽略，与旧的逐个归一一致）；concat 不展开嵌套数组，嵌套元素交给
+  // normalizeTaint 当非字符串项过滤。
+  return normalizeTaint([].concat(...lists.filter(Array.isArray)));
 }
 
 /**

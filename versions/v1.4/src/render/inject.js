@@ -21,6 +21,7 @@
 //  - 本文件纯读：不写 items/events（注入审计事件由调用方在服务层写，见 `memo inject`）。
 
 import { effectiveTrust } from '../core/trust.js';
+import { invalidArg } from '../core/errors.js';
 import { createHash } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -195,14 +196,10 @@ export async function buildInjection(
   clock = {},
 ) {
   if (typeof memoHome !== 'string' || memoHome === '') {
-    const err = new Error('buildInjection: memoHome is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('buildInjection: memoHome is required');
   }
   if (typeof scope !== 'string' || scope === '') {
-    const err = new Error('buildInjection: scope is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('buildInjection: scope is required');
   }
   const now = typeof clock.now === 'function' ? clock.now() : Date.now();
   const asOfIso = typeof asOf === 'string' && asOf !== '' ? asOf : new Date(now).toISOString();

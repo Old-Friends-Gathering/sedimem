@@ -1,21 +1,10 @@
 // hygiene/quota.js — 配额淘汰：只选墓碑候选，绝不物理删
 // value = kindWeight × hits × recencyDecay × confidence，单调性可测。
 
-import { readFileSync } from 'node:fs';
 import { monotonicDecay } from './conflict.js';
-
-/**
- * 策略单一来源（裁决 20）：优先 src/config/policy.js 的 loadPolicy()，
- * 缺失时回退直接读 config/policy.json；构造参数仍可覆盖。
- */
-async function loadPolicySafe() {
-  try {
-    const m = await import('../config/policy.js');
-    if (typeof m.loadPolicy === 'function') return m.loadPolicy();
-  } catch { /* 模块缺失 → 回退 */ }
-  const url = new URL('../../config/policy.json', import.meta.url);
-  return JSON.parse(readFileSync(url, 'utf8'));
-}
+// 策略单一来源（裁决 20）：loadPolicySafe 唯一实现在 policy-loader.js；构造参数仍可覆盖。
+import { loadPolicySafe } from './policy-loader.js';
+import { invalid, coded } from '../core/errors.js';
 
 const POLICY = await loadPolicySafe();
 
@@ -23,9 +12,7 @@ export class QuotaPolicy {
   /** @param {{maxActive?: number, kindWeight?: Record<string,number>, recencyHalfLifeMs?: number}} opts */
   constructor({ maxActive = POLICY?.quota?.maxActive ?? 5000, kindWeight, recencyHalfLifeMs } = {}) {
     if (!Number.isInteger(maxActive) || maxActive < 1) {
-      const err = new Error(`QuotaPolicy: maxActive must be a positive integer, got ${maxActive}`);
-      err.code = 'E_INVALID_QUOTA';
-      throw err;
+      throw coded('E_INVALID_QUOTA', `QuotaPolicy: maxActive must be a positive integer, got ${maxActive}`);
     }
     this.maxActive = maxActive;
     // 裁决 49：缺省权重来自 policy.kinds（kinds 优先、旧 kindWeight 兜底）；显式注入仍然优先（测试用）。
@@ -49,33 +36,23 @@ export class QuotaPolicy {
    */
   value(record, clock) {
     if (!record || typeof record !== 'object') {
-      const err = new Error('value: record is required');
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid('value: record is required');
     }
     if (typeof clock?.nowMs !== 'function') {
-      const err = new Error('value: clock.nowMs is required');
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid('value: clock.nowMs is required');
     }
     const weight = this.kindWeight[record.kind];
     if (typeof weight !== 'number' || !Number.isFinite(weight)) {
-      const err = new Error(`value: unknown kind ${record.kind}`);
-      err.code = 'E_INVALID_KIND';
-      throw err;
+      throw coded('E_INVALID_KIND', `value: unknown kind ${record.kind}`);
     }
     const hits = Number(record.hits ?? 0);
     const confidence = Number(record.confidence ?? 0);
     if (!Number.isFinite(hits) || hits < 0 || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
-      const err = new Error(`value: bad hits/confidence on ${record.id}`);
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid(`value: bad hits/confidence on ${record.id}`);
     }
     const createdAtMs = Date.parse(record.createdAt);
     if (!Number.isFinite(createdAtMs)) {
-      const err = new Error(`value: bad createdAt on ${record.id}`);
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid(`value: bad createdAt on ${record.id}`);
     }
     const recency = monotonicDecay(Math.max(0, clock.nowMs() - createdAtMs), this.recencyHalfLifeMs);
     return weight * hits * recency * confidence;
@@ -89,14 +66,10 @@ export class QuotaPolicy {
    */
   selectEvictions(records, { max = this.maxActive } = {}) {
     if (!Array.isArray(records)) {
-      const err = new Error('selectEvictions: records must be an array');
-      err.code = 'E_INVALID_RECORD';
-      throw err;
+      throw invalid('selectEvictions: records must be an array');
     }
     if (!Number.isInteger(max) || max < 0) {
-      const err = new Error(`selectEvictions: max must be a non-negative integer, got ${max}`);
-      err.code = 'E_INVALID_QUOTA';
-      throw err;
+      throw coded('E_INVALID_QUOTA', `selectEvictions: max must be a non-negative integer, got ${max}`);
     }
     const active = records.filter((r) => r && r.status === 'active');
     if (active.length <= max) return [];

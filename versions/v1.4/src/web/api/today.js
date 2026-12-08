@@ -1,23 +1,19 @@
 // web/api/today.js — /api/today 端点：当日动作统计 + 时间线行构造（从 web/handlers.js 拆出）。
 
-import { dayWindow, parseTzOffset, parseDateArg, todayInTz, recordIndex, decisionKey, makeLabel } from './shared.js';
+import { classifyEvent, dayWindow, parseTzOffset, parseDateArg, todayInTz, recordIndex, decisionKey, makeLabel } from './shared.js';
 
 /** 统计一天的动作数（裁决类按「一次裁决」计，而不是按写盘条数）。 */
 function countActions(events) {
   const counts = { created: 0, superseded: 0, forgotten: 0, merged: 0, hit: 0 };
   const seenDecision = new Set();
   for (const ev of events) {
-    const d = ev.detail ?? {};
-    if (ev.op === 'write' && d.action === 'created') counts.created++;
-    else if (ev.op === 'supersede') counts.superseded++;
-    else if (ev.op === 'forget') counts.forgotten++;
-    else if (ev.op === 'curate_apply') {
-      if (d.side === 'loser') continue;
-      const key = decisionKey(ev);
-      if (seenDecision.has(key)) continue;
-      seenDecision.add(key);
-      counts.merged++;
-    } else if (ev.op === 'hit') counts.hit++;
+    // forget/hit 是 today 独有的计数类；created/superseded/merged 的口径与 /api/timeline 共用
+    if (ev.op === 'forget') counts.forgotten++;
+    else if (ev.op === 'hit') counts.hit++;
+    else {
+      const kind = classifyEvent(ev, seenDecision);
+      if (kind) counts[kind]++;
+    }
   }
   return counts;
 }

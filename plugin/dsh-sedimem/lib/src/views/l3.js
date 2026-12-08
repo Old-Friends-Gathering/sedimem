@@ -13,6 +13,7 @@
 
 /** ULID 形状（与 core/ids.js 同源判定，不重抄字符表） */
 import { isId } from '../core/ids.js';
+import { invalidArg } from '../core/errors.js';
 // 与 buildL2 用同一个归一化，避免「视图在 / 视图缺」两种分组结果不一致
 import { normalizeText } from '../core/hash.js';
 
@@ -85,9 +86,7 @@ function coveredIds(records) {
  */
 export function planL3(records, blocks, { policy, now } = {}) {
   if (!Array.isArray(records)) {
-    const err = new Error('planL3: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('planL3: records must be an array');
   }
   const batchSize = Number.isInteger(policy?.l3?.batchSize) && policy.l3.batchSize > 0
     ? policy.l3.batchSize : DEFAULT_BATCH_SIZE;
@@ -201,9 +200,7 @@ function toNowMs(now) {
     const t = Date.parse(now);
     if (Number.isFinite(t)) return t;
   }
-  const err = new Error('buildL3Record: now (Date|number|ISO string) is required');
-  err.code = 'E_INVALID_ARG';
-  throw err;
+  throw invalidArg('buildL3Record: now (Date|number|ISO string) is required');
 }
 
 /**
@@ -219,9 +216,7 @@ function toNowMs(now) {
  */
 export function buildL3Record(draft, { now, policy } = {}) {
   if (!draft || typeof draft !== 'object') {
-    const err = new Error('buildL3Record: draft must be an object');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('buildL3Record: draft must be an object');
   }
   const nowMs = toNowMs(now);
   const ttlMs = Number.isFinite(policy?.l3?.ttlMs) && policy.l3.ttlMs > 0
@@ -251,9 +246,7 @@ export function buildL3Record(draft, { now, policy } = {}) {
  */
 export function traceL3(l3Record, records) {
   if (!Array.isArray(records)) {
-    const err = new Error('traceL3: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('traceL3: records must be an array');
   }
   const refs = Array.isArray(l3Record?.sourceRefs)
     ? l3Record.sourceRefs.map(String)

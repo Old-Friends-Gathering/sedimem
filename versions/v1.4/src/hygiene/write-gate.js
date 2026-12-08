@@ -1,26 +1,14 @@
 // hygiene/write-gate.js — 写路径判定的唯一策略点（契约见 docs/02-data-model-and-contract.md §3）
 // 只吃 record + candidates[]，不 import storage。fail-loud：异常均带 err.code。
 
-import { readFileSync } from 'node:fs';
 import { normalizeText } from '../core/hash.js';
+import { invalid } from '../core/errors.js';
 import { decideConflict, sameSlot, textSimilarity } from './conflict.js';
+// 策略单一来源（裁决 20）：loadPolicySafe 唯一实现在 policy-loader.js；ctx 仍可覆盖（nearDupThresholdOf）。
+import { loadPolicySafe } from './policy-loader.js';
 
 /** 测试与下游直接从 write-gate 取用（定义见 conflict.js） */
 export { textSimilarity };
-
-/**
- * 策略单一来源（裁决 20）：优先 src/config/policy.js 的 loadPolicy()；
- * 该模块尚不存在时回退到直接读 config/policy.json（裁决 5 的 URL 定位）。
- * 均允许调用方通过 ctx 覆盖。
- */
-async function loadPolicySafe() {
-  try {
-    const m = await import('../config/policy.js');
-    if (typeof m.loadPolicy === 'function') return m.loadPolicy();
-  } catch { /* 模块缺失 → 回退 */ }
-  const url = new URL('../../config/policy.json', import.meta.url);
-  return JSON.parse(readFileSync(url, 'utf8'));
-}
 
 const POLICY = await loadPolicySafe();
 
@@ -54,24 +42,16 @@ function isUnstructured(r) {
  */
 export function decideWrite(record, candidates, ctx = {}) {
   if (!record || typeof record !== 'object') {
-    const err = new Error('decideWrite: record is required');
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid('decideWrite: record is required');
   }
   if (!Array.isArray(candidates)) {
-    const err = new Error('decideWrite: candidates must be an array');
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid('decideWrite: candidates must be an array');
   }
   if (!ctx || typeof ctx.clock?.now !== 'function') {
-    const err = new Error('decideWrite: ctx.clock is required');
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid('decideWrite: ctx.clock is required');
   }
   if (!record.contentHash || !record.contentHash.startsWith('sha256:')) {
-    const err = new Error(`decideWrite: bad contentHash on record ${record.id}`);
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid(`decideWrite: bad contentHash on record ${record.id}`);
   }
 
   const inScope = candidates.filter((c) => c && c.scope === record.scope);

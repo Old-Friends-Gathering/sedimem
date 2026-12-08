@@ -13,12 +13,10 @@ import {
   getService, closeAllServices, initConnScope, makeServiceFacade,
 } from './session-tools.js';
 import { checkMcpToken, createMcpTokenGate } from './token-gate.js';
+import { coded } from '../core/errors.js';
 import { postToolAutoCapture, startAutoCaptureWatcher } from '../session/auto-capture.js';
 // 架构边界基线：mcp → session/cli-support 的边由本文件持有（tests/unit/arch-boundaries.test.js）
 import { PROMOTE_KINDS } from '../session/cli-support.js';
-
-// 兼容导出：插件与测试从 server.js import 这些名字（原实现拆到 tools.js）
-export { validateArgs, MAX_LINE_BYTES, INSTRUCTIONS, SERVER_INFO, PROMOTE_KINDS };
 
 /**
  * 解析 server 参数（B6）：`memo mcp --surface core|all [--session-tools]`。
@@ -37,16 +35,12 @@ export function parseServerArgs(argv = []) {
     if (a === '--surface' || a.startsWith('--surface=')) {
       const value = a === '--surface' ? argv[++i] : a.slice('--surface='.length);
       if (value !== 'core' && value !== 'all') {
-        const err = new Error(`--surface 只接受 core|all，收到 ${JSON.stringify(value)}`);
-        err.code = 'E_USAGE';
-        throw err;
+        throw coded('E_USAGE', `--surface 只接受 core|all，收到 ${JSON.stringify(value)}`);
       }
       surface = value;
       continue;
     }
-    const err = new Error(`未知参数: ${a}`);
-    err.code = 'E_USAGE';
-    throw err;
+    throw coded('E_USAGE', `未知参数: ${a}`);
   }
   return { surface, sessionTools, help };
 }
@@ -139,7 +133,8 @@ async function handleMessage(msg, _service, state) {
         // 挂车自动捕获（issue #223）：session scope + 候选工具调用成功后，检查绑定转录是否
         // 增长并按守卫链决定是否入账。fail-closed —— 任何失败只记进 structuredContent.autoCapture，
         // 绝不影响主调用的返回（docs/06 §22.1）。
-        const autoCap = await postToolAutoCapture({ state, toolName, args });
+        // meta（params._meta）：宿主可能随每次调用下发自己的会话 id（agy 实测形态，B14）。
+        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: params && params._meta });
         if (autoCap) result.structuredContent = { ...(result.structuredContent ?? {}), autoCapture: autoCap };
         return rpcResult(id, result);
       } catch (err) {
@@ -235,29 +230,24 @@ async function main() {
       });
   });
 
-  const shutdown = async () => {
-    rl.close();
+  // 排空在途请求后统一退出；SIGINT/SIGTERM 先关 readline，stdin EOF（客户端断开）不重复关。
+  const drainAndExit = async (stopIdle) => {
     while (inFlight > 0) await new Promise((r) => setTimeout(r, 10));
     try {
-      idleDeriver.stop();
+      if (stopIdle) idleDeriver.stop();
       autoWatcher.stop();
       await closeAllServices();
     } finally {
       process.exit(0);
     }
   };
+  const shutdown = async () => {
+    rl.close();
+    await drainAndExit(true);
+  };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-  // stdin EOF（客户端断开）→ 排空在途请求后正常退出
-  rl.on('close', async () => {
-    while (inFlight > 0) await new Promise((r) => setTimeout(r, 10));
-    try {
-      autoWatcher.stop();
-      await closeAllServices();
-    } finally {
-      process.exit(0);
-    }
-  });
+  rl.on('close', () => drainAndExit(false));
 }
 
 main().catch((err) => {

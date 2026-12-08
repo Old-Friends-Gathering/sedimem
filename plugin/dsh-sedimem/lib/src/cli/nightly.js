@@ -19,39 +19,20 @@ import os from 'node:os';
 import fsp from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { metricsFileName, briefFileName } from '../config/paths.js';
+import { coded, invalidArg } from '../core/errors.js';
+import { parseArgs } from './commands/args.js';
 
 const USAGE = `nightly —— memo 确定性夜间整合
 
 用法: node src/cli/nightly.js [--dry-run] [--json] [--scope repo:x]
 环境: MEMO_HOME（默认 ~/.memo）、MEMO_SCOPE（强制指定 scope）`;
 
-function failLoud(code, message) {
-  const e = new Error(message);
-  e.code = code;
-  throw e;
-}
-
-function parseArgv(argv) {
-  const opts = Object.create(null);
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith('--')) failLoud('E_USAGE', `无法识别的参数: ${a}\n${USAGE}`);
-    const key = a.slice(2);
-    const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--')) {
-      opts[key] = next;
-      i++;
-    } else opts[key] = true;
-  }
-  return opts;
-}
-
 async function loadService(scope) {
   let mod;
   try {
     mod = await import('../api/service.js');
   } catch (err) {
-    failLoud(
+    throw coded(
       'E_MISSING_SERVICE',
       `无法加载 MemoryService (src/api/service.js)：${err.message}。nightly 依赖该模块，请待其就绪后重试。`
     );
@@ -68,13 +49,13 @@ async function loadPolicy() {
   try {
     mod = await import('../config/policy.js');
   } catch (err) {
-    failLoud(
+    throw coded(
       'E_MISSING_POLICY',
       `无法加载策略模块 (src/config/policy.js)：${err.message}。裁决 #20 要求策略单一来源，nightly 不携带本地副本。`
     );
   }
   if (typeof mod.loadPolicy !== 'function') {
-    failLoud('E_MISSING_POLICY', 'src/config/policy.js 未导出 loadPolicy()。');
+    throw coded('E_MISSING_POLICY', 'src/config/policy.js 未导出 loadPolicy()。');
   }
   return mod.loadPolicy();
 }
@@ -88,8 +69,7 @@ async function findExpired(records) {
 
 /** enforceQuota 返回形状适配：容忍 {evicted:[ids]} / {ids:[...]} / [ids] / {count:n}。 */
 function extractEvictedIds(result) {
-  if (Array.isArray(result)) return result.map((x) => (typeof x === 'string' ? x : x?.id ?? String(x)));
-  const arr = result?.evicted ?? result?.ids ?? result?.records;
+  const arr = Array.isArray(result) ? result : (result?.evicted ?? result?.ids ?? result?.records);
   if (Array.isArray(arr)) return arr.map((x) => (typeof x === 'string' ? x : x?.id ?? String(x)));
   if (typeof result?.count === 'number') return result.count;
   return [];
@@ -164,11 +144,7 @@ function hysteresisOpt(policy, key) {
  * @returns {Array<{kind:string,samples:number,medianMs:number|null,suggestedHalfLifeMs:number|null,note?:string}>}
  */
 export function calibrateDecay({ records, policy, now } = {}) {
-  if (!Array.isArray(records)) {
-    const err = new Error('calibrateDecay: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
+  if (!Array.isArray(records)) throw invalidArg('calibrateDecay: records must be an array');
   const minSamples = minSamplesOf(policy);
   // 按 kind 分桶：只看已被 superseded 的记录（active 记录的存活时长还没结束，属删失样本）
   const byKind = new Map();
@@ -207,11 +183,7 @@ export function calibrateDecay({ records, policy, now } = {}) {
  * @returns {'on'|'off'}
  */
 export function hysteresisState({ ratio, prev, policy } = {}) {
-  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
-    const err = new Error('hysteresisState: ratio must be a finite number');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) throw invalidArg('hysteresisState: ratio must be a finite number');
   const enter = hysteresisOpt(policy, 'enterRatio');
   const exit = hysteresisOpt(policy, 'exitRatio');
   if (ratio >= enter) return 'on';
@@ -239,13 +211,16 @@ async function main() {
     process.stdout.write(USAGE + '\n');
     return 0;
   }
-  const opts = parseArgv(argv);
+  // flagsOnly：直跑壳不接受位置参数（原本地 parseArgv 就地报 E_USAGE）；`--` 也不作分隔符。
+  // parseArgs 取自叶子模块 commands/args.js（不经 shared.js 在模块加载期读策略）。
+  const { opts } = parseArgs(argv, { flagsOnly: USAGE });
   const dryRun = Boolean(opts['dry-run']);
   const asJson = Boolean(opts.json);
 
   const memoHome = process.env.MEMO_HOME || path.join(os.homedir(), '.memo');
   const policy = await loadPolicy(); // 裁决 #20：策略单一来源（本文件不写死任何阈值）
-  const service = await loadService(opts.scope === true ? undefined : opts.scope);
+  const scopeOpt = opts.scope === true ? undefined : opts.scope;
+  const service = await loadService(scopeOpt);
 
   const plan = { date: new Date().toISOString().slice(0, 10), dryRun, expired: [], evicted: [], hitsFlushed: 0, briefPath: null, briefLines: 0, metrics: null, dedupe: null };
   try {
@@ -253,7 +228,6 @@ async function main() {
     // 通过 StoragePort（JsonlStore.loadScope，fold 后最后一行胜出）只读真相层（裁决 #10 例外）。
     const { JsonlStore } = await import('../storage/jsonl-store.js');
     const { resolveScope } = await import('../core/scope.js');
-    const scopeOpt = opts.scope === true ? undefined : opts.scope;
     const { scope } = scopeOpt
       ? { scope: scopeOpt }
       : resolveScope({ env: process.env });
@@ -331,10 +305,8 @@ async function main() {
       };
     }
 
-    // 5) metrics 快照
-    const stats = dryRun
-      ? await service.stats() // dry-run 未写盘，统计即当前态
-      : await service.stats();
+    // 5) metrics 快照（dry-run 未写盘，统计即当前态——原三元两分支本就相同，合并）
+    const stats = await service.stats();
 
     // 检索健康指标（issue #36，裁决 52）：当天（同一 date 窗口）的 search 事件聚合。
     // 口径：searchCount=事件数；noHitRate=hits===0 占比；staleHitRate=staleHits>0 占比；

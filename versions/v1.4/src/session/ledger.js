@@ -16,10 +16,13 @@ import {
   appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { systemClock } from '../core/clock.js';
+import { clockMs, systemClock } from '../core/clock.js';
+import { coded } from '../core/errors.js';
+import { parseJsonl } from '../core/jsonl.js';
 import { newId } from '../core/ids.js';
 import { withLock } from '../storage/lock.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
+import { formatSessionStamp } from './lifecycle.js';
 
 /** index.json 的版本号（结构变更时递增） */
 export const INDEX_VERSION = 1;
@@ -40,15 +43,9 @@ export const SEGMENT_LIMITS = Object.freeze({
   nextSteps: 5,
 });
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
 function requireMemoHome(memoHome) {
   if (typeof memoHome !== 'string' || memoHome === '') {
-    throw err('E_INVALID_ARG', `memoHome 必须是非空字符串，收到 ${JSON.stringify(memoHome)}`);
+    throw coded('E_INVALID_ARG', `memoHome 必须是非空字符串，收到 ${JSON.stringify(memoHome)}`);
   }
 }
 
@@ -56,7 +53,7 @@ function requireMemoHome(memoHome) {
 function requireTaskId(taskId) {
   if (typeof taskId !== 'string' || taskId === '' || taskId === '.' || taskId === '..'
     || /[/\\\0]/.test(taskId)) {
-    throw err('E_INVALID_ARG', `taskId 必须是单段目录名，收到 ${JSON.stringify(taskId)}`);
+    throw coded('E_INVALID_ARG', `taskId 必须是单段目录名，收到 ${JSON.stringify(taskId)}`);
   }
 }
 
@@ -84,22 +81,22 @@ function indexFilePath(memoHome, taskId) {
 /** 段记录结构性校验：区间合法 + anchor 指向真实文件 + summary 非空（SPEC §2 不变式） */
 function validateSegment(segment) {
   if (!segment || typeof segment !== 'object' || Array.isArray(segment)) {
-    throw err('E_INVALID_ARG', `appendSegment: segment 必须是对象，收到 ${typeof segment}`);
+    throw coded('E_INVALID_ARG', `appendSegment: segment 必须是对象，收到 ${typeof segment}`);
   }
   const { fromSeq, toSeq, anchor, summary } = segment;
   if (!Number.isInteger(fromSeq) || !Number.isInteger(toSeq)) {
-    throw err('E_INVALID_ARG',
+    throw coded('E_INVALID_ARG',
       `appendSegment: fromSeq/toSeq 必须是整数，收到 ${JSON.stringify(fromSeq)} / ${JSON.stringify(toSeq)}`);
   }
   if (fromSeq < 0 || fromSeq >= toSeq) {
-    throw err('E_INVALID_ARG', `appendSegment: 需要 0 <= fromSeq < toSeq，收到 [${fromSeq}, ${toSeq})`);
+    throw coded('E_INVALID_ARG', `appendSegment: 需要 0 <= fromSeq < toSeq，收到 [${fromSeq}, ${toSeq})`);
   }
   if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)
     || typeof anchor.path !== 'string' || anchor.path === '') {
-    throw err('E_INVALID_ARG', 'appendSegment: anchor 必填且必须指向真实文件（anchor.path 非空字符串）');
+    throw coded('E_INVALID_ARG', 'appendSegment: anchor 必填且必须指向真实文件（anchor.path 非空字符串）');
   }
   if (typeof summary !== 'string' || summary.trim() === '') {
-    throw err('E_INVALID_ARG', 'appendSegment: summary 必填且非空（规则模式也要有兜底摘要）');
+    throw coded('E_INVALID_ARG', 'appendSegment: summary 必填且非空（规则模式也要有兜底摘要）');
   }
 }
 
@@ -154,7 +151,7 @@ export async function deleteSegment({ memoHome, taskId, id, reason = '', clock =
   requireMemoHome(memoHome);
   requireTaskId(taskId);
   if (typeof id !== 'string' || id === '') {
-    throw err('E_INVALID_ARG', `deleteSegment: id 必须是非空字符串，收到 ${JSON.stringify(id)}`);
+    throw coded('E_INVALID_ARG', `deleteSegment: id 必须是非空字符串，收到 ${JSON.stringify(id)}`);
   }
   return withLock(memoHome, async () => {
     const { segments } = readSegments({ memoHome, taskId });
@@ -164,14 +161,11 @@ export async function deleteSegment({ memoHome, taskId, id, reason = '', clock =
       const raw = existsSync(segmentsFile(memoHome, taskId))
         ? readFileSync(segmentsFile(memoHome, taskId), 'utf8')
         : '';
-      const already = raw.split('\n').some((line) => {
-        try {
-          const r = JSON.parse(line.trim());
-          return r && r.kind === 'segment-tombstone' && r.id === id;
-        } catch { return false; }
-      });
+      const already = parseJsonl(raw).records.some(
+        (r) => r.kind === 'segment-tombstone' && r.id === id,
+      );
       if (already) return { id, alreadyDeleted: true };
-      throw err('E_SEGMENT_NOT_FOUND', `deleteSegment: 段 ${id} 不存在`);
+      throw coded('E_SEGMENT_NOT_FOUND', `deleteSegment: 段 ${id} 不存在`);
     }
     const file = segmentsFile(memoHome, taskId);
     appendFileSync(file, JSON.stringify({
@@ -270,22 +264,85 @@ export function readIndex({ memoHome, taskId } = {}) {
 }
 
 /**
+ * 锚有效性判定（B9，唯一实现——coveredSeqs / staleSegmentIds / expand.js 都走这里）：
+ * 一个锚在该转录的当前内容下是否仍然有效。
+ *   - 锚不带 generation（DSH / Codex / agy 的段、历史段）→ 恒为有效（行为不变）。
+ *   - 锚带 generation：anchor.generation === generation 才可能有效（不同代际 = 文件开头被改写）。
+ *   - 锚带 fromUuid：区间第一条 turn（seq === anchor.fromSeq）的 uuid 必须相等（越界即无效）。
+ *   - 锚带 toUuid：区间最后一条 turn（seq === anchor.toSeq - 1，toSeq 是半开区间上界）的 uuid
+ *     必须相等。
+ * @param {object|null} anchor 段的 anchor（{path, fromSeq, toSeq, generation?, fromUuid?, toUuid?}）
+ * @param {{generation?: string, turns?: Array<{turn: object, seq: number}>}} ctx
+ *   turns 是 capture.js 的 turnsWithSeq(turns) 结果（capture 与 expand 必须传同一种形状）；
+ *   按 seq 查找（而非按下标），对 agy 这类序号有洞的转录同样成立。
+ * @returns {boolean}
+ */
+export function anchorStillValid(anchor, { generation, turns } = {}) {
+  if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) return true;
+  if (typeof anchor.generation !== 'string' || anchor.generation === '') return true;
+  if (anchor.generation !== generation) return false;
+  const seqd = Array.isArray(turns) ? turns : [];
+  const turnAtSeq = (seq) => (Number.isInteger(seq) && seq >= 1
+    ? seqd.find((x) => x && x.seq === seq)?.turn
+    : undefined);
+  if (typeof anchor.fromUuid === 'string' && anchor.fromUuid !== '') {
+    const first = turnAtSeq(anchor.fromSeq);
+    if (!first || first.uuid !== anchor.fromUuid) return false;
+  }
+  if (typeof anchor.toUuid === 'string' && anchor.toUuid !== '') {
+    const last = turnAtSeq(Number.isInteger(anchor.toSeq) ? anchor.toSeq - 1 : undefined);
+    if (!last || last.uuid !== anchor.toUuid) return false;
+  }
+  return true;
+}
+
+/**
+ * 锚在该 path 上、已失效（anchorStillValid 为假）的段 id 列表（B9）。
+ * 与 coveredSeqs 用同一条有效性规则（anchorStillValid，不写第二份）。
+ * @param {{memoHome: string, taskId: string, anchorPath: string,
+ *          anchorGeneration?: string, anchorTurns?: Array<{turn: object, seq: number}>}} args
+ * @returns {string[]}
+ */
+export function staleSegmentIds({ memoHome, taskId, anchorPath, anchorGeneration, anchorTurns } = {}) {
+  requireMemoHome(memoHome);
+  requireTaskId(taskId);
+  if (typeof anchorPath !== 'string' || anchorPath === '') return [];
+  const turns = Array.isArray(anchorTurns) ? anchorTurns : [];
+  const { segments } = readSegments({ memoHome, taskId });
+  const out = [];
+  for (const s of segments) {
+    if (!s || s?.anchor?.path !== anchorPath) continue;
+    if (anchorStillValid(s.anchor, { generation: anchorGeneration, turns })) continue;
+    if (typeof s.id === 'string' && s.id !== '') out.push(s.id);
+  }
+  return out;
+}
+
+/**
  * 已覆盖区间（index 优先；index 缺失/损坏时从段文件现算，不写盘）。
- * @param {{memoHome: string, taskId: string}} args
+ * B9 起支持可选的 anchorGeneration / anchorTurns：传了任一 → 只把「锚在该 path 上且
+ * anchorStillValid 为真」的段纳入覆盖区间（转录被宿主 compact/rewind 改写后，失效旧段不再
+ * 吞掉新内容的序号）；未传 → 行为完全不变。
+ * @param {{memoHome: string, taskId: string, anchorPath?: string,
+ *          anchorGeneration?: string, anchorTurns?: Array<{turn: object, seq: number}>}} args
  * @returns {Array<[number, number]>}
  */
-export function coveredSeqs({ memoHome, taskId, anchorPath } = {}) {
+export function coveredSeqs({ memoHome, taskId, anchorPath, anchorGeneration, anchorTurns } = {}) {
   // 真相是 segments.jsonl：index.json 只是派生缓存。若两者不一致（例如手动删了段文件、
   // 或上次写入中途崩溃），以段文件为准 —— 否则会「以为覆盖了」而静默漏捕获。
   const { segments, badLines } = readSegments({ memoHome, taskId });
   // 按转录过滤（issue #223 端到端）：段序号是每条转录独立的，换绑转录后旧行
   // 「任务级合并覆盖」会把新转录的 turn 1..N 全判成已捕获（skipped=1 静默漏掉）。
   // 带 anchorPath 时只合并锚在该转录文件上的段；此时 index 快路径不适用（它只有任务级合并区间）。
-  const scoped = typeof anchorPath === 'string' && anchorPath !== ''
-    ? segments.filter((s) => s?.anchor?.path === anchorPath)
-    : segments;
-  const fromSegments = mergeCovered(scoped);
-  if (anchorPath) return fromSegments;
+  if (typeof anchorPath === 'string' && anchorPath !== '') {
+    let scoped = segments.filter((s) => s?.anchor?.path === anchorPath);
+    if (anchorGeneration !== undefined || anchorTurns !== undefined) {
+      const turns = Array.isArray(anchorTurns) ? anchorTurns : [];
+      scoped = scoped.filter((s) => anchorStillValid(s.anchor, { generation: anchorGeneration, turns }));
+    }
+    return mergeCovered(scoped);
+  }
+  const fromSegments = mergeCovered(segments);
   const idx = readIndex({ memoHome, taskId });
   const idxCovered = idx && Array.isArray(idx.coveredSeqs) ? idx.coveredSeqs.length : 0;
   if (segments.length === 0 && badLines === 0 && idxCovered > 0) {
@@ -313,15 +370,11 @@ export function bindSession({ memoHome, taskId, hostSessionId, clock = systemClo
   requireMemoHome(memoHome);
   requireTaskId(taskId);
   if (typeof hostSessionId !== 'string' || hostSessionId.trim() === '') {
-    const e = new Error('bindSession: hostSessionId 必须是非空字符串');
-    e.code = 'E_INVALID_ARG';
-    throw e;
+    throw coded('E_INVALID_ARG', 'bindSession: hostSessionId 必须是非空字符串');
   }
   const sid = hostSessionId.trim();
   if (/[\r\n\0]/.test(sid) || sid.length > 200) {
-    const e = new Error('bindSession: hostSessionId 含非法字符或超长（>200）');
-    e.code = 'E_INVALID_ARG';
-    throw e;
+    throw coded('E_INVALID_ARG', 'bindSession: hostSessionId 含非法字符或超长（>200）');
   }
   const dir = path.join(memoHome, 'sessions', taskId);
   const metaFile = path.join(dir, 'meta.json');
@@ -341,9 +394,7 @@ export function bindSession({ memoHome, taskId, hostSessionId, clock = systemClo
     meta = {};
   }
   if (!hasLedgerMarker && !metaReadable) {
-    const e = new Error(`bindSession: 任务 ${taskId} 不存在（sessions/ 下无 meta、segments 与登记文件）`);
-    e.code = 'E_NOT_FOUND';
-    throw e;
+    throw coded('E_NOT_FOUND', `bindSession: 任务 ${taskId} 不存在（sessions/ 下无 meta、segments 与登记文件）`);
   }
   const previous = typeof meta.hostSessionId === 'string' && meta.hostSessionId !== '' ? meta.hostSessionId : null;
   meta.taskId = taskId;
@@ -423,10 +474,14 @@ export function rememberSession({ memoHome, taskId, hostSessionId, clock = syste
 /**
  * 追加一段（锁内：判重叠 → append 一行 → 重建 index）。
  * 语义是幂等的：区间与已有段相交即抛 E_ALREADY_CAPTURED，且零写入（fail-closed）。
- * @param {{memoHome: string, taskId: string, segment: object, clock?: object}} args
+ * B9：可选 staleSegmentIds —— 转录被宿主 compact / rewind 改写后，旧段已失效、新内容要从头
+ * 重新计数，新区间必然与旧段重叠；id 在 staleSegmentIds 里的段跳过重叠判定（放行追加）。
+ * 旧段不删、不改（段是不可变历史）。未传或不合法（不是数组）→ 行为不变。
+ * @param {{memoHome: string, taskId: string, segment: object, clock?: object,
+ *          staleSegmentIds?: string[]}} args
  * @returns {Promise<{segment: object, index: object}>}
  */
-export async function appendSegment({ memoHome, taskId, segment, clock = systemClock } = {}) {
+export async function appendSegment({ memoHome, taskId, segment, clock = systemClock, staleSegmentIds } = {}) {
   requireMemoHome(memoHome);
   requireTaskId(taskId);
   validateSegment(segment);
@@ -439,15 +494,20 @@ export async function appendSegment({ memoHome, taskId, segment, clock = systemC
     // 重叠守卫按转录锚过滤（issue #223 端到端）：段序号是每条转录独立的，任务换绑转录后
     // 新转录的 [1,N) 与旧转录的 [1,M) 不算重叠；只有锚在同一转录文件上的段才互斥。
     // 锚缺失（无 anchor.path）时保持旧行为：与全部段比（保守，防重复捕获）。
+    // B9：失效旧段（staleSegmentIds 里的 id）跳过守卫——转录改写后从新内容重计数。
     const incomingPath = segment?.anchor?.path;
     const sameTranscript = (ex) =>
       typeof incomingPath === 'string' && incomingPath !== ''
         ? ex?.anchor?.path === incomingPath || ex?.anchor?.path == null
         : true;
+    const stale = Array.isArray(staleSegmentIds)
+      ? new Set(staleSegmentIds.filter((x) => typeof x === 'string' && x !== ''))
+      : null;
     for (const ex of segments) {
+      if (stale && typeof ex.id === 'string' && stale.has(ex.id)) continue;
       if (!sameTranscript(ex)) continue;
       if (fromSeq < ex.toSeq && ex.fromSeq < toSeq) {
-        throw err('E_ALREADY_CAPTURED',
+        throw coded('E_ALREADY_CAPTURED',
           `区间 [${fromSeq}, ${toSeq}) 与已有段 ${ex.id ?? '<no-id>'} [${ex.fromSeq}, ${ex.toSeq}) 重叠，` +
           '该段已被捕获（E_ALREADY_CAPTURED）；重复 capture 是幂等的。');
       }
@@ -491,21 +551,6 @@ export async function appendSegment({ memoHome, taskId, segment, clock = systemC
   });
 }
 
-/** clock 的毫秒读数（兼容只实现 now() 的时钟端口） */
-function clockMs(clock) {
-  if (clock && typeof clock.nowMs === 'function') return clock.nowMs();
-  if (clock && typeof clock.now === 'function') return Date.parse(clock.now());
-  return Date.now();
-}
-
-/** 时间戳名：yyyymmdd-HHMMSS（本地时间，与 lifecycle.createSessionId 口径一致） */
-function formatStamp(nowMs) {
-  const d = new Date(nowMs);
-  const p2 = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}`
-    + `-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
-}
-
 /**
  * 归档任务：把 sessions/<taskId>/ 整个目录与 sessions/<taskId>.json meta 移到
  * $MEMO_HOME/archive/<taskId>-<yyyymmdd-HHMMSS>/（目录内 meta.json + segments.jsonl + index.json）。
@@ -523,10 +568,10 @@ export async function archiveTask({ memoHome, taskId, clock = systemClock } = {}
     const hasDir = existsSync(dir);
     const hasMeta = existsSync(metaFile);
     if (!hasDir && !hasMeta) {
-      throw err('E_NOT_FOUND', `archiveTask: 任务 ${taskId} 不存在（sessions/${taskId}/ 与 sessions/${taskId}.json 均缺失）`);
+      throw coded('E_NOT_FOUND', `archiveTask: 任务 ${taskId} 不存在（sessions/${taskId}/ 与 sessions/${taskId}.json 均缺失）`);
     }
 
-    const name = `${taskId}-${formatStamp(clockMs(clock))}`;
+    const name = `${taskId}-${formatSessionStamp(clockMs(clock))}`;
     const archiveRoot = path.join(memoHome, 'archive');
     mkdirSync(archiveRoot, { recursive: true });
     const dest = path.join(archiveRoot, name);

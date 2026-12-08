@@ -13,27 +13,19 @@ import { createVectorIndex } from '../index/vector-index.js';
 import { createEmbedder } from '../index/embedder.js';
 import { resolveScope } from '../core/scope.js';
 import { scopeKeyOf } from '../config/paths.js';
+import { coded, invalidArg } from '../core/errors.js';
+import { parseJsonl } from '../core/jsonl.js';
 
 /** 读 index/<scopeKey>.vectors.jsonl 的 id 集合（坏行/缺行容错跳过） */
 export function knownVectorIds(memoHome, scope) {
   const file = join(memoHome, 'index', `${scopeKeyOf(scope)}.vectors.jsonl`);
   const ids = new Set();
   if (!existsSync(file)) return ids;
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      const row = JSON.parse(t);
-      if (row && typeof row.id === 'string') ids.add(row.id);
-    } catch { /* 坏行跳过 */ }
+  // 与 core/jsonl.js 同语义：空行/坏行/非对象跳过，这里只收 id 为字符串的行
+  for (const row of parseJsonl(readFileSync(file, 'utf8')).records) {
+    if (typeof row.id === 'string') ids.add(row.id);
   }
   return ids;
-}
-
-function unavailable(msg) {
-  const err = new Error(msg);
-  err.code = 'E_EMBED_UNAVAILABLE';
-  return err;
 }
 
 /**
@@ -45,17 +37,13 @@ function unavailable(msg) {
 export async function backfillVectors({
   memoHome, scope = 'default', embedder, force = false, dryRun = false, batchSize = 64,
 } = {}) {
-  if (!memoHome) {
-    const err = new Error('backfillVectors: memoHome is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
-  }
+  if (!memoHome) throw invalidArg('backfillVectors: memoHome is required');
   if (!embedder || typeof embedder.embed !== 'function') {
-    throw unavailable('backfillVectors: embedder is required (got none)');
+    throw coded('E_EMBED_UNAVAILABLE', 'backfillVectors: embedder is required (got none)');
   }
   if (embedder.ready === false) {
     // kind=none 等：语义道关闭时 fail-loud，绝不静默跑出 embedded=0 假装成功
-    throw unavailable(`backfillVectors: embedder not ready (${embedder.name})`);
+    throw coded('E_EMBED_UNAVAILABLE', `backfillVectors: embedder not ready (${embedder.name})`);
   }
 
   const store = new JsonlStore({ memoHome });

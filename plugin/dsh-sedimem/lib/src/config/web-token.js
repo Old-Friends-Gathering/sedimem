@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { coded } from '../core/errors.js';
 import { ensureMemoDir, MEMO_FILE_MODE } from './perms.js';
 
 /** token 文件名（在 memoHome 下）。 */
@@ -49,9 +50,7 @@ export async function readWebToken(memoHome) {
   }
   const token = raw.trim();
   if (!TOKEN_PATTERN.test(token)) {
-    const err = new Error(`web token 文件内容不合法：${webTokenPath(memoHome)}`);
-    err.code = 'E_CORRUPT_TOKEN';
-    throw err;
+    throw coded('E_CORRUPT_TOKEN', `web token 文件内容不合法：${webTokenPath(memoHome)}`);
   }
   return token;
 }

@@ -4,6 +4,8 @@
 // 失败语义：complete 永不抛异常（构造期校验除外），失败一律返回 { ok:false, error:{code,message} }；
 // 上层派生据此标 deriveStatus，写入永不因 LLM 失败而拒绝。
 
+import { invalidArg, coded } from '../core/errors.js';
+
 const DEFAULT_TIMEOUT_MS = 8000;
 const RETRY_BACKOFF_MS = 2000;
 
@@ -61,9 +63,7 @@ import { readFileSync } from 'node:fs';
 export function createLlmPort({ policy, memoHome, clock = () => Date.now(), fetchImpl, sleep } = {}) {
   const llm = policy && policy.llm;
   if (!llm || typeof llm !== 'object') {
-    const err = new Error('createLlmPort: policy.llm required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('createLlmPort: policy.llm required');
   }
 
   const provider = llm.provider || 'none';
@@ -73,9 +73,7 @@ export function createLlmPort({ policy, memoHome, clock = () => Date.now(), fetc
 
   // 隐私互斥显式化：local-only 强制 provider:none；local-only 却配了真实 provider 即冲突
   if (egress === 'local-only' && provider !== 'none') {
-    const err = new Error(`createLlmPort: egress=local-only conflicts with provider=${provider}`);
-    err.code = 'E_LLM_PRIVACY_CONFLICT';
-    throw err;
+    throw coded('E_LLM_PRIVACY_CONFLICT', `createLlmPort: egress=local-only conflicts with provider=${provider}`);
   }
 
   // 密钥解析顺序：policy.llm.apiKey（内联）→ 环境变量（apiKeyEnv，默认 MEMO_LLM_API_KEY）
@@ -93,9 +91,7 @@ export function createLlmPort({ policy, memoHome, clock = () => Date.now(), fetc
     let parsed = null;
     try { parsed = new URL(baseUrl); } catch { parsed = null; }
     if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
-      const err = new Error(`createLlmPort: invalid baseUrl ${JSON.stringify(baseUrl)}`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`createLlmPort: invalid baseUrl ${JSON.stringify(baseUrl)}`);
     }
   }
 

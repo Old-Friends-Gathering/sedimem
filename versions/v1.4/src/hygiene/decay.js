@@ -1,25 +1,14 @@
 // hygiene/decay.js — TTL / 衰减（半衰期来自策略单一来源，构造可覆盖）
-// 策略单一来源（裁决 20）：优先 src/config/policy.js 的 loadPolicy()，
-// 缺失时回退直接读 config/policy.json（相对路径 ../../config/policy.json）。
+// 策略单一来源（裁决 20）：loadPolicySafe 唯一实现在 policy-loader.js（本模块原先那份
+// 内嵌 kinds 校验移到加载后做，语义不变）。
 
-import { readFileSync } from 'node:fs';
+import { loadPolicySafe } from './policy-loader.js';
+import { coded, invalid } from '../core/errors.js';
 
-async function loadPolicySafe() {
-  let policy;
-  try {
-    const m = await import('../config/policy.js');
-    if (typeof m.loadPolicy === 'function') policy = m.loadPolicy();
-  } catch { /* 模块缺失 → 回退 */ }
-  if (!policy) {
-    const url = new URL('../../config/policy.json', import.meta.url);
-    policy = JSON.parse(readFileSync(url, 'utf8'));
-  }
-  if (!policy || typeof policy.kinds !== 'object' || policy.kinds === null) {
-    const err = new Error('decay: policy.kinds missing（v0.2.1 起 kind 的唯一真相是 policy.kinds）');
-    err.code = 'E_POLICY';
-    throw err;
-  }
-  return policy;
+const POLICY = await loadPolicySafe();
+// policy.kinds 是 kind 的唯一真相（裁决 49）：缺失直接 fail-loud，不让衰减算出 NaN。
+if (!POLICY || typeof POLICY.kinds !== 'object' || POLICY.kinds === null) {
+  throw coded('E_POLICY', 'decay: policy.kinds missing（v0.2.1 起 kind 的唯一真相是 policy.kinds）');
 }
 
 /**
@@ -28,7 +17,7 @@ async function loadPolicySafe() {
  * @type {Record<string, number>}
  */
 export const HALF_LIFE_MS = Object.fromEntries(
-  Object.entries((await loadPolicySafe()).kinds).map(([k, meta]) => [k, meta.halfLifeMs]),
+  Object.entries(POLICY.kinds).map(([k, meta]) => [k, meta.halfLifeMs]),
 );
 
 /**
@@ -40,21 +29,15 @@ export const HALF_LIFE_MS = Object.fromEntries(
  */
 export function expiryFor(kind, nowMs, halfLifeMsOverride) {
   if (!(kind in HALF_LIFE_MS)) {
-    const err = new Error(`expiryFor: unknown kind ${kind}`);
-    err.code = 'E_INVALID_KIND';
-    throw err;
+    throw coded('E_INVALID_KIND', `expiryFor: unknown kind ${kind}`);
   }
   if (!Number.isFinite(nowMs)) {
-    const err = new Error(`expiryFor: nowMs must be finite, got ${nowMs}`);
-    err.code = 'E_INVALID_AGE';
-    throw err;
+    throw coded('E_INVALID_AGE', `expiryFor: nowMs must be finite, got ${nowMs}`);
   }
   if (kind !== 'state') return null;
   const halfLife = halfLifeMsOverride ?? HALF_LIFE_MS.state;
   if (!Number.isFinite(halfLife) || halfLife <= 0) {
-    const err = new Error(`expiryFor: halfLife must be positive, got ${halfLife}`);
-    err.code = 'E_INVALID_HALF_LIFE';
-    throw err;
+    throw coded('E_INVALID_HALF_LIFE', `expiryFor: halfLife must be positive, got ${halfLife}`);
   }
   return new Date(nowMs + halfLife).toISOString();
 }
@@ -67,22 +50,16 @@ export function expiryFor(kind, nowMs, halfLifeMsOverride) {
  */
 export function isExpired(record, clock, halfLifeMsOverride) {
   if (!record || typeof record !== 'object') {
-    const err = new Error('isExpired: record is required');
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid('isExpired: record is required');
   }
   if (typeof clock?.nowMs !== 'function') {
-    const err = new Error('isExpired: clock.nowMs is required');
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid('isExpired: clock.nowMs is required');
   }
   if (record.expiredAt) return true;
   if (record.kind !== 'state') return false;
   const validFromMs = Date.parse(record.validFrom);
   if (!Number.isFinite(validFromMs)) {
-    const err = new Error(`isExpired: bad validFrom on ${record.id}`);
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid(`isExpired: bad validFrom on ${record.id}`);
   }
   const halfLife = halfLifeMsOverride ?? HALF_LIFE_MS.state;
   return clock.nowMs() - validFromMs >= halfLife;

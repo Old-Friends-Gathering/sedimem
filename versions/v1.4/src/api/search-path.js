@@ -138,13 +138,11 @@ export async function searchRecords(svc, query, {
   // —— B6 读预算（docs/02 §3.24）：search 默认只回片段，并按会话条数/字节封顶 ——
   // 为什么在服务层：MCP / CLI / Web 三条入口都走 searchRecords，落在这里才没有旁路。
   const budgetPolicy = (svc.policy ?? POLICY).search ?? {};
-  const snippetLimit = Number.isFinite(snippetChars)
-    ? snippetChars
-    : (Number.isFinite(budgetPolicy.snippetChars) ? budgetPolicy.snippetChars : SNIPPET_CHARS_DEFAULT);
-  const maxItems = Number.isFinite(budgetPolicy.sessionMaxItems)
-    ? budgetPolicy.sessionMaxItems : SESSION_MAX_ITEMS_DEFAULT;
-  const maxBytes = Number.isFinite(budgetPolicy.sessionMaxBytes)
-    ? budgetPolicy.sessionMaxBytes : SESSION_MAX_BYTES_DEFAULT;
+  // 三档缺省链同一形状：显式入参 > policy.search > 常量（Number.isFinite 拒掉 null/字符串）。
+  const numOpt = (v, dflt) => (Number.isFinite(v) ? v : dflt);
+  const snippetLimit = numOpt(snippetChars, numOpt(budgetPolicy.snippetChars, SNIPPET_CHARS_DEFAULT));
+  const maxItems = numOpt(budgetPolicy.sessionMaxItems, SESSION_MAX_ITEMS_DEFAULT);
+  const maxBytes = numOpt(budgetPolicy.sessionMaxBytes, SESSION_MAX_BYTES_DEFAULT);
   const usage = readBudget(svc);
   const returned = [];
   let budgetBytes = 0;

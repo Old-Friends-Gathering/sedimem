@@ -5,6 +5,7 @@
 
 import { dedupeSlotKey, isUnstructured, textSimilarity } from '../hygiene/conflict.js';
 import { withLock } from '../storage/lock.js';
+import { invalidArg } from '../core/errors.js';
 
 /** 分歧视图最多返回的 slot 组数（与 dedupeScan 的默认 limit 对齐） */
 const MAX_SLOTS = 50;
@@ -14,13 +15,6 @@ const MAX_SLOTS_MAX = 200;
 const PAIR_CAP = 200;
 /** exportRecords 的取数上限：视图要全量分组，不能被默认 2000 截断后「在子集里找冲突」 */
 const EXPORT_LIMIT = 1000000;
-
-/** 错误工厂：E_INVALID_ARG（本模块自持，不 import service.js 避免循环依赖） */
-function invalidArg(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INVALID_ARG';
-  return err;
-}
 
 /** 数值统一保留 6 位小数（与 dedupeScan 的 round 口径一致，便于对照） */
 function round6(x) {

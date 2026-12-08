@@ -156,7 +156,8 @@
         "captureTokens": 30000,
         "bytesPerToken": 4.4,
         "minIntervalMs": 1800000,
-        "cooldownMs": 60000
+        "cooldownMs": 60000,
+        "cwdFallbackMaxAgeMs": 90000
       }
     }
   },

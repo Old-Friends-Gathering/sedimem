@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { tokenize } from '../core/hash.js';
 import { scopeKeyOf } from '../config/paths.js';
+import { coded, invalid, invalidArg } from '../core/errors.js';
 
 const require = createRequire(import.meta.url);
 
@@ -34,12 +35,6 @@ function tokenized(s) {
   return tokenize(String(s ?? '')).join(' ');
 }
 
-function invalidRecord(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INVALID_RECORD';
-  return err;
-}
-
 export class SqliteIndex {
   /**
    * @param {{memoHome?: string, scope?: string, clock?: object,
@@ -48,15 +43,14 @@ export class SqliteIndex {
    */
   constructor({ memoHome, scope = 'default', clock, sqlite } = {}) {
     if (!memoHome || typeof memoHome !== 'string') {
-      const err = new Error('SqliteIndex: memoHome (non-empty string) is required');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('SqliteIndex: memoHome (non-empty string) is required');
     }
     const mod = sqlite ?? SqliteIndex.loadSqlite();
     if (!mod || typeof mod.DatabaseSync !== 'function') {
-      const err = new Error('SqliteIndex: node:sqlite is not available in this Node build (upgrade Node >= 22.5 or switch index.backend to memory)');
-      err.code = 'E_INDEX_UNAVAILABLE';
-      throw err;
+      throw coded(
+        'E_INDEX_UNAVAILABLE',
+        'SqliteIndex: node:sqlite is not available in this Node build (upgrade Node >= 22.5 or switch index.backend to memory)',
+      );
     }
     this.clock = clock ?? null;
     this._sqlite = mod;
@@ -178,7 +172,7 @@ export class SqliteIndex {
       for (const r of list) {
         // build 也走 add 的校验语义：无 id fail-loud，不静默丢
         if (!r || typeof r.id !== 'string') {
-          throw invalidRecord('SqliteIndex.build: record with string id required');
+          throw invalid('SqliteIndex.build: record with string id required');
         }
         this._insert(r);
       }
@@ -191,7 +185,7 @@ export class SqliteIndex {
   /** 幂等：同 id 覆盖 */
   add(record) {
     if (!record || typeof record.id !== 'string') {
-      throw invalidRecord('SqliteIndex.add: record with string id required');
+      throw invalid('SqliteIndex.add: record with string id required');
     }
     this._inTx(() => {
       this.db.prepare('delete from docs where id = ?').run(record.id);
@@ -229,11 +223,10 @@ export class SqliteIndex {
       // 会静默返回空结果，比报错危险得多）。fail-loud，提示 reindex。
       const rows = this.db.prepare('select count(*) as n from docs').get().n;
       if (rows > 0) {
-        const err = new Error(
+        throw coded(
+          'E_INDEX_STALE',
           `SqliteIndex: index has ${rows} rows but service view is empty — call build(records) or memo reindex`,
         );
-        err.code = 'E_INDEX_STALE';
-        throw err;
       }
       return [];
     }

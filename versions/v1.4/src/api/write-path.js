@@ -31,20 +31,13 @@ function redactInput(svc, input) {
   const kinds = new Set();
   const collect = (red) => { for (const { kind } of red.redactions) kinds.add(kind); };
   const out = { ...input };
-  if (typeof out.text === 'string') {
-    const red = redactText(out.text, { policy });
-    collect(red);
-    if (red.changed) out.text = red.text;
-  }
-  if (typeof out.value === 'string') {
-    const red = redactText(out.value, { policy });
-    collect(red);
-    if (red.changed) out.value = red.text;
-  }
-  if (typeof out.title === 'string') {
-    const red = redactText(out.title, { policy });
-    collect(red);
-    if (red.changed) out.title = red.text;
+  // 三个标量字段同一处理（顺序 text → value → title 保持原实现）；source.quote 嵌套对象单独走
+  for (const field of ['text', 'value', 'title']) {
+    if (typeof out[field] === 'string') {
+      const red = redactText(out[field], { policy });
+      collect(red);
+      if (red.changed) out[field] = red.text;
+    }
   }
   if (out.source && typeof out.source === 'object' && typeof out.source.quote === 'string') {
     const red = redactText(out.source.quote, { policy });
@@ -159,9 +152,11 @@ export async function writeRecord(svc, input) {
       if (!vv.ok) throw invalid(`write: gate produced invalid record: ${vv.errors.join('; ')}`);
 
       switch (gate.action) {
-        case 'created': {
+        case 'created':
+        case 'disputed': {
           await svc._commit(record, 'write', { action: gate.action, reason: gate.reason });
-          await svc.enforceQuota();
+          // 只有 created 命中配额上限时当场淘汰；disputed 只是标记冲突，不触发配额
+          if (gate.action === 'created') await svc.enforceQuota();
           return { action: gate.action, record, warnings };
         }
         case 'noop_duplicate':
@@ -192,10 +187,6 @@ export async function writeRecord(svc, input) {
               });
           await svc._commit(closedOld, 'supersede', { reason: gate.reason, by: record.id });
           return { action: gate.action, record, supersededId: closedOld.id, warnings };
-        }
-        case 'disputed': {
-          await svc._commit(record, 'write', { action: gate.action, reason: gate.reason });
-          return { action: gate.action, record, warnings };
         }
         default:
           throw invalid(`write: unknown decideWrite action ${JSON.stringify(gate.action)}`);
@@ -319,9 +310,4 @@ export async function enforceQuota(svc, { dryRun = false } = {}) {
     await svc._commit(tomb, 'evict', { reason: 'quota_exceeded' });
   }
   return victims.map((r) => r.id);
-}
-
-/** 写路径内部的配额淘汰（保留旧私有入口，语义同 enforceQuota） */
-export async function enforceQuotaPrivate(svc) {
-  return enforceQuota(svc);
 }

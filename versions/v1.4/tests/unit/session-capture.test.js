@@ -15,8 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 
-import { captureTask, extractSegment, planSegments } from '../../src/session/capture.js';
-import { coveredSeqs, readSegments, segmentsFile } from '../../src/session/ledger.js';
+import { captureTask, extractSegment, planSegments, turnsWithSeq } from '../../src/session/capture.js';
+import { appendSegment, coveredSeqs, readSegments, segmentsFile } from '../../src/session/ledger.js';
+import { withLock } from '../../src/storage/lock.js';
 import { cwdToSessionSlug } from '../../src/session/transcript.js';
 import { isId } from '../../src/core/ids.js';
 
@@ -28,6 +29,11 @@ function fixedClock(ms = FIXED_MS) {
 
 const CWD = '/tmp/sedimem-fixture-project';
 const TASK = 'task-b1';
+const SID_B = '22222222-2222-4222-8222-222222222222';
+
+/** 夹具专用：带 staleSegmentIds 的追加（captureTask 的同款入口，模拟「上次追加成功、墓碑失败」）。 */
+const appendSegmentForTest = (memoHome, taskId, segment, staleIds) =>
+  appendSegment({ memoHome, taskId, segment, ...(Array.isArray(staleIds) && staleIds.length > 0 ? { staleSegmentIds: staleIds } : {}) });
 const FAKE_TOKEN_A = 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
 const FAKE_TOKEN_B = 'sk-zyxwvutsrqponmlkjihgfedcba987654';
 
@@ -273,13 +279,114 @@ describe('capture: captureTask', () => {
     assert.deepEqual(coveredSeqs({ memoHome: home, taskId: 'task-b' }), [[1, 9]]);
   });
 
+  // ── B12（终审 R3-4）：零新段分支也要给失效旧段打墓碑 ──
+  // 场景：上次捕获「追加新段成功、打墓碑失败」（模拟：segB 经 appendSegment 直接落盘），
+  // 这次 captureTask 没有任何新段可追加（plans=[]），但失效旧段 A 必须照样拿到墓碑。
+  test('B12 零新段分支：失效旧段 + 新内容已被已有段覆盖 → created=0 且旧段有墓碑行', async () => {
+    const home2 = mkdtempSync(join(tmpdir(), 'memo-capture-zero-'));
+    try {
+      const claudeRoot = join(home2, 'proj');
+      const file = join(claudeRoot, `${SID_B}.jsonl`);
+      mkdirSync(claudeRoot, { recursive: true });
+      const cl = (uuid, role, text) => JSON.stringify({ type: role, uuid, timestamp: '2026-12-01T09:00:00.000Z', message: { role, content: text } });
+      writeFileSync(file, `${[cl('u-1', 'user', '问题一'), cl('a-1', 'assistant', '决定：采用方案甲'), cl('u-2', 'user', '问题二'), cl('a-2', 'assistant', '决定：数据库用 MySQL')].join('\n')}\n`);
+      const task = { memoHome: home2, taskId: 'task-zero', cwd: CWD, sourceKind: 'claude', claudeProjectsRoot: claudeRoot, claudeFile: file, clock: fixedClock() };
+      const first = await captureTask(task);
+      assert.equal(first.created, 1);
+      const segA = first.segments[0];
+
+      // rewind：u2/a2 被撤回，换成 u3/a3
+      writeFileSync(file, `${[cl('u-1', 'user', '问题一'), cl('a-1', 'assistant', '决定：采用方案甲'), cl('u-3', 'user', '问题二（rewind 后重问）'), cl('a-3', 'assistant', '决定：数据库改用 PostgreSQL')].join('\n')}\n`);
+      // 模拟上次「追加 B 成功、墓碑失败」：B 直接落盘（带 staleSegmentIds 放行重叠）
+      const { readClaudeSession } = await import('../../src/session/transcript-claude.js');
+      const tx2 = readClaudeSession({ projectsRoot: claudeRoot, file });
+      const seqd2 = turnsWithSeq(tx2.turns);
+      await appendSegmentForTest(home2, 'task-zero', {
+        id: 'seg_B_zero', fromSeq: 1, toSeq: 5, createdAt: FIXED_ISO,
+        anchor: { path: file, fromSeq: 1, toSeq: 5, generation: tx2.generation, fromUuid: 'u-1', toUuid: 'a-3' },
+        summary: '上次部分成功留下的新段', mode: 'rules',
+        source: { kind: 'claude', path: file, sessionId: SID_B },
+      }, [segA.id]);
+      assert.equal(readSegments({ memoHome: home2, taskId: 'task-zero' }).segments.length, 2, '前置：A 与 B 都在读视图');
+
+      // 这次捕获：无新段（全部被 B 覆盖），但 A 已失效 → 必须打墓碑
+      const second = await captureTask(task);
+      assert.deepEqual([second.created, second.skipped], [0, 1], `实际 ${JSON.stringify(second)}`);
+      assert.deepEqual(second.staleTombstoneErrors, []);
+      const rows = readFileSync(segmentsFile(home2, 'task-zero'), 'utf8').split('\n').filter((l) => l.trim() !== '');
+      assert.equal(rows.length, 3, 'A 行 + B 行 + 1 行墓碑');
+      const tomb = JSON.parse(rows[2]);
+      assert.equal(tomb.kind, 'segment-tombstone');
+      assert.equal(tomb.id, segA.id);
+      assert.equal(tomb.reason, 'transcript-rewritten');
+      assert.deepEqual(readSegments({ memoHome: home2, taskId: 'task-zero' }).segments.map((s) => s.id), ['seg_B_zero'], '读视图只剩 B');
+    } finally {
+      rmSync(home2, { recursive: true, force: true });
+    }
+  });
+
+  // ── B12（终审 R3-5）：打墓碑失败不静默——captureTask 带出 staleTombstoneErrors，读视图旧段仍在；下次捕获（含零新段）重试 ──
+  // 模拟方式（不 mock ESM 绑定）：持有账本锁 → deleteSegment 的 withLock 15s 超时抛 E_LOCK_TIMEOUT。
+  test('B12 打墓碑失败：零新段 + 锁被占 → created=0、staleTombstoneErrors 带 id 与 E_LOCK_TIMEOUT；锁释放后重试成功', async () => {
+    const home3 = mkdtempSync(join(tmpdir(), 'memo-capture-tombfail-'));
+    try {
+      const claudeRoot = join(home3, 'proj');
+      const file = join(claudeRoot, `${SID_B}.jsonl`);
+      mkdirSync(claudeRoot, { recursive: true });
+      const cl = (uuid, role, text) => JSON.stringify({ type: role, uuid, timestamp: '2026-12-01T09:00:00.000Z', message: { role, content: text } });
+      writeFileSync(file, `${[cl('u-1', 'user', '问题一'), cl('a-1', 'assistant', '决定：采用方案甲'), cl('u-2', 'user', '问题二'), cl('a-2', 'assistant', '决定：数据库用 MySQL')].join('\n')}\n`);
+      const task = { memoHome: home3, taskId: 'task-tombfail', cwd: CWD, sourceKind: 'claude', claudeProjectsRoot: claudeRoot, claudeFile: file, clock: fixedClock() };
+      const first = await captureTask(task);
+      const segA = first.segments[0];
+      writeFileSync(file, `${[cl('u-1', 'user', '问题一'), cl('a-1', 'assistant', '决定：采用方案甲'), cl('u-3', 'user', '问题二（rewind 后重问）'), cl('a-3', 'assistant', '决定：数据库改用 PostgreSQL')].join('\n')}\n`);
+      const { readClaudeSession } = await import('../../src/session/transcript-claude.js');
+      const tx2 = readClaudeSession({ projectsRoot: claudeRoot, file });
+      await appendSegmentForTest(home3, 'task-tombfail', {
+        id: 'seg_B_fail', fromSeq: 1, toSeq: 5, createdAt: FIXED_ISO,
+        anchor: { path: file, fromSeq: 1, toSeq: 5, generation: tx2.generation, fromUuid: 'u-1', toUuid: 'a-3' },
+        summary: '上次部分成功留下的新段', mode: 'rules',
+        source: { kind: 'claude', path: file, sessionId: SID_B },
+      }, [segA.id]);
+
+      // 占住账本锁（心跳让锁永不判陈旧）→ 墓碑的 deleteSegment 15s 超时。
+      // 先等 holder 真正拿到锁（mkdir 原子排他），再跑 captureTask，避免与 deleteSegment 竞争。
+      let releaseLock;
+      const holder = withLock(home3, () => new Promise((resolve) => { releaseLock = resolve; }));
+      for (let i = 0; i < 500 && typeof releaseLock !== 'function'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(typeof releaseLock, 'function', '前置：账本锁已被本用例占住');
+      const second = await captureTask(task);
+      releaseLock();
+      await holder;
+      assert.deepEqual([second.created, second.skipped], [0, 1], '零新段的成功返回');
+      assert.equal(second.staleTombstoneErrors.length, 1, `实际 ${JSON.stringify(second)}`);
+      assert.equal(second.staleTombstoneErrors[0].id, segA.id);
+      assert.equal(second.staleTombstoneErrors[0].code, 'E_LOCK_TIMEOUT');
+      // 失败后的状态（SEGMENT-SPEC §2）：新段已在、旧段仍可见（与新段并列），盘上无墓碑行
+      const rows = readFileSync(segmentsFile(home3, 'task-tombfail'), 'utf8').split('\n').filter((l) => l.trim() !== '');
+      assert.equal(rows.length, 2, '只有 A 行与 B 行，没有墓碑');
+      assert.deepEqual(readSegments({ memoHome: home3, taskId: 'task-tombfail' }).segments.map((s) => s.id).sort(), [segA.id, 'seg_B_fail'].sort());
+
+      // 下次捕获（仍然零新段）会重试打墓碑 → 成功后旧段从读视图消失
+      const third = await captureTask(task);
+      assert.deepEqual([third.created, third.skipped], [0, 1]);
+      assert.deepEqual(third.staleTombstoneErrors, []);
+      const rowsAfter = readFileSync(segmentsFile(home3, 'task-tombfail'), 'utf8').split('\n').filter((l) => l.trim() !== '');
+      assert.equal(rowsAfter.length, 3, 'A 行 + B 行 + 1 行墓碑');
+      assert.deepEqual(readSegments({ memoHome: home3, taskId: 'task-tombfail' }).segments.map((s) => s.id), ['seg_B_fail']);
+    } finally {
+      rmSync(home3, { recursive: true, force: true });
+    }
+  });
+
   test('dryRun=true 只返回将写入的段，不落盘', async () => {
     writeTranscript(TURNS_8);
     const dry = await captureTask({
       memoHome: home, taskId: 'task-dry', cwd: CWD, sessionsRoot, clock: fixedClock(), dryRun: true,
     });
     assert.equal(dry.created, 0);
-    assert.deepEqual(Object.keys(dry).sort(), ['created', 'segments', 'skipped'], '返回形状只含 SPEC 三键');
+    assert.deepEqual(Object.keys(dry).sort(), ['created', 'segments', 'skipped', 'staleTombstoneErrors'], '返回形状（B10 起恒带 staleTombstoneErrors，恒为空数组）');
     assert.equal(dry.segments.length, 1);
     assert.equal(existsSync(segmentsFile(home, 'task-dry')), false, 'dryRun 不得创建段文件');
     assert.deepEqual(readSegments({ memoHome: home, taskId: 'task-dry' }), { segments: [], badLines: 0 });
@@ -427,5 +534,105 @@ describe('capture: 决策精度（v1.2 起收紧）', () => {
     assert.ok(joined.includes('统一为 JSONL'), `应保留「这里…统一为」，实际 ${joined}`);
     assert.ok(!joined.includes('更糟的是'), `不应把描述当决策，实际 ${joined}`);
     assert.ok(!joined.includes('如果改成两段式'), `不应把假设当决策，实际 ${joined}`);
+  });
+});
+
+// ── B12（零散项）：memo session capture 的文本输出 ──
+describe('capture: CLI 文本输出（B12）', () => {
+  const startMain = async (memoHome) => {
+    const { createMemoryService } = await import('../../src/api/service.js');
+    const { startSession } = await import('../../src/session/lifecycle.js');
+    const main = await createMemoryService({ memoHome, scope: 'repo:cli-capture-main', clock: fixedClock() });
+    const { scope } = await startSession({
+      service: main, title: 'cli capture 文本', clock: fixedClock(),
+      serviceFactory: async (a) => createMemoryService({ ...a, clock: fixedClock() }),
+    });
+    return { main, scope };
+  };
+
+  test('agy 全部步未完成 → 文本写「N 步尚未完成」，不写「已覆盖全部 turn」；structured 带 sourceStats', async () => {
+    const home2 = mkdtempSync(join(tmpdir(), 'memo-capture-cli-agy-'));
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const { main, scope } = await startMain(home2);
+      // agy 会话库：唯一一步 status=1（未完成）→ turns=[]、incompleteSteps=1
+      const dbFile = join(home2, 'conv.db');
+      const db = new DatabaseSync(dbFile);
+      db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer, step_payload blob)');
+      db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(1, 14, 1, Buffer.alloc(0));
+      db.close();
+      const chunks = [];
+      const res = await import('../../src/cli/session.js').then(({ sessionCli }) => sessionCli(
+        ['capture', '--scope', scope, '--agy', dbFile, '--rules'],
+        { service: main, memoHome: home2, clock: fixedClock(), out: (s) => chunks.push(s) },
+      ));
+      const text = chunks.join('');
+      assert.equal(res.created, 0);
+      assert.equal(res.sourceStats?.incompleteSteps, 1, `structured 应带 sourceStats：${JSON.stringify(res.sourceStats)}`);
+      assert.match(text, /1 步尚未完成/, `文本应给出未完成步数：${text}`);
+      assert.doesNotMatch(text, /已覆盖全部 turn/, '全部步未完成时不得写「已覆盖全部 turn」');
+      await main.close();
+    } finally {
+      rmSync(home2, { recursive: true, force: true });
+    }
+  });
+
+  test('失效旧段打墓碑失败 → 文本带警告行（段 id 后缀 + 错误码）；重试成功后文本无警告行', async () => {
+    const home3 = mkdtempSync(join(tmpdir(), 'memo-capture-cli-tomb-'));
+    try {
+      const { readClaudeSession } = await import('../../src/session/transcript-claude.js');
+      const cl = (uuid, role, text) => JSON.stringify({ type: role, uuid, timestamp: '2026-12-01T09:00:00.000Z', message: { role, content: text } });
+      const claudeRoot = join(home3, 'proj');
+      const file = join(claudeRoot, '22222222-2222-4222-8222-222222222222.jsonl');
+      mkdirSync(claudeRoot, { recursive: true });
+      writeFileSync(file, `${[cl('u-1', 'user', '问题一'), cl('a-1', 'assistant', '决定：采用方案甲'), cl('u-2', 'user', '问题二'), cl('a-2', 'assistant', '决定：数据库用 MySQL')].join('\n')}\n`);
+      const { main, scope } = await startMain(home3);
+      const run = (extra = []) => import('../../src/cli/session.js').then(({ sessionCli }) => sessionCli(
+        ['capture', '--scope', scope, '--claude', file, '--rules', ...extra],
+        { service: main, memoHome: home3, clock: fixedClock(), out: (s) => chunks.push(s) },
+      )).then((r) => ({ r, text: chunks.join('') }));
+      let chunks = [];
+      const first = await run();
+      assert.equal(first.r.created, 1);
+      const segA = first.r.segments[0];
+      // rewind + 模拟上次「追加 B 成功、墓碑失败」
+      writeFileSync(file, `${[cl('u-1', 'user', '问题一'), cl('a-1', 'assistant', '决定：采用方案甲'), cl('u-3', 'user', '问题二（rewind 后重问）'), cl('a-3', 'assistant', '决定：数据库改用 PostgreSQL')].join('\n')}\n`);
+      const tx2 = readClaudeSession({ projectsRoot: claudeRoot, file });
+      await appendSegmentForTest(home3, scope.slice('session:'.length), {
+        id: 'seg_B_cli', fromSeq: 1, toSeq: 5, createdAt: FIXED_ISO,
+        anchor: { path: file, fromSeq: 1, toSeq: 5, generation: tx2.generation, fromUuid: 'u-1', toUuid: 'a-3' },
+        summary: '上次部分成功留下的新段', mode: 'rules',
+        source: { kind: 'claude', path: file, sessionId: '22222222-2222-4222-8222-222222222222' },
+      }, [segA.id]);
+
+      // 占住账本锁 → captureTask 的墓碑 15s 超时 → 文本带警告行（含段 id 与错误码）。
+      // 同样先等 holder 拿到锁再跑（避免与 deleteSegment 竞争 mkdir）。
+      let releaseLock;
+      const holder = withLock(home3, () => new Promise((resolve) => { releaseLock = resolve; }));
+      for (let i = 0; i < 500 && typeof releaseLock !== 'function'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(typeof releaseLock, 'function', '前置：账本锁已被本用例占住');
+      chunks = [];
+      const failed = await run();
+      releaseLock();
+      await holder;
+      assert.equal(failed.r.created, 0);
+      assert.equal(failed.r.staleTombstoneErrors.length, 1);
+      assert.equal(failed.r.staleTombstoneErrors[0].code, 'E_LOCK_TIMEOUT');
+      assert.match(failed.text, /警告：1 个失效旧段打墓碑失败/, `文本应带墓碑失败警告行：${failed.text}`);
+      assert.ok(failed.text.includes(segA.id.slice(-6)), '警告行含失效段 id 后缀');
+      assert.match(failed.text, /E_LOCK_TIMEOUT/, '警告行含错误码');
+
+      // 锁释放后重试（仍然零新段）→ 墓碑成功 → 文本无警告行
+      chunks = [];
+      const retried = await run();
+      assert.equal(retried.r.created, 0);
+      assert.deepEqual(retried.r.staleTombstoneErrors, []);
+      assert.doesNotMatch(retried.text, /打墓碑失败/, `重试成功后文本不应再有警告行：${retried.text}`);
+      await main.close();
+    } finally {
+      rmSync(home3, { recursive: true, force: true });
+    }
   });
 });

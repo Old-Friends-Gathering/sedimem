@@ -7,48 +7,25 @@ import process from 'node:process';
 import { AGENT_PATTERN, RESERVED_AGENTS } from '../../core/record.js';
 // B3：memoHome 解析收敛到 config/paths.js（profile 指针/fail-closed 的唯一实现）。
 import { resolveMemoHome as resolveHomeFromEnv } from '../../config/paths.js';
+// 纯参数 / 输出助手在 args.js（叶子模块）；这里再导出，既有 importer 的路径不变。
+import { UsageError } from './args.js';
+export { UsageError, parseArgs, requireOpt, clip, parseJsonOr, printJson } from './args.js';
 
 export function resolveMemoHome() {
   return resolveHomeFromEnv(process.env, process.cwd());
 }
 
-export class UsageError extends Error {
-  constructor(msg) {
-    super(msg);
-    this.code = 'E_USAGE';
+/**
+ * 打开 service 执行 fn（--scope 透传同 loadService），finally 关闭；fn 返回值/异常透传。
+ * 各命令 handler 里重复的 loadService+try/finally 样板的唯一实现。
+ */
+export async function withService(fn) {
+  const service = await loadService(serviceOpts());
+  try {
+    return await fn(service);
+  } finally {
+    await service.close();
   }
-}
-
-/** 解析 `--flag value` / `--flag` / 位置参数。重复 flag 取最后一个布尔语义的简单实现。 */
-export function parseArgs(argv) {
-  const positional = [];
-  const opts = Object.create(null);
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--') {
-      positional.push(...argv.slice(i + 1));
-      break;
-    }
-    if (a.startsWith('--')) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
-        opts[key] = next;
-        i++;
-      } else {
-        opts[key] = true;
-      }
-    } else {
-      positional.push(a);
-    }
-  }
-  return { positional, opts };
-}
-
-export function requireOpt(opts, name, usage) {
-  const v = opts[name];
-  if (v === undefined || v === true || v === '') throw new UsageError(`缺少 --${name}\n${usage}`);
-  return String(v);
 }
 
 /**
@@ -89,10 +66,6 @@ export async function loadService(extra = {}) {
     cwd: process.cwd(),
     ...extra,
   });
-}
-
-export function printJson(value) {
-  process.stdout.write(JSON.stringify(value) + '\n');
 }
 
 export function printRecord(r) {

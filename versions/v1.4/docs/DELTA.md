@@ -48,3 +48,34 @@
 - CLAUDE.md / AGENTS.md 导入器（迁移成本是采纳门槛里最便宜能拆的一堵墙）；
 - 会话库的 UI 投影：观察台按 `session:` 前缀分组展示 + handoff 文档入口；
 - 语义道回填进 nightly、注入可解释性（注入了哪些记录写进 events）——见 `docs/plans/v0.7-ui-and-ecosystem.md`。
+
+## v1.4.4 附记（多 CLI 兼容，2026-12）
+
+v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快照保留）。实测口径：**四家均已本机实测**
+（Antigravity 的范围是 agy 1.5.25 的 macOS print 模式）。
+
+1. **会话捕获四个来源**：`captureTask` / `memo session capture` 支持 `dsh | codex | claude | agy`。
+   Claude Code 适配器读 `~/.claude/projects` 的 JSONL 转录并过滤宿主注入的伪用户行；
+   Antigravity（agy / Gemini）适配器读 `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库，
+   自实现最小 protobuf 解码（零依赖，按 agy 1.5.23 逆向）。**Antigravity 已在 agy 1.5.25（macOS，
+   print 模式）端到端实测**：注册连通、挂车捕获、收官捕获走通；agy 不传任何 agy 自己的宿主环境变量，会话 id 随每次
+   `tools/call` 的 `_meta` 下发（B14 起挂车捕获读它，等同 env 会话 id）；格式变化会显式报错
+   （`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；交互式长会话未测（详见仓库 docs/06 §24.2）。宿主注册表 `src/session/harnesses.js`
+   收拢 kind / 会话 env / 转录根目录 / 进程可执行名，新接宿主只加一项。宿主判定（B7 引入，B10 / B12
+   两轮修订）：由 `hostAncestry()` 沿父进程链找到的**最近的非包装祖先**决定——shell 一律是包装跳过
+   （命令串里的宿主名不算），env 只用来给该宿主补会话 id，或祖先链完全没有宿主信息时单独采信；
+   第一个非包装祖先是未知启动器（MCP 代理 / 聚合器）而链上更远处有宿主、或祖先链无宿主信息而 env
+   多宿主命中时，判 `ambiguous-harness` fail-closed 不登记不捕获（经代理启动可用 `memo session bind`
+   显式绑定）；cwd 兜底限时 90 秒且**管全部没有会话 id 的路径**（挂车 / 周期扫描 / 收官捕获，另加
+   1 小时未来上界），已知宿主只查自己的转录（`harnessKind`），猜出的 id 不登记；失效旧段在下次捕获时
+   打墓碑，打墓碑失败随返回值 `staleTombstoneErrors` 带出（B10/B12，账本对转录改写的防御 B9 见
+   SEGMENT-SPEC §2）。
+2. **接入模板与自检**：`configs/clients.json` 是「谁能接、怎么接、实测到什么程度」的机读事实源
+   （`verified` 只标本机实测过；`verifiedLevel` 核实等级闭集：registered / manual / help-only / docs）；
+   Gemini CLI / Qwen Code / OpenCode / Cursor 四个客户端共 3 个 snippet 文件（gemini-settings /
+   opencode / cursor-mcp `*.snippet.json`），全部占位路径；`configs/verify-mcp-clients.sh`
+   做协议自检 + 逐客户端体检（信息性；`--strict` 时有「已安装但未确认配置」的客户端非零退出）。
+   注册统一经仓库根入口脚本 `/bin/sh <repo>/scripts/sedimem-run.sh mcp`（跟随 versions/CURRENT）。
+3. **刻意不做**：未实测的客户端不假装支持会话捕获（`capture:false`，只有四家 true，与
+   `SOURCE_KINDS` 一致）；不复制转录进 `~/.memo`（段只存路径与锚点）；不做常驻 hook
+   （MCP 挂车 + 60s watcher 已覆盖两个时机）。

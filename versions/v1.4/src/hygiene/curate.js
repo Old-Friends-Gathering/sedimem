@@ -4,6 +4,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { coded, invalidArg } from '../core/errors.js';
 
 const DECISIONS = new Set(['a_wins', 'b_wins', 'merge', 'keep_both']);
 
@@ -13,14 +14,10 @@ export class CurateQueue {
    */
   constructor({ memoHome, clock }) {
     if (!memoHome || typeof memoHome !== 'string') {
-      const err = new Error('CurateQueue: memoHome is required');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('CurateQueue: memoHome is required');
     }
     if (typeof clock?.now !== 'function' || typeof clock?.nowMs !== 'function') {
-      const err = new Error('CurateQueue: clock with now()/nowMs() is required');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('CurateQueue: clock with now()/nowMs() is required');
     }
     this.memoHome = memoHome;
     this.clock = clock;
@@ -35,14 +32,10 @@ export class CurateQueue {
    */
   async exportBatch(pairs, { limit = 20 } = {}) {
     if (!Array.isArray(pairs)) {
-      const err = new Error('exportBatch: pairs must be an array');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('exportBatch: pairs must be an array');
     }
     if (!Number.isInteger(limit) || limit < 1) {
-      const err = new Error(`exportBatch: limit must be a positive integer, got ${limit}`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`exportBatch: limit must be a positive integer, got ${limit}`);
     }
     const batchId = `${this.clock.nowMs().toString(36)}-${randomBytes(4).toString('hex')}`;
     const createdAt = this.clock.now();
@@ -70,17 +63,14 @@ export class CurateQueue {
    */
   async readBatch(batchId) {
     if (!batchId || typeof batchId !== 'string' || !/^[A-Za-z0-9._-]+$/.test(batchId)) {
-      const err = new Error(`readBatch: invalid batchId ${JSON.stringify(batchId)}`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`readBatch: invalid batchId ${JSON.stringify(batchId)}`);
     }
     const path = join(this.queueDir, `curate-${batchId}.json`);
     let raw;
     try {
       raw = readFileSync(path, 'utf8');
     } catch (cause) {
-      const err = new Error(`readBatch: batch ${batchId} not found`);
-      err.code = 'E_BATCH_NOT_FOUND';
+      const err = coded('E_BATCH_NOT_FOUND', `readBatch: batch ${batchId} not found`);
       err.cause = cause;
       throw err;
     }
@@ -89,8 +79,7 @@ export class CurateQueue {
       batch.path = path;
       return batch;
     } catch (cause) {
-      const err = new Error(`readBatch: batch ${batchId} is not valid JSON`);
-      err.code = 'E_BATCH_NOT_FOUND';
+      const err = coded('E_BATCH_NOT_FOUND', `readBatch: batch ${batchId} is not valid JSON`);
       err.cause = cause;
       throw err;
     }
@@ -106,30 +95,20 @@ export class CurateQueue {
    */
   async applyDecisions(batch, decisions) {
     if (!batch || !Array.isArray(batch.pairs)) {
-      const err = new Error('applyDecisions: batch with pairs[] is required');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('applyDecisions: batch with pairs[] is required');
     }
     if (!Array.isArray(decisions)) {
-      const err = new Error('applyDecisions: decisions must be an array');
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg('applyDecisions: decisions must be an array');
     }
     const appliedAt = this.clock.now();
     const results = [];
     for (const d of decisions) {
       if (!d || !DECISIONS.has(d.decision)) {
-        const err = new Error(
-          `applyDecisions: decision must be one of ${[...DECISIONS].join('|')}, got ${JSON.stringify(d?.decision)}`,
-        );
-        err.code = 'E_INVALID_ARG';
-        throw err;
+        throw invalidArg(`applyDecisions: decision must be one of ${[...DECISIONS].join('|')}, got ${JSON.stringify(d?.decision)}`);
       }
       const pair = batch.pairs[d.pairIndex];
       if (!pair) {
-        const err = new Error(`applyDecisions: pairIndex ${d.pairIndex} out of range (0..${batch.pairs.length - 1})`);
-        err.code = 'E_INVALID_ARG';
-        throw err;
+        throw invalidArg(`applyDecisions: pairIndex ${d.pairIndex} out of range (0..${batch.pairs.length - 1})`);
       }
       const already = (batch.applied ?? []).find((x) => x.pairIndex === d.pairIndex);
       if (already) {
@@ -184,8 +163,7 @@ export class CurateQueue {
         const b = JSON.parse(readFileSync(join(this.queueDir, name), 'utf8'));
         out.push({ batchId: b.batchId, size: Array.isArray(b.pairs) ? b.pairs.length : 0, createdAt: b.createdAt });
       } catch (cause) {
-        const err = new Error(`listBatches: unreadable batch file ${name} (${cause.message})`);
-        err.code = 'E_BATCH_NOT_FOUND';
+        const err = coded('E_BATCH_NOT_FOUND', `listBatches: unreadable batch file ${name} (${cause.message})`);
         err.cause = cause;
         throw err;
       }

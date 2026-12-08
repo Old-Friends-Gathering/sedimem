@@ -302,7 +302,7 @@ stdio JSON-RPC 2.0（**换行分隔**，非 Content-Length 分帧）。
 
 ## 3.4 第四轮裁决（2026-11-02）
 
-25. **`source.agent` 不收窄为枚举**：改为 `^[a-z0-9][a-z0-9._-]{0,31}$` 的自由标签 + 保留名黑名单（`root|system|admin|sudo|superuser` 拒绝）。理由：写死枚举会让新客户端（grok/opencode/未来的 DS 变体）无法接入，违背「不写死、可迭代」；同时保留「冒充系统身份必须拒」的对抗防线。`KNOWN_AGENTS` 仅用于展示/统计，不参与校验。MCP 的 inputSchema 用 `pattern` 而非 `enum`。
+25. **`source.agent` 不收窄为枚举**：改为 `^[a-z0-9][a-z0-9._-]{0,31}$` 的自由标签 + 保留名黑名单（`root|system|admin|sudo|superuser` 拒绝）。理由：写死枚举会让新客户端（grok/opencode/未来的 DS 变体）无法接入，违背「不写死、可迭代」；同时保留「冒充系统身份必须拒」的对抗防线。`KNOWN_AGENTS` 原仅用于展示/统计、不参与校验（v1.4.4 去重重构时因零引用删除）。MCP 的 inputSchema 用 `pattern` 而非 `enum`。
 
 ## 3.5 第五轮裁决（2026-11-02，三端接入后补强中文去重）
 
@@ -1066,7 +1066,7 @@ v1.0 是重构版本，**行为不改，只改结构与文档**。以下五条�
 ## §3.22 v1.1 内部导出登记（第十二轮）
 Q5 契约覆盖按「导出名必须出现在 docs/」判定，这里逐模块登记 v1.1 新增与历史遗漏的导出；语义以各模块顶部注释为准。
 
-**会话（`src/session/`）**：`listSessions`、`renameSession`、`removeSession`、`readSessionRegistry`、`writeSessionRegistry`、`updateSessionRegistry`、`sessionRegistryPath`、`resolveParentScope`、`assertSessionOpen`、`SCRATCH_FORBIDDEN_KINDS`、`autoCheckpoint`、`readDshTranscript`、`readCodexRollout`、`readCodexSession`、`findCodexRolloutById`、`findLatestCodexRollout`、`toTurns`、`parseJsonl`、`compactTranscript`。
+**会话（`src/session/`）**：`listSessions`、`renameSession`、`removeSession`、`readSessionRegistry`、`writeSessionRegistry`、`updateSessionRegistry`、`sessionRegistryPath`、`resolveParentScope`、`assertSessionOpen`、`SCRATCH_FORBIDDEN_KINDS`、`autoCheckpoint`、`readDshTranscript`、`readCodexSession`、`findCodexRolloutById`、`findLatestCodexRollout`、`toTurns`、`parseJsonl`、`compactTranscript`。
 
 **写入/生命周期（`src/api/`）**：`init`、`reload`、`_policy`。
 
@@ -1113,6 +1113,250 @@ Q5 契约覆盖按「导出名必须出现在 docs/」判定，这里逐模块�
 
 **裁决 123（可还原 + 可归档）**：段必须带 `anchor{path,fromSeq,toSeq}`，`expand` 据此重读转录还原原文；
 `archive` 把整个 `sessions/<taskId>/` 移入 `archive/<taskId>-<ts>/` 并写事件，不做物理删除。
+
+### §3.23.1 多 CLI 会话捕获（v1.4.4）：source.kind 扩展与导出登记
+
+`source.kind` 从 `dsh | codex` 扩为 **`dsh | codex | claude | agy`**；`memo session capture` 的用法行：
+
+```
+memo session capture --scope session:<id> [--session-id <id>] [--codex <file>] [--claude <file>] [--agy <file>] [--llm|--rules] [--dry-run]
+```
+
+四种来源的转录位置（捕获**只读**这些位置，段只存路径与锚点，不复制正文）：`~/.dsh/sessions`、
+`~/.codex/sessions`、`~/.claude/projects`（根目录可被 `CLAUDE_CONFIG_DIR` 改写）、
+`~/.gemini/antigravity-cli/conversations` 与其元数据库
+`~/.gemini/antigravity-cli/conversation_summaries.db`（只读打开）。
+`captureTask` 相应新增注入参数 `claudeProjectsRoot` / `claudeFile` / `agyConversationsRoot` / `agyFile`；
+宿主注册表 `src/session/harnesses.js` 是 kind / 会话 env / 转录根目录的唯一事实源，
+客户端接入面（各 CLI 的配置方式与实测状态）见 `versions/v1.4/configs/clients.json`。
+
+v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部注释为准）：
+
+```js
+// src/session/harnesses.js（宿主注册表，叶子模块——不得 import 同目录其它模块）
+export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root() / exeNames（B12：
+                               // 宿主进程可执行名，小写，祖先链判定用；agy 另带 format / validatedWith
+                               // 如实标注口径与 callMetaKeys——B14：宿主随 tools/call 的 _meta 下发
+                               // 会话 id 的键，目前只有 agy 登记）——新宿主只在这里加一项
+export const SOURCE_KINDS;     // 全部合法来源 kind（由 HARNESSES 派生，冻结）
+export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：最近的非包装祖先
+                               // 分不清宿主、或祖先链与 env 都认不出唯一宿主时返回；调用方见到它必须
+                               // fail-closed（不登记、不按 env/cwd 捕获）
+export function classifyAncestorLine(line) // 祖先进程命令行归三类（B12）：wrapper（首个 token 的可执行名是
+                               // sh/bash/zsh/dash/env/exec/command/sudo/nohup/open 之一——shell 一律是包装，
+                               // 即使命令串里出现宿主名）；host（可执行名等于某宿主 exeNames，或 DSH 桌面版
+                               // App 路径）；other（node --test、MCP 代理等未知启动器）
+export function detectHarnessEnv(env, { ancestry } = {}) // -> {kind, sessionId|null}|null。B12 规则：宿主由
+                                      // 最近的**非包装**祖先进程决定（ancestry 未传时由 hostAncestry() 惰性
+                                      // 计算）；env 只在两种情况下被采信——给该宿主补会话 id（其 sessionEnv），
+                                      // 或祖先链完全没有宿主信息时单独采信（恰一命中 → 该宿主，多命中 →
+                                      // AMBIGUOUS_HARNESS）。认出宿主但 env 未命中 → {kind, sessionId: null}
+                                      // （外层泄漏的宿主标记不使用）；最近非包装祖先是未知启动器而链上更远处
+                                      // 有宿主 → AMBIGUOUS_HARNESS。env 值空白串或 0/false/no/off 视为未设置
+                                      // （B10）
+export function hostAncestry()        // 本进程祖先链命令行（从近到远的字符串数组，B10；不含本进程）：
+                                      // ps -axo 一次取全表后沿 ppid 向上，最多 12 层、到 ppid ≤ 1 为止；
+                                      // 成功才写模块级缓存，ps 失败 / 输出为空不缓存（下次再试）。
+                                      // 环境变量 MEMO_HOST_ANCESTRY 存在时直接返回它的 JSON 数组（解析失败
+                                      // 按 []），不调用 ps、不写缓存——仅用于测试与排障，与宿主会话 env 是
+                                      // 同一信任级别（谁能给 server 设 env，谁就能设它）
+export function harnessMatchesProcess(harness, line) // 一条祖先进程命令行是否属于某宿主（B12 修订）：
+                                      // wrapper 行一律 false（「前 6 个 token 里的裸宿主名」规则已删除——
+                                      // 它会把 `sh -c "claude --version"` 判成宿主）；可执行名 = 首 token 的
+                                      // basename（首 token 是 node 时取第二个 token 的 basename）与注册项
+                                      // exeNames 完全相等；路径片段（.claude/shell-snapshots/…）与带前后缀的
+                                      // 名字不算；DSH 桌面版 App 路径（DeepSeek Harness.app）单独认
+export function harnessByKind(kind)   // -> 注册项|null（未知 kind 返回 null）
+export function sessionIdFromCallMeta(meta) // -> {kind, sessionId}|null（B14）：宿主随 tools/call 的
+                               // params._meta 下发的会话 id——按注册表 callMetaKeys 逐宿主、逐键取第一个
+                               // 非空白字符串。只做取值：不校验 id 形态、不碰文件系统（调用方按 kind 校验
+                               // 与定位；agy 只认 uuid 且要求会话库存在，否则不采用）
+
+// src/session/transcript-claude.js（Claude Code 转录）
+export function claudeConfigRoot()      // 配置根 = CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，
+                                        // 再 NFC 规范化（与宿主二进制同口径）；项目转录在其下 projects/ 
+export const CLAUDE_HOST_INJECTED_RE;   // 宿主注入伪用户行判据：以小写标签开头或
+                                        // 「[Request interrupted by user…]」开头的 user 正文不成 turn
+export function cwdToClaudeSlug(cwd)   // cwd → ~/.claude/projects 下的目录 slug（先 NFC 再替换非字母数字）
+export function claudeRecordToTurn(rec) // 单条 JSONL 记录 → {role,text,ts,uuid?}|null；过滤宿主注入的伪用户行
+                                        // （system-reminder / 命令回显 / 任务通知 / isCompactSummary）
+export function findClaudeTranscriptById(projectsRoot, sessionId) // 按会话 uuid 定位 <uuid>.jsonl
+export function findLatestClaudeTranscript({projectsRoot, cwd, lookbackDays, now}) // 该 cwd 最近活跃转录；
+                                        // slug>200（宿主目录名带哈希后缀）或目录不存在时扫描各项目目录，按转录
+                                        // 头部第一条带 cwd 的记录匹配（B10：首行常是无 cwd 的 summary 行）
+export function readClaudeSession({projectsRoot, file, sessionId, cwd}) // -> {turns, file, sessionId, events,
+                                        // badLines, generation}；显式 sessionId 找不到即抛 E_TRANSCRIPT_UNAVAILABLE
+                                        // （不退「同 cwd 最新」）；generation=首条 type 为 user/assistant 且带 uuid
+                                        // 记录的 uuid（退回首条带 uuid 的记录，再没有取首行 sha256）——转录代际锚（B10 取法）
+
+// src/session/transcript-agy.js（Antigravity CLI 转录，agy 1.5.25 实测——格式最初逆向自单机 agy 1.5.23）
+export function decodeProtobuf(buf)   // 最小 protobuf 解码（BigInt varint；未知字段跳过；越界/超 10 字节 E_AGY_FORMAT_UNSUPPORTED）
+export function agyStepToTurn({stepType, payload, idx, status}) // steps.step_payload → {role,text,ts,seq?}|null
+                                        // （14=用户 / 15=模型回复；非完成状态、系统来源、其它类型不成 turn；
+                                        //   传 idx（主键）时 turn.seq = idx+1——序号可能有洞）
+export function readAgyConversation({file}) // SQLite 会话库 → {turns, events, skippedSteps, badPayloads,
+                                        // incompleteSteps, systemSteps, unknownTypes, file, sessionId}；
+                                        // 只读打开（会在 agy 目录留 -wal/-shm）。E_AGY_FORMAT_UNSUPPORTED（fail-loud）
+                                        // 的触发条件：缺 steps 表或 step_payload 列、查询失败、status / 来源枚举
+                                        // 取值越界（status 列或载荷 f4 不在 0–11、来源 f5.f3 不在 0–5——B10）、
+                                        // 已知正文步（类型 14/15、状态完成、来源非系统）解不出任何正文；
+                                        // 单条载荷解不开只计 badPayloads 跳过该步、不抛（B10 如实口径）
+export function findAgyConversationById(conversationsRoot, sessionId) // 按 <id>.db 直查；id 必须 uuid 形态，
+                                        // 否则返回 null（防越出根）
+export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, lookbackDays, now})
+                                        // 遍历 conversation_summaries：id 合法 + last_modified_time 在窗口内 +
+                                        // workspace_uris（JSON 数组）任一 URI 命中 file://<cwd>（# 按宿主的 %23
+                                        // 编码形态补编后再比）→ 按时间取最新且 .db 存在非空者。B14：字面不等时
+                                        // 两边各去掉 file:// 再取 realpath 比对（agy 记启动时的 $PWD 形态，server 的
+                                        // process.cwd() 是内核规范形态——macOS /tmp ↔ /private/tmp；只对
+                                        // file:/// 绝对路径做，realpath 结果按路径缓存、一次查找共用）
+export function agyConversationsRoot() // ~/.gemini/antigravity-cli/conversations（惰性求值）
+export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation_summaries.db（惰性求值）
+export function agyContentBytes(file)   // 会话库的内容字节数（steps.step_payload 长度之和，B14）：给自动捕获的守卫链
+                                        // 当增长量用，只增不减；空表是 0；库打不开 / 没有 steps 表 → null
+
+// src/session/auto-capture.js（v1.4.4 新增的三个探测函数，与既有 probeCodexTranscript 对称）
+export function probeClaudeTranscript({file})  // stat 级探测 Claude 转录 -> {mtimeMs, size, sessionId, file, kind:'claude'}|null
+export function claudeSessionIdFromPath(file)  // 从转录路径取会话 uuid（取不到退 basename 去扩展名）
+export function probeAgyConversation({file})   // 探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null。
+                                        // B14：会话库是 WAL 模式（宿主运行期间新步只提交到 <file>-wal）——mtimeMs 取
+                                        // 主库与非空 -wal 的较大者（0 字节 WAL 不计）；size 取内容字节数（单调，
+                                        // 不随 checkpoint 回落），读不出时取 0（不拿文件大小顶替）
+```
+
+v1.4.4 B7–B9 对既有导出的行为变更（契约口径；实现见各模块顶部注释）：
+
+```js
+// src/session/capture.js
+export function turnsWithSeq(turns)    // turn 序号的唯一口径：turn 自带有限 seq 就用（agy = 主键+1，可能有洞），
+                                       // 否则「数组下标 + 1」；返回 [{turn, seq}]。planSegments / expand.js /
+                                       // captureTask 的锚与覆盖判定都走它。
+export function planSegments({turns, covered, maxTurnsPerSegment}) // covered 是 turnsWithSeq 口径的区间数组；
+                                       // 跳过已覆盖 seq，按连续 run 切段，返回区间恒不与 covered 相交。
+
+// src/session/ledger.js
+export function coveredSeqs({memoHome, taskId, anchorPath?, anchorGeneration?, anchorTurns?})
+                                       // 可选参数（B9）：传 anchorGeneration/anchorTurns 任一 → 只把「锚在该
+                                       // path 上且 anchorStillValid 为真」的段纳入覆盖区间；未传 → 行为不变。
+export function anchorStillValid(anchor, {generation, turns})
+                                       // 锚有效性判定（唯一实现）：锚不带 generation 恒为真（DSH/Codex/agy 与
+                                       // 历史段）；带 generation 则 generation 必须相等，且 fromSeq/toSeq-1 处
+                                       // turn 的 uuid（若锚记录了 fromUuid/toUuid）必须相等（越界即无效）。
+export function staleSegmentIds({memoHome, taskId, anchorPath, anchorGeneration?, anchorTurns?})
+                                       // 锚在该 path 上、已失效的段 id 列表（与 coveredSeqs 同一条有效性规则）。
+                                       // appendSegment 的同名可选参数放行与失效旧段的重叠（转录改写后新内容从头计数）。
+```
+
+v1.4.4 B10 的行为变更（契约口径；实现见各模块顶部注释）：
+
+```js
+// src/mcp/session-tools.js
+memory_session_close 的收官捕获改用 detectHarnessEnv(process.env)（含祖先链消歧）：
+env 二义 → autoCapture 返回 {ran:false, reason:'ambiguous-harness'}，不捕获；无歧义 → 取该宿主
+sessionEnv 的会话 id（可为 undefined → 无 id 路径受 cwd 兜底时限约束，绑定的会话不受影响）。
+不再只认 DSH_SESSION_ID。
+
+// src/session/capture.js
+export async function captureTask({...}) // 返回值新增（B10）：
+                                       //   staleTombstoneErrors: Array<{id, message}> —— 失效段打墓碑失败清单
+                                       //   （仅 Claude 分支；全部新段追加成功之后打，reason 'transcript-rewritten'，
+                                       //    单个失败不抛、不阻塞新段返回）；
+                                       //   sourceStats?: {incompleteSteps, systemSteps, unknownTypes, badPayloads}
+                                       //   —— 仅 agy 且 created:0 时带回，让调用方看得见「为什么零段」。
+
+// src/session/auto-capture.js
+maybeAutoCapture：没有任何会话 id（显式 / 宿主 env / 绑定 id 都没有）而按 cwd 兜底解析到转录时，
+probe.mtimeMs 必须落在 [now − cwdFallbackMaxAgeMs, now + 3600000] 之内，否则返回
+{ran:false, reason:'cwd-fallback-stale'}——周期扫描与收官捕获（captureOnClose）一视同仁；
+按 id 定位的路径不受限。postToolAutoCapture 的 cwd 兜底 probe 同样加 now + 1h 未来上界。
+```
+
+v1.4.4 B12 的行为变更（契约口径；实现见各模块顶部注释）：
+
+```js
+// src/session/auto-capture.js
+export async function maybeAutoCapture({..., harnessKind}) // B12 新增可选入参：调用方（周期扫描 / 收官捕获）
+                                       // 传 detectHarnessEnv(process.env) 的无歧义 kind——没有会话 id、按 cwd
+                                       // 兜底时只在**该宿主**的转录里找（scanHostCwdTranscript，模块级共用，
+                                       // 时限与挂车层一致；未知 kind → null，fail-closed 不回退全宿主扫描）；
+                                       // 歧义时调用方不传（收官捕获歧义时照旧不捕获）。
+                                       // 成功返回值新增 staleTombstoneErrors（仅非空时带上）：captureTask 带回的
+                                       // 失效段打墓碑失败清单，不再静默——周期扫描对每次失败打一条含段 id 与
+                                       // 错误码的日志
+```
+
+v1.4.4 B14 的行为变更（agy 1.5.25 端到端实测后；实现见 auto-capture.js 顶部注释）：
+
+```js
+// src/session/auto-capture.js
+export async function postToolAutoCapture({ state, toolName, args, meta, overrides }) // B14 新增入参 meta：
+                                       // tools/call 的 params._meta（server.js 透传）。宿主判定之后、cwd 兜底
+                                       // 之前：sessionIdFromCallMeta(meta) 命中 agy 且 <root>/<id>.db 存在 →
+                                       // 当作精确会话 id（等同 env 会话 id：账本的 meta.json 存在时登记进
+                                       // hostSessionIds，不受 cwd 兜底时限约束；纯 MCP 流程没有 meta.json，
+                                       // 不登记——收官捕获因此走 cwd 兜底）；祖先链 / env 认出的宿主与它不是同一家 → 不采信，
+                                       // 照旧走 cwd 兜底。歧义宿主（AMBIGUOUS_HARNESS）仍先行 fail-closed
+```
+
+v1.4.4「Q2 去重重构」新增的共享实现（导出登记；原先散在各文件的本地实现，现收敛为一处——行为与性能不变，
+各调用点的错误码 / 文案 / 可观察输出逐字保留；语义以各模块顶部注释为准）：
+
+```js
+// src/core/errors.js
+export function coded(code, msg)              // 任意错误码的 Error 工厂：各模块原先的 err(code, msg) / ecode /
+                                              // 本地 coded 的唯一实现
+// src/core/clock.js
+export function clockMs(clock)                // 取时钟毫秒：clock.nowMs() → Date.parse(clock.now()) → Date.now()
+                                              // （各模块本地 clockMs / nowMs 的唯一实现）
+// src/core/jsonl.js
+export function parseJsonl(raw)               // 容错逐行解析：空行跳过、坏行计数不抛；返回 {records, badLines}
+// src/storage/lock.js
+export function pidAlive(pid)                 // 进程是否存活（锁的陈旧判据；各处本地实现的唯一实现）
+export function withLockSync(memoHome, fn, { ensureDirs, label }) // 同步互斥锁（capture 两队列共用；与异步
+                                              // withLock 共用 <memoHome>/.lock 与 owner.json；deadline 5s、
+                                              // 陈旧 10s；label 参数化超时文案）
+// src/capture/queue-file.js
+export function readLastWinsRows(file)        // 读队列 JSONL：同 id 最后一行胜出；坏行计数不抛 → {rows, corrupt}
+export function appendQuotaRows({file, dir, rows, maxBytes, label, quotaKey}) // 无锁配额追加（调用方必须已持
+                                              // withLockSync）；超限抛 E_QUEUE_QUOTA，label / quotaKey 参数化文案与 detail
+// src/hygiene/policy-loader.js
+export async function loadPolicySafe()        // 读策略不抛：config/policy.js 的 loadPolicy()，模块缺失时回退直接读
+                                              // config/policy.json（quota / write-gate / decay / brief 共用）
+// src/llm/derive.js
+export function extractJson(text)             // 从模型输出里截出第一个 JSON 对象（容忍代码围栏与前后废话）；
+                                              // 解析失败返回 null（session 捕获的 llm 模式共用）
+// src/cli/commands/shared.js
+export function withService(fn)               // 打开 service 执行 fn、finally 关闭（CLI 各 handler 的样板）
+export function parseJsonOr(text, wrap)       // JSON.parse；失败抛 wrap(cause)（错误码 / 文案由调用点表达）
+export function parseArgs(argv, { flagsOnly }) // flagsOnly：位置参数立即抛用法错误、`--` 不作分隔符（直跑壳）
+// src/web/api/write.js
+export const WRITE_API_PATHS;                 // POST 放行的写端点集合（server.js 的方法门禁与 write 路由同一份名单）
+// src/session/auto-capture.js（v1.4.1 起就有、此前未登记）
+export const AUTO_CAPTURE_TOOLS;              // 会触发挂车检查的工具名集合（memory_write / supersede / search /
+                                              // brief 与 memory_session_* 中除 close 外的几个）
+export function autoCaptureOff(memoHome)       // <memoHome>/autocapture.off 存在 → 自动捕获整体关闭
+export function autoCapturePolicy(policy)      // session.ledger.autoCapture 与默认阈值合并（enabled / captureTokens /
+                                              // bytesPerToken / cooldownMs / cwdFallbackMaxAgeMs …）
+export function captureOnCloseEnabled(policy)  // session.ledger.captureOnClose !== false
+export function probeTranscript({cwd, sessionsRoot, sessionId}) // DSH 转录的 stat 级探测 → {mtimeMs, size, sessionId,
+                                              // file, kind:'dsh'}|null（与 probeCodex/Claude/AgyTranscript 对称）
+export function codexIdFromPath(file)         // 从 Codex rollout 文件名取会话 uuid（取不到退 basename）
+export function readAutoCaptureState(memoHome, taskId, sessionId) // 读 sessions/<taskId>/autocapture.json（无 → null）
+export function isAutoCaptureCandidateTool(name) // 工具名是否在 AUTO_CAPTURE_TOOLS 里
+// src/session/transcript.js（第二轮去重重构：原各文件私有的同实现，现导出共用）
+export function decompressZstdFrames(buf)      // zstd 多帧解码的唯一实现 -> {text, frames, badFrames, bytes}
+                                              // （expand.js 原有一份同构实现，已删除）
+export function safeDirs(dir) / safeDirFiles(dir) // readdir 容错：只列目录 / 只列文件名，读不了返回 []
+                                              // （transcript.js 与 transcript-claude.js 共用）
+// src/session/lifecycle.js
+export function formatSessionStamp(nowMs, withSeconds = true) // 本地时间戳串 yyyymmdd-HHMMSS（false → yyyymmdd-HHmm）；
+                                              // 会话 id、回收站目录名、归档目录名共用同一口径
+// src/session/cli-support.js（CLI 与 MCP 共用；只依赖 session/* 与 core/*）
+export function closeSessionWithPromotion({ service, main, memoHome, scope, meta, closedAt })
+                                              // 关库公共主体：晋升 decision/gotcha → handoff state → 交接文档 →
+                                              // closed meta + 登记文件 → 其余记录 tombstone。幂等判定、parentScope
+                                              // 解析、closedAt 取值、scope 恢复与收官捕获留在 CLI / MCP 各自调用侧
+```
 
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）
 

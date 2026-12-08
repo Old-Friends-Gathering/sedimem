@@ -8,7 +8,7 @@
 //   2. 防 CSRF（B4 收紧）：写请求必须带 Origin，且与 Host 同源；缺失/跨源 → 403 E_BAD_ORIGIN
 //   3. 请求体 ≤ 64KB（E_PAYLOAD_TOO_LARGE）；非法 JSON → 400 E_INVALID_JSON
 //   4. 编辑审计：每次成功写入追加一条 op=ui_edit 事件（绝不原地改真相层：编辑走 supersede）
-import { invalid, invalidArg, notFound } from '../../core/errors.js';
+import { coded, invalid, invalidArg, notFound } from '../../core/errors.js';
 import { assertSameOriginStrict } from '../auth.js';
 import { captureTask } from '../../session/capture.js';
 import { readTaskMeta } from '../../session/ledger-brief.js';
@@ -19,28 +19,21 @@ import { TASK_ID_RE } from './task-ledger.js';
 /** 请求体上限：64KB */
 const MAX_BODY_BYTES = 64 * 1024;
 
-/** 端点 → 处理函数注册表（由 handlers.js 组装后传入，避免循环 import） */
+/** POST 端点 → 处理函数（模块级单例：server.js 的 POST 白名单也用它的键集，见 WRITE_API_PATHS）。 */
+const WRITE_ROUTES = {
+  '/api/write': apiWrite,
+  '/api/supersede': apiSupersede,
+  '/api/forget': apiForget,
+  '/api/tasks/rename': apiTaskRename,
+  '/api/tasks/remove': apiTaskRemove,
+  '/api/tasks/capture': apiTaskCapture,
+  '/api/tasks/segment-remove': apiTaskSegmentRemove,
+  '/api/tasks/archive': apiTaskArchive,
+  '/api/records/tombstone': apiRecordTombstone,
+};
 
-/** 构造带 code 的 HTTP 语义错误 */
-function coded(code, message) {
-  const err = new Error(message);
-  err.code = code;
-  return err;
-}
-
-/**
- * 防 CSRF：**写请求必须带 Origin 且与 Host 同源**（B4 收紧，docs/02 §3.24）。
- *
- * 与旧实现的差别：旧版「没有 Origin/Referer 就放行」，而 curl/CLI 和 CSRF 页面都能做到
- * 「不带 Origin」，等于没防护。现在缺 Origin 一律 403；命令行写库应直接用 `memo` CLI 或
- * 带 Bearer + Origin 的脚本。
- * 具体比较逻辑在 src/web/auth.js（Host 校验也复用同一份），这里只保留对外契约名。
- * @param {http.IncomingMessage} req
- * @param {number} serverPort 本服务实际监听端口
- */
-export function assertSameOrigin(req, serverPort) {
-  return assertSameOriginStrict(req, serverPort);
-}
+/** server.js 的 POST 放行名单 = WRITE_ROUTES 的键集（注意 handlers.js 的 WRITE_PATHS 是它的 8 路子集，刻意不含 segment-remove，见 handlers.js）。 */
+export const WRITE_API_PATHS = new Set(Object.keys(WRITE_ROUTES));
 
 /**
  * 读取并解析 JSON 请求体：>64KB → E_PAYLOAD_TOO_LARGE；解析失败 → E_INVALID_JSON。
@@ -80,11 +73,16 @@ async function audit(service, id, action, reason) {
   await service._event('ui_edit', id, { action, reason: reason ?? null });
 }
 
+// 非空字符串校验（写端点 body 字段公共骨架）：缺失/非串即抛，通过则原值返回。
+// thrower 决定错误码：写主体（text/id）沿用 invalid(E_INVALID_RECORD)，任务/参数用 invalidArg(E_INVALID_ARG)。
+function requireText(v, msg, thrower = invalidArg) {
+  if (typeof v !== 'string' || v.length === 0) throw thrower(msg);
+  return v;
+}
+
 /** POST /api/write — 走既有 service.write */
 export async function apiWrite(service, body) {
-  if (typeof body.text !== 'string' || body.text.length === 0) {
-    throw invalid('write: text (non-empty string) is required');
-  }
+  requireText(body.text, 'write: text (non-empty string) is required', invalid);
   const result = await service.write({
     text: body.text,
     kind: body.kind,
@@ -100,9 +98,7 @@ export async function apiWrite(service, body) {
 
 /** POST /api/supersede — append 新记录 + 关闭旧记录；ifMatch 防并发覆盖 */
 export async function apiSupersede(service, body) {
-  if (typeof body.id !== 'string' || body.id.length === 0) {
-    throw invalid('supersede: id is required');
-  }
+  requireText(body.id, 'supersede: id is required', invalid);
   // 乐观锁：ifMatch 是调用方看到的旧记录 validFrom；已被别人改过则拒绝（409）
   const current = await service.get(body.id);
   if (!current) throw notFound(`supersede: record ${body.id} not found`);
@@ -123,9 +119,7 @@ export async function apiSupersede(service, body) {
 
 /** POST /api/forget — 走既有 service.forget（tombstone 默认 / purge 标记） */
 export async function apiForget(service, body) {
-  if (typeof body.id !== 'string' || body.id.length === 0) {
-    throw invalid('forget: id is required');
-  }
+  requireText(body.id, 'forget: id is required', invalid);
   const result = await service.forget({ id: body.id, mode: body.mode, reason: body.reason });
   await audit(service, body.id, 'forget', body.reason);
   return result;
@@ -149,9 +143,7 @@ function requireSessionScope(scope) {
 /** POST /api/tasks/rename — body {scope, title} */
 export async function apiTaskRename(service, body) {
   const scope = requireSessionScope(body.scope);
-  if (typeof body.title !== 'string' || body.title.length === 0) {
-    throw invalidArg('tasks/rename: title (non-empty string) is required');
-  }
+  requireText(body.title, 'tasks/rename: title (non-empty string) is required');
   try {
     const { title, previous } = renameSession({ memoHome: service.memoHome, scope, title: body.title });
     const task = listSessions({ memoHome: service.memoHome }).tasks.find((t) => t.scope === scope) ?? null;
@@ -172,9 +164,7 @@ export async function apiTaskRemove(service, body) {
 
 /** POST /api/records/tombstone — body {scope, id, reason}；对指定分库的记录打墓碑 */
 export async function apiRecordTombstone(service, body, opts = {}) {
-  if (typeof body.id !== 'string' || body.id.length === 0) {
-    throw invalidArg('records/tombstone: id is required');
-  }
+  requireText(body.id, 'records/tombstone: id is required');
   const reason = typeof body.reason === 'string' && body.reason !== '' ? body.reason : 'ui-tombstone';
   // 指定了 scope 时对该分库现开/复用服务；未指定用启动分库
   let target = service;
@@ -198,10 +188,7 @@ export async function apiRecordTombstone(service, body, opts = {}) {
 
 /** 校验 body.task：任务库端点统一用 task=<taskId>（与只读账本端点同名同形，UI 不必转两套字段）。 */
 function requireTaskId(body, endpoint) {
-  const task = body?.task;
-  if (typeof task !== 'string' || task === '') {
-    throw invalidArg(`${endpoint}: task (non-empty string) is required`);
-  }
+  const task = requireText(body?.task, `${endpoint}: task (non-empty string) is required`);
   if (!TASK_ID_RE.test(task)) {
     throw invalidArg(`${endpoint}: task 必须形如 20261114-2221-6a5b，收到 ${JSON.stringify(task)}`);
   }
@@ -284,19 +271,9 @@ export async function handleWriteApi(service, pathname, body, opts) {
     throw coded('E_READ_ONLY', '服务处于只读模式：任务库写操作需启动时传 {write:true} 或设置 MEMO_WRITE=1');
   }
   assertWritable(opts);
-  assertSameOrigin(opts?.req, opts?.serverPort);
-  const routes = {
-    '/api/write': apiWrite,
-    '/api/supersede': apiSupersede,
-    '/api/forget': apiForget,
-    '/api/tasks/rename': apiTaskRename,
-    '/api/tasks/remove': apiTaskRemove,
-    '/api/tasks/capture': apiTaskCapture,
-    '/api/tasks/segment-remove': apiTaskSegmentRemove,
-    '/api/tasks/archive': apiTaskArchive,
-    '/api/records/tombstone': apiRecordTombstone,
-  };
-  const handler = routes[pathname];
+  // 防 CSRF：Origin 必须与 Host 同源（比较实现在 auth.js 的 assertSameOriginStrict，docs/02 §3.24 B4）
+  assertSameOriginStrict(opts?.req, opts?.serverPort);
+  const handler = WRITE_ROUTES[pathname];
   if (!handler) return { status: 404, body: { ok: false, code: 'E_NOT_FOUND', message: `unknown endpoint: ${pathname}` } };
   const payload = await handler(service, body);
   return { status: 200, body: { ok: true, ...payload } };

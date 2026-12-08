@@ -4,15 +4,10 @@
 // 语义只有一处实现：判定与落盘全部走 api/maintenance.js 的 compact()，
 // CLI 层只做参数解析（--dry-run / --grace / --json）与输出格式化。
 // 用法: memo compact [--dry-run] [--grace 7d] [--json]
-//   --grace 接受 "7d" / "12h" / "30m" 或纯毫秒数字；非法值抛 UsageError（E_USAGE）。
+//   --grace 非法值抛 code=E_USAGE 的普通 Error（不是 shared.UsageError：memo.js 按 instanceof 判退出码，保持原有退出码 1）。
 import process from 'node:process';
-
-export class UsageError extends Error {
-  constructor(msg) {
-    super(msg);
-    this.code = 'E_USAGE';
-  }
-}
+import { coded } from '../core/errors.js';
+import { parseArgs } from './commands/args.js';
 
 /**
  * 解析 --grace 值为毫秒。为什么白名单 d/h/m：宽松解析（如 "1w"、"7 days"）
@@ -24,7 +19,7 @@ export function parseGraceMs(value) {
   if (value === undefined || value === true || value === null) return undefined;
   const m = /^(\d+)(d|h|m)?$/.exec(String(value).trim());
   if (!m) {
-    throw new UsageError(`--grace 需形如 7d / 12h / 30m 或纯毫秒数字，收到: ${JSON.stringify(value)}`);
+    throw coded('E_USAGE', `--grace 需形如 7d / 12h / 30m 或纯毫秒数字，收到: ${JSON.stringify(value)}`);
   }
   const n = Number(m[1]);
   switch (m[2]) {
@@ -68,28 +63,15 @@ const USAGE = `compact —— memo 物理压实（只删 purge 墓碑 + 超宽�
 用法: node src/cli/compact.js [--dry-run] [--grace 7d] [--json] [--scope repo:x]
 环境: MEMO_HOME（默认 ~/.memo）`;
 
-function parseArgv(argv) {
-  const opts = Object.create(null);
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith('--')) throw new UsageError(`无法识别的参数: ${a}\n${USAGE}`);
-    const key = a.slice(2);
-    const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--')) {
-      opts[key] = next;
-      i++;
-    } else opts[key] = true;
-  }
-  return opts;
-}
-
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(USAGE + '\n');
     return 0;
   }
-  const opts = parseArgv(argv);
+  // flagsOnly：直跑壳不接受位置参数（原本地 parseArgv 就地报 E_USAGE）；`--` 也不作分隔符。
+  // parseArgs 取自叶子模块 commands/args.js（不经 shared.js 在模块加载期读策略）。
+  const { opts } = parseArgs(argv, { flagsOnly: USAGE });
   const { createMemoryService } = await import('../api/service.js');
   const path = await import('node:path');
   const os = await import('node:os');

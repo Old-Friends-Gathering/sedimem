@@ -4,6 +4,7 @@
 // 不可用时启动即抛 E_INDEX_UNAVAILABLE（不允许静默降级回 memory）。
 
 import { createRequire } from 'node:module';
+import { coded, invalidArg } from '../core/errors.js';
 import { InvertedIndex } from './inverted-index.js';
 import { SqliteIndex } from './sqlite-index.js';
 import { createEmbedder } from './embedder.js';
@@ -18,12 +19,6 @@ function warnExperimentalOnce() {
   if (warnedExperimental || process.env.MEMO_QUIET) return;
   warnedExperimental = true;
   console.warn('[memo] index.backend=sqlite：node:sqlite 为实验特性（Node 22.5+，API 可能变化）');
-}
-
-function indexUnavailable(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INDEX_UNAVAILABLE';
-  return err;
 }
 
 /**
@@ -45,14 +40,13 @@ function createLexicalIndex({ policy, memoHome, scope, clock, sqliteModule }) {
   const backend = policy?.index?.backend ?? 'memory';
   if (backend === 'memory') return new InvertedIndex({ clock });
   if (backend !== 'sqlite') {
-    const err = new Error(`createIndex: unknown index.backend ${JSON.stringify(backend)} (expected 'memory' | 'sqlite')`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`createIndex: unknown index.backend ${JSON.stringify(backend)} (expected 'memory' | 'sqlite')`);
   }
 
   const mod = sqliteModule !== undefined ? sqliteModule : loadSqliteModule();
   if (!mod || typeof mod.DatabaseSync !== 'function') {
-    throw indexUnavailable(
+    throw coded(
+      'E_INDEX_UNAVAILABLE',
       'createIndex: node:sqlite unavailable (upgrade Node >= 22.5, or set index.backend to "memory")',
     );
   }
@@ -65,7 +59,8 @@ function createLexicalIndex({ policy, memoHome, scope, clock, sqliteModule }) {
       probe.close();
     }
   } catch (cause) {
-    const err = indexUnavailable(
+    const err = coded(
+      'E_INDEX_UNAVAILABLE',
       `createIndex: FTS5 unavailable in this node:sqlite build (${cause.message}); upgrade Node or set index.backend to "memory"`,
     );
     err.cause = cause;
@@ -85,9 +80,7 @@ function maybeWrapHybrid(base, { policy, memoHome, scope, clock }) {
   const kind = cfg.kind ?? 'none';
   if (kind === 'none') return null;
   if (!memoHome) {
-    const err = new Error('createIndex: semantic lane requires memoHome (vector index path)');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('createIndex: semantic lane requires memoHome (vector index path)');
   }
   const embedder = createEmbedder({ policy, memoHome });
   const dim = Number(cfg.dim ?? 0) > 0 ? Number(cfg.dim) : undefined;

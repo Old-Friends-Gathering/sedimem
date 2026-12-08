@@ -2,6 +2,8 @@
 // 单向：命中处替换为 `[REDACTED:<kind>]`，原文不落盘（调用方保证脱敏先于 hash/写盘）。
 // 幂等：已含 `[REDACTED:` 的片段按占位符切段后再跑正则，绝不二次匹配。
 
+import { invalidArg } from '../core/errors.js';
+
 /** 支持的脱敏类别（顺序即优先级：高特异性先匹配） */
 export const REDACT_KINDS = [
   'private_key',
@@ -47,17 +49,13 @@ const PATTERNS = {
  */
 export function redactText(text, { policy } = {}) {
   if (typeof text !== 'string') {
-    const err = new Error(`redactText: text must be a string, got ${typeof text}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`redactText: text must be a string, got ${typeof text}`);
   }
   let kinds = REDACT_KINDS;
   const allow = policy?.redact?.kinds;
   if (allow !== undefined) {
     if (!Array.isArray(allow) || allow.some((k) => !REDACT_KINDS.includes(k))) {
-      const err = new Error(`redactText: policy.redact.kinds must be an array drawn from [${REDACT_KINDS.join(', ')}]`);
-      err.code = 'E_INVALID_ARG';
-      throw err;
+      throw invalidArg(`redactText: policy.redact.kinds must be an array drawn from [${REDACT_KINDS.join(', ')}]`);
     }
     kinds = REDACT_KINDS.filter((k) => allow.includes(k));
   }

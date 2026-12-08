@@ -1,5 +1,115 @@
 # CHANGELOG · v1.4
 
+## 1.4.4
+
+> 前提：本版本的文档以 LLM 默认值修复（PR #287，已合并 main）为前提——仓库默认 `provider=none`、
+> `egress=local-only`，不设 `MEMO_LLM_*` 时默认不出站。
+
+- **多 CLI 会话捕获（四个来源）**：`captureTask` 与 `memo session capture` 在 DSH / Codex 之外新增
+  Claude Code（`--claude <file>`，读 `~/.claude/projects` 的 JSONL 转录，过滤宿主注入的伪用户行）与
+  Antigravity CLI（`--agy <file>`，读 `~/.gemini/antigravity-cli/conversations` 的 SQLite+protobuf 会话库，
+  按 agy 1.5.23 逆向）；段 `source.kind` 扩为 `dsh | codex | claude | agy`，宿主注册表
+  `src/session/harnesses.js` 收拢 kind / 会话 env / 转录根目录，UI 段行为 codex / claude / agy 来源
+  显示来源徽标（dsh 段不显示）。
+  实测口径如实标注：**四家均已本机实测**。Antigravity 的实测范围是 agy 1.5.25（macOS，print 模式）：
+  真实注册并连通，挂车捕获与收官捕获端到端走通；格式最初逆向自单机 agy 1.5.23，格式变化显式报错
+  （`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；交互式长会话未测（范围见 docs/06 §24.2）。
+- **Antigravity 端到端修订（B14，agy 1.5.25 实测后）**：实测发现 agy 不给 MCP server 传任何 agy 自己的
+  宿主环境变量，会话 id 只随每次 `tools/call` 的 `_meta` 下发——挂车捕获新增读 `params._meta`
+  （`sessionIdFromCallMeta`，按注册表 `callMetaKeys` 取值，等同 env 会话 id；与祖先链 / env 认出的
+  宿主不是同一家时不采信）。同轮修掉两处 cwd 兜底缺陷：工作区 URI 与 cwd 是同一目录的符号链接两种
+  形态（macOS `/tmp` ↔ `/private/tmp`）时永远匹配不上，改为两边各取 realpath 再比；会话库是 WAL 模式，
+  宿主运行期间新步只进 `-wal`，探测的 mtime 取主库与非空 WAL 的较大者、增长量按内容字节数计（读不出
+  时按 0 计；此前进行中的会话会被判成陈旧）。
+- **Q2 去重重构（行为与性能不变）**：`src` 总量从 23030 行降到 21987 行（上限 22000 未动）。两轮、六个提交：
+  各文件的本地错误工厂统一为 `core/errors.js`；同步锁、逐行解析、策略加载、JSON 截取、CLI 的 service 开关与
+  参数解析、Web 错误响应、按宿主分发的探测 / 查找、CLI 与 MCP 两份关库流程等重复实现各自收敛为一处；
+  删除零引用的死代码。验收：行为快照与重构前逐字节相同、全量测试不变、性能在基线 ±15% 内、三道门全过。
+  重构中顺带修正的一处错误路径（独立审核发现，如实声明）：`memo session sweep` / `memory_session_sweep`
+  在没有登记文件、回落读记忆流时，遇到合法 JSON 的 `null` 行按函数文档「坏行跳过」，此前会抛
+  `TypeError` 让整次扫描失败。
+- **来源解析与 cwd 兜底（B7 引入；宿主判定规则后被 B12 重写，现行规则见下「宿主判定改由最近的
+  非包装祖先进程决定」条）**：`detectHarnessEnv` 在多个宿主同时命中时沿进程祖先链消歧——消不了就
+  返回 `ambiguous-harness`：不登记、不捕获（fail-closed），
+  嵌套宿主不会把外层会话的转录灌进内层账本；无会话 id 时的 cwd 兜底只做「一次性、最近」，候选转录的 mtime
+  必须落在新策略键 `session.ledger.autoCapture.cwdFallbackMaxAgeMs`（默认 90000，即 90 秒）与
+  `now + 1 小时`（防时钟回拨）之间，且**管全部没有会话 id 的路径**（挂车 / 周期扫描 / 收官捕获一视同仁；
+  按 id 定位的路径不受限），猜出来的会话 id 不写进 `hostSessionIds`（watcher 不按它续捕）；已知宿主只查
+  自己的转录，无宿主标记的进程按 Codex → Claude → agy → DSH cwd slug 顺序解析；CLI 手工 `capture`
+  直接走 `captureTask`，不经过 `maybeAutoCapture`，不受该时限约束。
+- **Claude Code 读取器对齐宿主（B8）**：配置根目录 = `CLAUDE_CONFIG_DIR`（空串视为未设置）`?? ~/.claude`
+  再 NFC 规范化；给了会话 id 却找不到转录抛 `E_TRANSCRIPT_UNAVAILABLE`，不再退「同 cwd 最新」；
+  cwd slug 超 200 字符（宿主目录名带哈希后缀）时扫描各项目目录、按转录**头部第一条带 `cwd` 的记录**
+  匹配（B10 已改实现：首行常是宿主的 summary 标题行、没有 `cwd`，只读首行会永远匹配不上）；user 行按宿主
+  自身判据过滤宿主注入（小写标签开头 / `[Request interrupted…]` / `isCompactSummary`；已知局限：
+  用户自己写出成对 `<system-reminder>` 同样被处理）；`readClaudeSession` 返回 `generation`。
+- **账本对转录改写的防御 + expand 按来源还原（B9）**：Claude 段锚新增可选 `generation` / `fromUuid` /
+  `toUuid`；转录被宿主 compact / rewind 改写后旧段判失效——不计覆盖区间、不拦重叠，新内容从 turn 1
+  重新计数（账本可能出现内容重复的段，失效旧段保留为历史）；expand 对失效旧段抛新错误码
+  `E_TRANSCRIPT_REWRITTEN`，并按段的 `source.kind` 选读取器还原（未知来源报 `E_TRANSCRIPT_UNAVAILABLE`）。
+  agy 读取器同步修正：工作区 URI 按 `%23` 补编比对、turn 序号 = 步骤主键 + 1（可能有洞）、只认
+  用户/模型正文步（其余计入 `skippedSteps`）、状态非完成与系统来源步跳过。
+- **适配器第二轮修订（B10，独立审核 R2-B1）**：
+  - **宿主判定与收官捕获**：env 二义时沿进程祖先链消歧（`hostAncestry()` / `harnessMatchesProcess`，
+    B10 当时只认可执行名与裸宿主名；该口径后被 B12 重写为「最近的非包装祖先」，见下）；`memory_session_close` 的收官
+    捕获改用同一套宿主判定（不再只认 `DSH_SESSION_ID`），歧义时不捕获（`ran:false, reason:
+    'ambiguous-harness'`）；env 值为空白串或 `0 / false / no / off` 视为未设置。
+  - **cwd 兜底时限扩到全部无会话 id 的路径**（挂车 / 周期扫描 / 收官捕获一视同仁，收官不再豁免）并加
+    `now + 1 小时` 未来上界（时钟回拨 / 异常文件不算新鲜）；按 id 定位的路径不受限。
+  - **失效旧段打墓碑**：Claude 转录被宿主改写后，失效旧段在下次捕获时打 `segment-tombstone`
+    （reason `transcript-rewritten`），简报 / 段列表 / index 不再把被撤回的内容当现行事实，原行保留为
+    历史；失败记进返回值 `staleTombstoneErrors` 不抛出。
+  - **expand 的 DSH 段**按「产生 turn 的记录序」取号（修掉 v1.2 起与捕获不一致的事件 seq 口径——
+    `turn/start` 等非消息事件占号会让同一段展开出错的几行）。
+  - **Claude 读取器**：删完成对 `<system-reminder>` 后对剩余文本再判一次宿主注入；长 slug 兜底取转录
+    **头部第一条带 `cwd` 的记录**（首行常是 summary 行）；`generation` 改取首条 user/assistant 记录的
+    uuid（宿主在文件头前插非消息记录不再触发全量重捕）。
+  - **Antigravity 读取器**：`status` 列为 NULL 时回退读载荷（此前 `Number(null)===0` 静默按未完成跳过）；
+    状态 / 来源枚举取值越界抛 `E_AGY_FORMAT_UNSUPPORTED`；取值都在枚举内但全部步非完成时返回 0 段不抛、
+    `captureTask` 带 `sourceStats` 来源统计。
+  - 测试补齐审核指出的 5 处空落地，B10 共新增 25 条用例。
+- **宿主判定改由最近的非包装祖先进程决定（B12，终审 R3-B1 修订）**：真实的 DSH 宿主不把 `DSH_*`
+  传给 MCP server、Codex 没有任何 env 标记，「外层 Claude 的 Bash 里起内层 DSH / Codex」时内层
+  server 的 env 只有外层泄漏的标记——旧规则按 env 单命中直接判给外层。现在宿主由 `hostAncestry()`
+  沿父进程链找到的**最近的非包装祖先**决定：shell（`sh / bash / zsh / dash / env / exec / command /
+  sudo / nohup / open`）一律视为包装进程跳过，即使命令串里出现宿主名（删掉「前 6 个 token 裸宿主名」
+  规则）；第一个非包装祖先是已注册宿主（可执行名 `dsh / claude / codex / agy / antigravity` 或 DSH
+  桌面版 App 路径）即为当前宿主，新导出 `classifyAncestorLine`。**env 只在两种情况下被采信**：给祖先链
+  认出的宿主补会话 id；或祖先链完全没有宿主信息时单独采信（多宿主命中判 `ambiguous-harness`）。
+  第一个非包装祖先是未知启动器（MCP 代理 / 聚合器）而链上更远处有宿主时同样判 `ambiguous-harness`
+  （fail-closed，不登记不捕获；可用 `memo session bind` 显式绑定）。测试与排障可设
+  `MEMO_HOST_ANCESTRY`（JSON 数组）覆盖祖先链，与宿主会话 env 同一信任级别。**cwd 兜底按宿主限定**：
+  周期扫描与收官捕获无会话 id 时只在已判出宿主的转录里找（`maybeAutoCapture` 新入参 `harnessKind`，
+  三处共用 `scanHostCwdTranscript`）；**墓碑失败带出**：失效段打墓碑失败不再静默，随 `captureTask` /
+  `maybeAutoCapture` 成功返回值 `staleTombstoneErrors` 带出，watcher 打含段 id 与错误码的日志。
+- **任意 stdio MCP 客户端接入模板**：新增 `configs/clients.json`（机读事实源：配置文件 / 验证命令 /
+  核实等级，`verified` 只标本机实测、`verifiedLevel` ∈ registered/manual/help-only/docs 如实标注）与
+  Gemini CLI / Qwen Code / OpenCode / Cursor 四个客户端共 3 个 snippet 文件
+  （`gemini-settings / opencode / cursor-mcp *.snippet.json`，全部占位路径）；
+  `configs/agy-mcp.sh` 一键注册 Antigravity。**未实测**的客户端配方按公开文档整理，只承诺「能配」，
+  不承诺会话捕获（`capture:false`）。
+- **一键自检**：新增 `configs/verify-mcp-clients.sh`——协议自检（initialize + tools/list 断言
+  `memory_write` / `memory_search` / `memory_brief` / `memory_session_checkpoint`）+ 逐客户端体检
+  （安装/配置状态与核实等级）。`--strict` 语义：有「已安装但未确认配置」的客户端就非零退出（未配置 /
+  列表命令出错 / 无 listCommand 三种形态）。脚本加固：临时 MEMO_HOME 创建失败硬失败（绝不回落真实
+  `~/.memo`）、`clients.json` 解析失败或为空打 FAIL 退出 1、未知参数退出 2、「已配置」按独立名字
+  `memo` 匹配（`memories`、`/srv/memoized/` 不算）、dsh（桌面 App，不在 PATH）走 `detect` 目录/App
+  探测 + `configGlobs`/`configNeedle` 文件判定。原 `verify-three-clients.sh`（官方三步验证）保留，
+  同样补临时 MEMO_HOME 硬失败。
+- **脚本第二轮加固（B11，独立审核 R2-B2）**：`verify-mcp-clients.sh` 未知参数退出 2（拼错的门禁
+  等于没跑）；注册脚本 `claude-mcp.sh` / `agy-mcp.sh` 的 `--remove` 不依赖 node 与入口脚本（拆掉也
+  能删注册项）；DSH 配置判定口径收紧——`configGlobs` 里 needle 作「独立名字」出现在非注释行才算
+  已配置（`memories` / `memo-mcp` / 注释行里的 memo 不算）；stderr 临时文件创建失败硬失败（绝不
+  丢 stderr 还照样 PASS）。
+- **注册命令跟随 CURRENT**：`configs/claude-mcp.sh`（修复指向不存在目录的 RUNNER 路径、注册时传
+  `--env MEMO_NODE`、`--remove` 提示改「已移除；可用 claude mcp list 确认」）与 `configs/agy-mcp.sh`
+  （由 `node <server>` 改经入口脚本并传 `MEMO_NODE`）都改经仓库根 `scripts/sedimem-run.sh mcp` 注册，
+  不再写死版本目录（写死路径的注册在发新版后仍跑冻结代码，实测教训）；`codex-config.toml` /
+  `dsh-cordis.patch.yml` / 3 个 snippet 文件的注册写法同步（占位版本目录改 `vX.Y`）；README / 项目站示例
+  同步，并说明 LLM 默认 `provider=none`（默认不出站），要开 LLM 在注册时追加 `MEMO_LLM_*` 环境变量，
+  不改仓库 `policy.json`。注册脚本与自检脚本带桩实跑（隔离 HOME/TMPDIR/PATH，不碰真实客户端配置，
+  `tests/unit/verify-mcp-clients.test.js`）。
+
 ## 未发布
 
 - 安全默认值修复：`config/policy.json` 的 `llm.provider` 恢复为 `none`、`llm.egress` 恢复为 `local-only`，与 README 及 docs/02 裁决 87 的承诺一致。PR #239 曾把这两项默认值改成 `openai-compatible` / `allowed`，而文档未同步：设了 `MEMO_LLM_API_KEY` 或存在 `~/.config/sedimem/llm-key` 的机器会默认把记忆文本（含账本捕获内容）发往外部端点。

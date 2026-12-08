@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>sedimem — 本地优先的个人 AI 记忆系统</title>
-<meta name="description" content="sedimem：本地优先的个人 AI 记忆系统。真相层只追加，索引/视图/派生全部可重建，三端共用同一 stdio MCP。">
+<meta name="description" content="sedimem：本地优先的个人 AI 记忆系统。真相层只追加，索引/视图/派生全部可重建，多端共用同一 stdio MCP。">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'">
 <link rel="alternate" hreflang="zh-CN" href="./index.html">
 <link rel="alternate" hreflang="en" href="./en/index.html">
@@ -113,10 +113,10 @@ footer a:hover{text-decoration:underline}
   <h1>sedimem<span class="dot">.</span></h1>
   <p class="subtitle">本地优先的个人 AI 记忆系统：真相层只追加，其余全部可重建。</p>
   <div class="pills">
-    <span class="pill"><b>831</b>tests</span>
+    <span class="pill"><b>1003</b>tests</span>
     <span class="pill"><b>0</b>运行时依赖</span>
     <span class="pill"><b>14</b>模块</span>
-    <span class="pill"><b>v1.4.3</b>当前版本</span>
+    <span class="pill"><b>v1.4.4</b>当前版本</span>
   </div>
   <figure>
     <img src="shots/hero.png" alt="sedimem 首屏横幅"
@@ -213,7 +213,7 @@ footer a:hover{text-decoration:underline}
     <img src="shots/diagrams/gates.png" alt="五层门禁"
          width="3200" height="1120" loading="lazy"
          style="aspect-ratio:3200/1120">
-    <figcaption>质量 15 + 安全 9 + 覆盖率 + docs-drift + pages-verify；870 tests、eval I1–I56。</figcaption>
+    <figcaption>质量 15 + 安全 9 + 覆盖率 + docs-drift + pages-verify；1003 tests、eval I1–I56。</figcaption>
   </figure>
 </section>
 
@@ -237,31 +237,34 @@ footer a:hover{text-decoration:underline}
   <p style="margin-top:12px">九页：今日 / 图谱 / 搜索 / 卫生 / 编辑 / 导入 / 任务 / 交接 / 设置。启动：<code class="inline">memo serve --port 7788</code>，加 <code class="inline">--write</code> 才可编辑。</p>
 </section>
 
-<!-- 三端接入 -->
+<!-- 多端接入 -->
 <section>
-  <h2>三端接入</h2>
-  <p class="cap">三端共用同一 stdio MCP（10 个 memory_* + 5 个 memory_session_*）与同一 <code>MEMO_HOME</code>。</p>
-<pre><code># DSH：~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml
+  <h2>多端接入</h2>
+  <p class="cap">任何 stdio MCP 客户端共用同一 stdio MCP（10 个 memory_* + 7 个 memory_session_*，tools/list 实返 17）与同一 <code>MEMO_HOME</code>；会话自动入账：DSH / Codex / Claude Code 三家已实测，Antigravity 已在 agy 1.5.25 实测（macOS print 模式：注册连通、挂车捕获与收官捕获走通；格式变化显式报错不静默），接入方式见 <code>versions/v1.4/configs/clients.json</code>。</p>
+<pre><code># DSH：~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml（DSH 的 YAML 支持 !!js 求值，与仓内模板同款）
 - insert:
     - id: memory-sedimem
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         serverName: memo
         transport: stdio
-        command: /opt/homebrew/bin/node
-        args: ['/ABS/PATH/versions/v1.4/src/mcp/server.js']
-        env: { MEMO_HOME: '$HOME/.memo' }
+        command: /bin/sh
+        args: ['/ABS/PATH/sedimem/scripts/sedimem-run.sh', 'mcp']
+        env:
+          MEMO_HOME: !!js process.env.HOME + '/.memo'
+          MEMO_NODE: !!js process.execPath
         toolCallTimeoutMs: 15000</code></pre>
-<pre><code># Codex CLI：~/.codex/config.toml
+<pre><code># Codex CLI：~/.codex/config.toml（TOML 不展开 $VAR 与 ~，MEMO_HOME 必须写字面绝对路径）
 [mcp_servers.memo]
-command = "/opt/homebrew/bin/node"
-args = ["/ABS/PATH/versions/v1.4/src/mcp/server.js"]
+command = "/bin/sh"
+args = ["/ABS/PATH/sedimem/scripts/sedimem-run.sh", "mcp"]
 enabled = true
 [mcp_servers.memo.env]
-MEMO_HOME = "$HOME/.memo"</code></pre>
+MEMO_HOME = "/abs/path/to/.memo"
+MEMO_NODE = "/opt/homebrew/bin/node"</code></pre>
 <pre><code># Claude Code
-claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
-  /opt/homebrew/bin/node /ABS/PATH/versions/v1.4/src/mcp/server.js</code></pre>
+claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/homebrew/bin/node -- \
+  /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp</code></pre>
 </section>
 
 <!-- 版本时间线 -->
@@ -290,8 +293,9 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -- \
   <li><b>v1.4.1</b> 自动捕获周期扫描：60s 检查 open 任务，30k 上下文自动落段</li>
   <li><b>v1.4.2</b> 任务库多会话关联：自动登记全部开发会话，逐会话捕获</li>
   <li><b>v1.4.3</b> Codex 会话捕获：<code>--codex</code> 导入 + 自动登记 Codex 会话</li>
+  <li><b>v1.4.4</b> 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 任意 stdio MCP 客户端接入模板与自检（进行中：本地分支，待评审）</li>
 </ol>
-<p class="cap">规则：<code>X.Y</code> 换目录（当前 <code>versions/v1.4</code>），<code>X.Y.Z</code> 同目录补丁；当前版本 <b>v1.4.3</b>。</p>
+<p class="cap">规则：<code>X.Y</code> 换目录（当前 <code>versions/v1.4</code>），<code>X.Y.Z</code> 同目录补丁；当前版本 <b>v1.4.4</b>。</p>
 </section>
 
 <div class="langfoot">中文 · <a href="en/index.html">English</a></div>

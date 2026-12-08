@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+// E_INVALID_ARG 工厂的唯一实现（本模块内部与 re-export 都用它）。
+import { invalidArg } from '../../core/errors.js';
 import { metricsFileName, legacyMetricsFileName } from '../../config/paths.js';
 
 export const V0_1_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -59,11 +61,8 @@ export function makeLabel(r, { withValue = false } = {}) {
   return `${base}：${v.length > 40 ? `${v.slice(0, 40)}…` : v}`;
 }
 
-export function invalidArg(msg) {
-  const err = new Error(msg);
-  err.code = 'E_INVALID_ARG';
-  return err;
-}
+// 端点参数校验抛的都是 E_INVALID_ARG：直接 re-export core/errors.js 的同一实现（read.js / search.js / hygiene.js 从这里取）。
+export { invalidArg };
 
 /** 整数参数校验：返回 number 或抛 E_INVALID_ARG。 */
 export function intArg(query, name, { min = 1, max = 10000, fallback } = {}) {
@@ -152,6 +151,19 @@ export function decisionKey(ev) {
   }
   if (Array.isArray(d.ids)) return `ids:${[...d.ids].map(String).sort().join(',')}`;
   return `ev:${ev.id ?? ''}:${ev.ts}`;
+}
+
+// 事件 → 计数类别（'created'|'superseded'|'merged'|null），/api/today 与 /api/timeline 共用同一口径：
+// 裁决只计胜者行、同键只计一次（seen 由调用方持有）；forget/hit 等其它 op 返回 null 由调用方处理。
+export function classifyEvent(ev, seen) {
+  const d = ev.detail ?? {};
+  if (ev.op === 'write' && d.action === 'created') return 'created';
+  if (ev.op === 'supersede') return 'superseded';
+  if (!MERGE_OPS.has(ev.op) || d.side === 'loser') return null;
+  const key = decisionKey(ev);
+  if (seen.has(key)) return null;
+  seen.add(key);
+  return 'merged';
 }
 
 /** 裁决 31：metrics 读取——新名 <date>.<scopeKey>.json 优先，回退旧 <date>.json。 */

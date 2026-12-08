@@ -7,22 +7,14 @@
 // 总字符上限 policy.brief.totalChars ?? 8000，超限先砍散条 → 再砍 L3 → 最后砍 L2。
 // blocks 为空或 null 时走原扁平路径，输出与改造前完全一致（视图是可选加速层，不是依赖）。
 
-import { readFileSync } from 'node:fs';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 // S-04（adv）：brief 输出的每行若含 <memory-context> / </memory-context> 会被宿主
 // 当成围栏边界提前闭合注入围栏。转义规则与 inject.js 单一来源（inject.js 只依赖
 // config/paths，不反向依赖本文件，无循环依赖）。
 import { neutraliseFence } from './inject.js';
-
-// 策略单一来源（裁决 20）：优先 src/config/policy.js 的 loadPolicy()，缺失时回退读 config/policy.json。
-async function loadPolicySafe() {
-  try {
-    const m = await import('../config/policy.js');
-    if (typeof m.loadPolicy === 'function') return m.loadPolicy();
-  } catch { /* 模块缺失 → 回退 */ }
-  const url = new URL('../../config/policy.json', import.meta.url);
-  return JSON.parse(readFileSync(url, 'utf8'));
-}
+// 策略单一来源（裁决 20）：loadPolicySafe 唯一实现在 hygiene/policy-loader.js。
+import { loadPolicySafe } from '../hygiene/policy-loader.js';
+import { invalidArg } from '../core/errors.js';
 
 const POLICY = await loadPolicySafe();
 
@@ -45,26 +37,18 @@ export function renderBrief(a, b = {}) {
         dedupeCandidates: b.dedupeCandidates, policy: b.policy, now: b.now, blocks: b.blocks }
     : (a ?? {});
   if (!input.scope || typeof input.scope !== 'string') {
-    const err = new Error('renderBrief: scope is required');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('renderBrief: scope is required');
   }
   if (!Array.isArray(input.records)) {
-    const err = new Error('renderBrief: records must be an array');
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg('renderBrief: records must be an array');
   }
   if (input.lines === undefined) input.lines = 80;
   if (!Number.isInteger(input.lines) || input.lines < 1) {
-    const err = new Error(`renderBrief: lines must be a positive integer, got ${input.lines}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`renderBrief: lines must be a positive integer, got ${input.lines}`);
   }
 
   if (input.dedupeCandidates !== undefined && (typeof input.dedupeCandidates !== 'number' || !Number.isFinite(input.dedupeCandidates) || input.dedupeCandidates < 0)) {
-    const err = new Error(`renderBrief: dedupeCandidates must be a non-negative number, got ${JSON.stringify(input.dedupeCandidates)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`renderBrief: dedupeCandidates must be a non-negative number, got ${JSON.stringify(input.dedupeCandidates)}`);
   }
 
   // 分层路径：blocks 为非空数组才启用；null / 空数组 / 未传 → 扁平降级（字节一致）。
@@ -80,33 +64,7 @@ function renderFlat({ scope, records, lines = 80, dedupeCandidates }) {
     ? `待裁决去重候选 ${dedupeCandidates} 条（memory_dedupe_scan 查看）`
     : null;
 
-  const active = records.filter(
-    (r) => r && r.status === 'active' && r.validTo === null && !r.expiredAt,
-  );
-
-  const counts = { fact: 0, pref: 0, decision: 0, gotcha: 0, state: 0 };
-  for (const r of active) if (r.kind in counts) counts[r.kind] += 1;
-
-  const header = [
-    `# memo · ${scope}`,
-    `active: ${active.length} (fact ${counts.fact} / pref ${counts.pref} / decision ${counts.decision} / gotcha ${counts.gotcha} / state ${counts.state})`,
-  ];
-
-  const suspiciousSet = new Set(
-    active.filter((r) => isSuspicious(r)).map((r) => r.id),
-  );
-
-  // 排序：kind 优先级（pref/decision/gotcha 前）→ hits 降序 → createdAt 降序 → id（确定性）
-  const ordered = [...active].sort((a, b) => {
-    const ka = KIND_ORDER[a.kind] ?? 9;
-    const kb = KIND_ORDER[b.kind] ?? 9;
-    if (ka !== kb) return ka - kb;
-    if ((b.hits ?? 0) !== (a.hits ?? 0)) return (b.hits ?? 0) - (a.hits ?? 0);
-    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
-    return a.id < b.id ? -1 : 1;
-  });
-
-  const body = ordered.map((r) => lineFor(r, suspiciousSet.has(r.id)));
+  const { header, rows: body } = prepareScatter(scope, records);
 
   const all = [...header, ...body];
   if (footer) all.push(footer);
@@ -167,6 +125,38 @@ function isSuspicious(record) {
   ).suspicious;
 }
 
+/**
+ * 扁平 / 分层两条路径共用的准备步骤（原先是同一段代码写两遍）：
+ * 有效记录过滤 → kind 计数 → 表头 → suspicious 集 → 确定性排序 → 散条行。
+ * @returns {{header: string[], rows: string[]}} header 是表头两行，rows 是排序后的散条行
+ */
+function prepareScatter(scope, records) {
+  const active = records.filter(
+    (r) => r && r.status === 'active' && r.validTo === null && !r.expiredAt,
+  );
+  const counts = { fact: 0, pref: 0, decision: 0, gotcha: 0, state: 0 };
+  for (const r of active) if (r.kind in counts) counts[r.kind] += 1;
+  const header = [
+    `# memo · ${scope}`,
+    `active: ${active.length} (fact ${counts.fact} / pref ${counts.pref} / decision ${counts.decision} / gotcha ${counts.gotcha} / state ${counts.state})`,
+  ];
+  const suspiciousSet = new Set(
+    active.filter((r) => isSuspicious(r)).map((r) => r.id),
+  );
+  const rows = [...active].sort(byBriefOrder).map((r) => lineFor(r, suspiciousSet.has(r.id)));
+  return { header, rows };
+}
+
+/** 排序：kind 优先级（pref/decision/gotcha 前）→ hits 降序 → createdAt 降序 → id（确定性） */
+function byBriefOrder(a, b) {
+  const ka = KIND_ORDER[a.kind] ?? 9;
+  const kb = KIND_ORDER[b.kind] ?? 9;
+  if (ka !== kb) return ka - kb;
+  if ((b.hits ?? 0) !== (a.hits ?? 0)) return (b.hits ?? 0) - (a.hits ?? 0);
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+  return a.id < b.id ? -1 : 1;
+}
+
 // ─── v0.3 C 路：分层渲染（issue #51） ─────────────────────────────────────────
 
 const DEFAULT_LAYERED_QUOTA = { L2: 0.25, L3: 0.15 };
@@ -214,17 +204,7 @@ function renderLayered({ scope, records, lines = 80, dedupeCandidates, policy, b
   const quota = policy?.brief?.quota ?? DEFAULT_LAYERED_QUOTA;
   const totalChars = policy?.brief?.totalChars ?? DEFAULT_TOTAL_CHARS;
 
-  const active = records.filter(
-    (r) => r && r.status === 'active' && r.validTo === null && !r.expiredAt,
-  );
-
-  const counts = { fact: 0, pref: 0, decision: 0, gotcha: 0, state: 0 };
-  for (const r of active) if (r.kind in counts) counts[r.kind] += 1;
-
-  const header = [
-    `# memo · ${scope}`,
-    `active: ${active.length} (fact ${counts.fact} / pref ${counts.pref} / decision ${counts.decision} / gotcha ${counts.gotcha} / state ${counts.state})`,
-  ];
+  const { header, rows: scatAll } = prepareScatter(scope, records);
 
   const l2Blocks = [];
   const l3Blocks = [];
@@ -246,19 +226,6 @@ function renderLayered({ scope, records, lines = 80, dedupeCandidates, policy, b
   const l2Budget = l2Blocks.length > 0 ? Math.max(1, Math.floor((quota?.L2 ?? 0) * lines)) : 0;
   const l3Budget = l3Blocks.length > 0 ? Math.max(1, Math.floor((quota?.L3 ?? 0) * lines)) : 0;
   const scatBudget = Math.max(0, lines - l2Budget - l3Budget);
-
-  const suspiciousSet = new Set(
-    active.filter((r) => isSuspicious(r)).map((r) => r.id),
-  );
-  const ordered = [...active].sort((a, b) => {
-    const ka = KIND_ORDER[a.kind] ?? 9;
-    const kb = KIND_ORDER[b.kind] ?? 9;
-    if (ka !== kb) return ka - kb;
-    if ((b.hits ?? 0) !== (a.hits ?? 0)) return (b.hits ?? 0) - (a.hits ?? 0);
-    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
-    return a.id < b.id ? -1 : 1;
-  });
-  const scatAll = ordered.map((r) => lineFor(r, suspiciousSet.has(r.id)));
 
   // cutRank 越小越先被砍：散条(0) → L3(1) → L2(2)。
   const groups = [

@@ -6,6 +6,7 @@
 
 import path from 'node:path';
 import fsp from 'node:fs/promises';
+import { coded, invalidArg } from '../core/errors.js';
 
 const POLL_MS = 25;
 
@@ -18,9 +19,7 @@ const POLL_MS = 25;
  */
 export async function withPathLock(dir, name, fn, { staleMs = 30000, timeoutMs = 15000 } = {}) {
   if (!dir || typeof dir !== 'string' || !name || typeof name !== 'string') {
-    const err = new Error(`withPathLock: dir/name required`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`withPathLock: dir/name required`);
   }
   await fsp.mkdir(dir, { recursive: true });
   const lockPath = path.join(dir, name);
@@ -40,9 +39,7 @@ export async function withPathLock(dir, name, fn, { staleMs = 30000, timeoutMs =
         continue;
       }
       if (Date.now() - start > timeoutMs) {
-        const err = new Error(`withPathLock: timed out after ${Date.now() - start}ms waiting for ${lockPath}`);
-        err.code = 'E_LOCK_TIMEOUT';
-        throw err;
+        throw coded('E_LOCK_TIMEOUT', `withPathLock: timed out after ${Date.now() - start}ms waiting for ${lockPath}`);
       }
       await new Promise((r) => setTimeout(r, POLL_MS));
     }

@@ -9,14 +9,15 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 // 会话工具（v0.6 W2）：MCP 侧直接复用 session 数据层与 CLI 的晋升白名单，入口层只做参数校验
+import { coded } from '../core/errors.js';
 import {
   isSessionScope, startSession, sessionStatus, sweepSessions,
-  resolveParentScope, updateSessionRegistry,
+  resolveParentScope,
 } from '../session/lifecycle.js';
 import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../session/checkpoint.js';
-import { renderHandoff, writeHandoff } from '../session/handoff.js';
+import { closeSessionWithPromotion } from '../session/cli-support.js';
 import { maybeAutoCapture } from '../session/auto-capture.js';
-import { PROMOTE_KINDS } from '../session/cli-support.js';
+import { detectHarnessEnv, AMBIGUOUS_HARNESS } from '../session/harnesses.js';
 import { readSegments } from '../session/ledger.js';
 import { briefJson, readTaskMeta, renderBriefText } from '../session/ledger-brief.js';
 import {
@@ -37,9 +38,8 @@ export async function getService(scope) {
   try {
     mod = await import('../api/service.js');
   } catch (err) {
-    const e = new Error(`memo MCP server: 无法加载 MemoryService (src/api/service.js)：${err.message}`);
-    e.code = 'E_MISSING_SERVICE';
-    throw e;
+    throw coded('E_MISSING_SERVICE',
+      `memo MCP server: 无法加载 MemoryService (src/api/service.js)：${err.message}`);
   }
   const svc = mod.createMemoryService({ memoHome: MEMO_HOME, cwd: process.cwd(), scope });
   serviceCache.set(scope, svc);
@@ -57,13 +57,6 @@ export async function closeAllServices() {
 }
 
 // ===== 会话工具辅助（业务在 TOOL_DEFS 里，工具函数在此） =====
-
-/** 带错误码的 Error 工厂（与 src/session/* 同款风格） */
-function ecode(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
 
 // ===== 任务账本（v1.2 A3）：把 SEGMENT-SPEC §5 的 brief/段列表暴露给 MCP =====
 // 只读：任务账本是 $MEMO_HOME/sessions/<taskId>/ 下的追加式文件，这里不做任何写入。
@@ -91,27 +84,27 @@ function resolveLedgerTaskArg(a) {
   if (a.scope !== undefined) {
     const scope = a.scope;
     if (typeof scope !== 'string' || !scope.startsWith('session:')) {
-      throw ecode('E_INVALID_ARG', `scope 必须形如 session:<id>，收到 ${JSON.stringify(scope)}`);
+      throw coded('E_INVALID_ARG', `scope 必须形如 session:<id>，收到 ${JSON.stringify(scope)}`);
     }
     taskId = scope.slice('session:'.length);
     if (!LEDGER_TASK_RE.test(taskId)) {
-      throw ecode('E_INVALID_ARG', `scope 里的任务 id 不合法: ${JSON.stringify(taskId)}`);
+      throw coded('E_INVALID_ARG', `scope 里的任务 id 不合法: ${JSON.stringify(taskId)}`);
     }
   }
   if (a.task !== undefined) {
     if (typeof a.task !== 'string' || !LEDGER_TASK_RE.test(a.task)) {
-      throw ecode('E_INVALID_ARG', `task 必须形如 20261114-2221-6a5b，收到 ${JSON.stringify(a.task)}`);
+      throw coded('E_INVALID_ARG', `task 必须形如 20261114-2221-6a5b，收到 ${JSON.stringify(a.task)}`);
     }
     if (taskId !== null && taskId !== a.task) {
-      throw ecode('E_INVALID_ARG', `task=${a.task} 与 scope=${a.scope} 指向不同任务，请只给一个`);
+      throw coded('E_INVALID_ARG', `task=${a.task} 与 scope=${a.scope} 指向不同任务，请只给一个`);
     }
     taskId = a.task;
   }
   if (taskId === null) {
-    throw ecode('E_INVALID_ARG', 'task 与 scope 至少给一个（task 形如 20261114-2221-6a5b，scope 形如 session:<id>）');
+    throw coded('E_INVALID_ARG', 'task 与 scope 至少给一个（task 形如 20261114-2221-6a5b，scope 形如 session:<id>）');
   }
   if (!ledgerTaskExists(taskId)) {
-    throw ecode('E_NOT_FOUND', `任务 ${taskId} 不存在（${path.join(MEMO_HOME, 'sessions', taskId)} 与登记文件均缺失）`);
+    throw coded('E_NOT_FOUND', `任务 ${taskId} 不存在（${path.join(MEMO_HOME, 'sessions', taskId)} 与登记文件均缺失）`);
   }
   return taskId;
 }
@@ -120,7 +113,7 @@ function resolveLedgerTaskArg(a) {
 async function runWithTimeout(label, fn, ms = LEDGER_TOOL_TIMEOUT_MS) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(ecode('E_TIMEOUT', `${label} 超过 ${ms}ms 未完成`)), ms);
+    timer = setTimeout(() => reject(coded('E_TIMEOUT', `${label} 超过 ${ms}ms 未完成`)), ms);
     if (typeof timer.unref === 'function') timer.unref();
   });
   try {
@@ -143,7 +136,7 @@ const sessionOrigins = new Map();
 function resolveSessionScopeArg(a, state) {
   const scope = a.scope ?? state.scope;
   if (!isSessionScope(scope)) {
-    throw ecode(
+    throw coded(
       'E_INVALID_ARG',
       `目标 scope 必须是 session:<id>，当前是 ${JSON.stringify(scope)}；` +
       '如果任务库已存在，请传 scope:"session:<id>"；没有则先调用 memory_session_start 创建。',
@@ -215,96 +208,38 @@ async function closeSessionTool(a, state) {
     const mainScope = await mainScopeFor(state, scope, status.meta);
     // 对抗 B1/B-02：晋升目标为空或仍是 session 型（session-in-session）→ 拒绝，与 CLI 对齐
     if (!mainScope || isSessionScope(mainScope)) {
-      throw ecode('E_INVALID_ARG',
+      throw coded('E_INVALID_ARG',
         `任务库 ${sessionId} 的晋升目标无效（${JSON.stringify(mainScope)}）；` +
         `请用绑定主库（repo:/dir:）的服务创建任务库后重试`);
     }
     const main = await getService(mainScope); // 晋升目标主库（真实 service，可 write）
-    const records = [...svc._records.values()].filter((r) => r.status === 'active');
 
-    // ① 白名单 kind 晋升主库（tags 加 from-session:<id>）
-    const promoted = [];
-    for (const r of records) {
-      if (r.subject === 'session' && (r.predicate === 'meta' || r.predicate === 'checkpoint')) continue;
-      if (!PROMOTE_KINDS.has(r.kind)) continue;
-      const tags = Array.isArray(r.tags) ? [...r.tags] : [];
-      const tag = `from-session:${sessionId}`;
-      if (!tags.includes(tag)) tags.push(tag);
-      const w = await main.write({
-        text: r.text,
-        ...(typeof r.title === 'string' && r.title !== '' ? { title: r.title } : {}),
-        kind: r.kind,
-        subject: r.subject,
-        predicate: r.predicate,
-        value: r.value,
-        confidence: r.confidence,
-        tags,
-        privacy: r.privacy,
-        source: { agent: r.source?.agent ?? 'cli' },
-      });
-      promoted.push({ kind: r.kind, id: w.record.id, title: r.title, text: r.text });
-    }
-
-    // 取最后一个 checkpoint（createdAt 最大）做交接底稿
-    const lastCpRecord = records
-      .filter((r) => r.subject === 'session' && r.predicate === 'checkpoint')
-      .sort((x, y) => (y.createdAt ?? '').localeCompare(x.createdAt ?? ''))[0];
-    let checkpoint = null;
-    if (lastCpRecord) {
-      try {
-        checkpoint = normalizeCheckpoint(JSON.parse(lastCpRecord.value));
-      } catch { /* 坏 checkpoint 不阻断 close，只是交接缺底稿 */ }
-    }
-
-    // ② nextSteps 写成主库一条 handoff state
-    if (checkpoint && Array.isArray(checkpoint.nextSteps) && checkpoint.nextSteps.length > 0) {
-      await main.write({
-        text: `session ${sessionId} handoff: ${checkpoint.nextSteps.join('；')}`,
-        kind: 'state',
-        subject: 'session',
-        predicate: 'handoff',
-        value: JSON.stringify({ sessionId, nextSteps: checkpoint.nextSteps }),
-        tags: [`from-session:${sessionId}`],
-        source: { agent: 'cli' },
-      });
-    }
-
-    // ③ 写交接文档 <memoHome>/handoffs/<id>.md（幂等覆盖）
-    const meta = status.meta ?? { id: sessionId };
-    const markdown = renderHandoff({ sessionId, meta, checkpoint, promoted, pending: [] });
-    const handoffPath = writeHandoff({ memoHome: MEMO_HOME, sessionId, markdown });
-
-    // ④ meta 置 closed，其余记录 tombstone（保留 closed meta）
-    const closedMeta = { ...meta, status: 'closed', closedAt: new Date().toISOString() };
-    await svc.write({
-      text: `session ${sessionId} 关闭`,
-      kind: 'state',
-      subject: 'session',
-      predicate: 'meta',
-      value: JSON.stringify(closedMeta),
-      source: { agent: 'cli' },
-      _sessionInternal: true, // lifecycle 内部写 meta 旁路（E_SESSION_META_PROTECTED 不拦）
+    // ① 晋升 → ② handoff state → ③ 交接文档 → ④ closed meta + tombstone
+    //（与 CLI `memo session close` 的公共主体，见 session/cli-support.js）
+    const { promoted, handoffPath, forgotten } = await closeSessionWithPromotion({
+      service: svc, main, memoHome: MEMO_HOME, scope, meta: status.meta,
+      closedAt: () => new Date().toISOString(),
     });
-    // 登记文件同步置 closed（状态真相源；B-03：此后该 scope 写入被拒）
-    updateSessionRegistry(MEMO_HOME, scope, { status: 'closed', closedAt: closedMeta.closedAt });
-    let forgotten = 0;
-    for (const r of svc._records.values()) {
-      if (r.status !== 'active') continue;
-      if (r.subject === 'session' && r.predicate === 'meta') continue;
-      await svc.forget({ id: r.id, reason: 'session-closed' });
-      forgotten++;
-    }
     await restoreScopeAfterClose(state, scope, mainScope);
     sessionOrigins.delete(scope);
 
     // 收官捕获（issue #223，兑现 policy.session.ledger.captureOnClose）：关库前账本可能
     // 落后于转录——force 一次自动捕获（绕过冷却/阈值，仍 rules 模式、仍 fail-closed）。
+    // B12：与挂车同一套宿主判定（detectHarnessEnv）——宿主由最近的非包装祖先决定。歧义时
+    // fail-closed 不捕获；无歧义时把 harnessKind 传下去（没有会话 id、按 cwd 兜底时只在该
+    // 宿主的转录里找，终审 R3-7），会话 id 取该宿主 sessionEnv（内层 DSH / Codex 无标记时为
+    // undefined → 走限定后的 cwd 兜底）。不再只认 DSH_SESSION_ID，也不会把外层泄漏的 env
+    // 标记当成内层宿主（B12 blocker：外层转录不得写进内层账本）。
     let closeCapture = null;
     try {
-      closeCapture = await maybeAutoCapture({
-        memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
-        sessionId: process.env.DSH_SESSION_ID || undefined,
-      });
+      const harness = detectHarnessEnv(process.env);
+      closeCapture = harness?.kind === AMBIGUOUS_HARNESS
+        ? { ran: false, reason: 'ambiguous-harness' }
+        : await maybeAutoCapture({
+          memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
+          sessionId: harness?.sessionId || undefined,
+          ...(harness ? { harnessKind: harness.kind } : {}),
+        });
     } catch {
       closeCapture = null; // 绝不影响 close 本身
     }
@@ -375,11 +310,11 @@ export async function scopeToolHandler(a, ctx) {
     const st = sessionStatus({ service: svc });
     if (st.status === 'unknown') {
       serviceCache.delete(next);
-      throw ecode('E_SESSION_NOT_FOUND',
+      throw coded('E_SESSION_NOT_FOUND',
         `任务库 ${next} 不存在：先 memory_session_start({ title }) 创建，再切过去。`);
     }
     if (st.status === 'closed') {
-      throw ecode('E_SESSION_CLOSED', `任务库 ${next} 已关闭，不能再切过去；请用主库或新建任务库。`);
+      throw coded('E_SESSION_CLOSED', `任务库 ${next} 已关闭，不能再切过去；请用主库或新建任务库。`);
     }
   }
   ctx.scope = next;
@@ -467,7 +402,7 @@ export const SESSION_TOOL_DEFS = [
         checkpoint = parsed.checkpoint;
         compactionId = parsed.dsh.compactionId ?? undefined;
       } else {
-        throw ecode('E_INVALID_ARG', 'checkpoint 与 fromSummary 至少给其一（都不给无法追加 checkpoint）');
+        throw coded('E_INVALID_ARG', 'checkpoint 与 fromSummary 至少给其一（都不给无法追加 checkpoint）');
       }
       const { svc, owned } = await openSessionService(scope, state);
       try {
@@ -593,7 +528,7 @@ export const SESSION_TOOL_DEFS = [
       const taskId = resolveLedgerTaskArg(a);
       const asOfMs = a.asOf === undefined ? null : Date.parse(a.asOf);
       if (asOfMs !== null && !Number.isFinite(asOfMs)) {
-        throw ecode('E_INVALID_ARG', `asOf 必须是可解析的 ISO-8601 时间字符串，收到 ${JSON.stringify(a.asOf)}`);
+        throw coded('E_INVALID_ARG', `asOf 必须是可解析的 ISO-8601 时间字符串，收到 ${JSON.stringify(a.asOf)}`);
       }
       const { segments, badLines } = readSegments({ memoHome: MEMO_HOME, taskId });
       const kept = segments

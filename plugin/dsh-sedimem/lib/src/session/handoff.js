@@ -4,11 +4,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
-}
+import { coded } from '../core/errors.js';
 
 /** 数组转 Markdown 列表；空数组 → 占位行（六节必须节节在场，不能整节消失） */
 function bulletList(items) {
@@ -32,7 +28,7 @@ function para(text) {
  */
 export function renderHandoff({ sessionId, meta, checkpoint, promoted = [], pending = [] }) {
   if (!sessionId || typeof sessionId !== 'string') {
-    throw err('E_INVALID_ARG', `renderHandoff: sessionId is required, got ${JSON.stringify(sessionId)}`);
+    throw coded('E_INVALID_ARG', `renderHandoff: sessionId is required, got ${JSON.stringify(sessionId)}`);
   }
   const cp = checkpoint ?? {};
   const decisions = promoted.filter((p) => p && p.kind === 'decision');
@@ -93,12 +89,12 @@ export function renderHandoff({ sessionId, meta, checkpoint, promoted = [], pend
  * @returns {string} 绝对路径
  */
 export function writeHandoff({ memoHome, sessionId, markdown }) {
-  if (!memoHome) throw err('E_INVALID_ARG', 'writeHandoff: memoHome is required');
+  if (!memoHome) throw coded('E_INVALID_ARG', 'writeHandoff: memoHome is required');
   if (!sessionId || typeof sessionId !== 'string') {
-    throw err('E_INVALID_ARG', `writeHandoff: sessionId is required, got ${JSON.stringify(sessionId)}`);
+    throw coded('E_INVALID_ARG', `writeHandoff: sessionId is required, got ${JSON.stringify(sessionId)}`);
   }
   if (typeof markdown !== 'string' || markdown === '') {
-    throw err('E_INVALID_ARG', 'writeHandoff: markdown (non-empty string) is required');
+    throw coded('E_INVALID_ARG', 'writeHandoff: markdown (non-empty string) is required');
   }
   const dir = path.join(memoHome, 'handoffs');
   mkdirSync(dir, { recursive: true });

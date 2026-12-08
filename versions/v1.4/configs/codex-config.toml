@@ -2,17 +2,21 @@
 #
 # 步骤：
 #   1) 把下面 [mcp_servers.memo] 段（含 env 行）复制进 ~/.codex/config.toml
-#   2) 把两个占位路径换成你机器上的绝对路径：
-#        command → node ≥ 22 的可执行文件（which node）
-#        args    → 本仓库 versions/vX.Y/src/mcp/server.js 的绝对路径
-#      TOML 不会展开 ~ 或 $VAR，必须写字面绝对路径。
+#   2) 把 <repo> 占位路径换成你机器上本仓库的绝对路径。
+#      注册经仓库根入口脚本 /bin/sh <repo>/scripts/sedimem-run.sh mcp——入口脚本按
+#      versions/CURRENT 解析当前版本（写死版本目录只适用于冻结版本；写死路径的注册在
+#      发新版后仍跑冻结代码，实测教训）。TOML 不会展开 ~ 或 $VAR，必须写字面绝对路径。
+#      入口脚本需要 node：默认取 PATH 里的 node；PATH 里没有 node 时在 env 里再加
+#      MEMO_NODE = "<node 的绝对路径>"（需 Node ≥ 22.15）。
 #   3) 验证：codex mcp list   /   codex mcp get memo
 #
+# 核实状态：manual——配置形态经手工命令在本机实测过；本机当前未注册（codex mcp list 里没有 memo）。
+#
 # 注意：环境变量名里含 KEY/PASSWORD/SECRET/TOKEN 的会被 DSH 侧 MCP 客户端 scrub，
-# 但 Codex 不做这个 scrub；MEMO_HOME / MEMO_SCOPE 两端都安全。
+# 但 Codex 不做这个 scrub；MEMO_HOME / MEMO_NODE / MEMO_SCOPE 都安全。
 
 [mcp_servers.memo]
-command = "/abs/path/to/node"
-args = ["/abs/path/to/memo/versions/v0.2/src/mcp/server.js"]
-env = { MEMO_HOME = "/abs/path/to/.memo" }
+command = "/bin/sh"
+args = ["<repo>/scripts/sedimem-run.sh", "mcp"]
+env = { MEMO_HOME = "<home>/.memo" }
 enabled = true

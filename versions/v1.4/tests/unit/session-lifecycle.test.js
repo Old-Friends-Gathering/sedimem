@@ -2,15 +2,16 @@ import { serviceFactory } from '../support/session-factory.js';
 // tests/unit/session-lifecycle.test.js — 会话临时库生命周期（v0.6 W2）
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createMemoryService } from '../../src/api/service.js';
 import { createClock } from '../../src/core/clock.js';
+import { itemsFileName } from '../../src/config/paths.js';
 import {
   SESSION_PREFIX, createSessionId, isSessionScope, assertWritableKind,
-  startSession, sessionStatus, sweepSessions, writeSessionRegistry,
+  startSession, sessionStatus, sweepSessions, writeSessionRegistry, sessionRegistryPath,
 } from '../../src/session/lifecycle.js';
 
 // 固定时钟：2026-11-13T10:30 UTC
@@ -128,6 +129,22 @@ describe('session/lifecycle', () => {
       assert.deepEqual(again.candidates.map((c) => c.scope), scopes);
       // 非法阈值 → E_INVALID_ARG
       assert.throws(() => sweepSessions({ memoHome, olderThanMs: 0, clock }), (e) => e.code === 'E_INVALID_ARG');
+    } finally {
+      await svc.close();
+      rmSync(memoHome, { recursive: true, force: true });
+    }
+  });
+
+  test('sweepSessions 回落读记忆流时，合法 JSON 的 null 行按坏行跳过（此前抛 TypeError 让整次 sweep 失败）', async () => {
+    const { svc, memoHome } = await fresh();
+    try {
+      const oldClock = createClock({ now: FIXED_MS - 20 * 86_400_000 });
+      const old = await startSession({ service: svc, serviceFactory, title: '老会话', clock: oldClock });
+      // 删掉登记文件 → 回落读记忆流；再往记忆流末尾追加一行合法 JSON 的 null
+      rmSync(sessionRegistryPath(memoHome, old.scope.slice(SESSION_PREFIX.length)));
+      appendFileSync(join(memoHome, 'items', itemsFileName(old.scope)), 'null\n');
+      const result = sweepSessions({ memoHome, olderThanMs: 14 * 86_400_000, clock });
+      assert.deepEqual(result.candidates.map((c) => c.scope), [old.scope]);
     } finally {
       await svc.close();
       rmSync(memoHome, { recursive: true, force: true });
