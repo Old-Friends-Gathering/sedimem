@@ -758,27 +758,44 @@ test('probeAgyConversation：stat 级探测 kind=agy、sessionId 取文件名去
 });
 
 // ── 9b. probe 的 WAL 口径（B14，agy 1.5.25 端到端实测）────────────────────
-test('B14 probeAgyConversation：WAL 模式下宿主的新步只进 -wal（主库文件到 checkpoint 才变）→ mtime 取两者较大、size 取两者之和；0 字节 WAL 不计', () => {
+test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较大者；size 取内容字节数（单调，不随 checkpoint 回落）；读不出时退回文件大小', () => {
   const dir = tmpDir('probe-wal');
   const file = path.join(dir, `${SID}.db`);
-  writeFileSync(file, Buffer.alloc(1000, 1));
+  // 真实形态：宿主用写连接开着 WAL 模式的库，新步只提交到 -wal，主库文件不动
+  const writer = new DatabaseSync(file);
+  writer.exec('PRAGMA journal_mode = WAL');
+  writer.exec(`CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0,
+    status integer, step_payload blob)`);
+  const ins = writer.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, 3, ?)');
+  ins.run(1, 14, Buffer.alloc(100, 1));
   const past = new Date(Date.now() - 3_600_000);
-  utimesSync(file, past, past); // 主库一小时前 checkpoint，之后宿主的新步都提交在 WAL 里
+  utimesSync(file, past, past); // 主库一小时前落盘；之后的写入都在 WAL 里
+  ins.run(2, 15, Buffer.alloc(300, 2));
   const wal = `${file}-wal`;
-  writeFileSync(wal, Buffer.alloc(300, 2));
+  assert.ok(existsSync(wal) && statSync(wal).size > 0, '前提：写连接开着时新步在 -wal 里');
   const p = probeAgyConversation({ file });
-  assert.equal(p.mtimeMs, statSync(wal).mtimeMs, 'mtime 取主库与 -wal 的较大者（只看主库 → 一小时前，cwd 兜底判为陈旧）');
-  assert.equal(p.size, 1300, 'size = 主库 + WAL');
-  // 宿主退出时 checkpoint 并清掉 WAL → 回到只剩主库
-  unlinkSync(wal);
+  assert.equal(p.mtimeMs, statSync(wal).mtimeMs, 'mtime 取 -wal 的（只看主库 → 一小时前，cwd 兜底判为陈旧）');
+  assert.equal(p.size, 400, 'size = step_payload 长度之和（不是主库 + WAL 的文件大小）');
+  ins.run(3, 14, Buffer.alloc(100, 3));
+  assert.equal(probeAgyConversation({ file }).size, 500, '新步入账后内容字节数增长');
+  writer.close(); // 宿主退出：checkpoint 回主库并删掉 WAL
+  assert.equal(existsSync(wal), false, '前提：最后一个连接关闭后 WAL 被 checkpoint 并删除');
   const p2 = probeAgyConversation({ file });
-  assert.equal(p2.size, 1000);
-  assert.equal(p2.mtimeMs, statSync(file).mtimeMs);
+  assert.equal(p2.size, 500, 'checkpoint 后内容字节数不变（按「主库 + WAL」文件大小计会回落，增长量变成负数，下一次捕获被推迟）');
+  assert.equal(p2.mtimeMs, statSync(file).mtimeMs, '没有 WAL 时 mtime 取主库的');
+  // 不是 SQLite 库 / 没有 steps 表：读不出内容字节数 → 退回「主库 + 非空 WAL」的文件大小
+  const plain = path.join(dir, 'plain.db');
+  writeFileSync(plain, Buffer.alloc(1000, 1));
+  writeFileSync(`${plain}-wal`, Buffer.alloc(300, 2));
+  assert.equal(probeAgyConversation({ file: plain }).size, 1300, '读不出内容时退回文件大小之和');
   // 0 字节 WAL：宿主只是打开过库（真实目录里常见），不含内容——不参与 mtime / size
-  writeFileSync(wal, Buffer.alloc(0));
-  const p3 = probeAgyConversation({ file });
+  unlinkSync(`${plain}-wal`);
+  const old = new Date(Date.now() - 3_600_000);
+  utimesSync(plain, old, old);
+  writeFileSync(`${plain}-wal`, Buffer.alloc(0));
+  const p3 = probeAgyConversation({ file: plain });
   assert.equal(p3.size, 1000, '空 WAL 不计 size');
-  assert.equal(p3.mtimeMs, statSync(file).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
+  assert.equal(p3.mtimeMs, statSync(plain).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
   rmSync(dir, { recursive: true, force: true });
 });
 

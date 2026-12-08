@@ -19,7 +19,8 @@
   （`sessionIdFromCallMeta`，按注册表 `callMetaKeys` 取值，等同 env 会话 id；与祖先链 / env 认出的
   宿主不是同一家时不采信）。同轮修掉两处 cwd 兜底缺陷：工作区 URI 与 cwd 是同一目录的符号链接两种
   形态（macOS `/tmp` ↔ `/private/tmp`）时永远匹配不上，改为两边各取 realpath 再比；会话库是 WAL 模式，
-  宿主运行期间新步只进 `-wal`，探测的 mtime / size 改按「主库 + WAL」计（此前进行中的会话会被判成陈旧）。
+  宿主运行期间新步只进 `-wal`，探测的 mtime 取主库与非空 WAL 的较大者、增长量按内容字节数计（此前
+  进行中的会话会被判成陈旧）。
 - **来源解析与 cwd 兜底（B7 引入；宿主判定规则后被 B12 重写，现行规则见下「宿主判定改由最近的
   非包装祖先进程决定」条）**：`detectHarnessEnv` 在多个宿主同时命中时沿进程祖先链消歧——消不了就
   返回 `ambiguous-harness`：不登记、不捕获（fail-closed），

@@ -25,7 +25,7 @@ import { cwdToSessionSlug, findCodexRolloutById, findLatestCodexRollout } from '
 import { readBoundSessionIds, rememberSession } from './ledger.js';
 import { claudeConfigRoot, findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
 import {
-  findAgyConversationById, findLatestAgyConversation,
+  agyContentBytes, findAgyConversationById, findLatestAgyConversation,
   agyConversationsRoot as defaultAgyConversationsRoot,
   agySummariesDb as defaultAgySummariesDb,
 } from './transcript-agy.js';
@@ -192,11 +192,12 @@ function agySessionIdFromPath(file) {
 }
 
 /**
- * 探测 Antigravity CLI 会话库的 stat（不存在返回 null）。与 probeClaudeTranscript 对称。
+ * 探测 Antigravity CLI 会话库（不存在返回 null）。与 probeClaudeTranscript 对称。
  * B14（agy 1.5.25 端到端实测）：会话库是 WAL 模式——宿主运行期间新步只提交到 <file>-wal，
- * 主库文件到 checkpoint（进程退出，或 WAL 超过自动 checkpoint 阈值）才变；只看主库会把
- * 正在进行的会话判成「陈旧」。mtime 取两者较大、size 取两者之和（WAL checkpoint 回主库后
- * 清零，总和只增不减）。0 字节 WAL 只是宿主打开过库、不含内容，不计。
+ * 主库文件到 checkpoint（进程退出，或 WAL 超过自动 checkpoint 阈值）才变。mtime 取主库与非空
+ * WAL 的较大者（只看主库会把进行中的会话判成「陈旧」；0 字节 WAL 只是宿主打开过库，不计）；
+ * size 取内容字节数（单调；按「主库 + WAL」文件大小计会在 checkpoint 时回落），读不出时退回
+ * 两者的文件大小之和。
  */
 export function probeAgyConversation({ file } = {}) {
   if (!file) return null;
@@ -212,7 +213,7 @@ export function probeAgyConversation({ file } = {}) {
     } catch {
       /* 没有 WAL：已 checkpoint，或宿主没在运行 */
     }
-    return { mtimeMs, size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
+    return { mtimeMs, size: agyContentBytes(file) ?? size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
   } catch {
     return null;
   }

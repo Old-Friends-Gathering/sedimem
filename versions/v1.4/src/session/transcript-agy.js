@@ -253,6 +253,25 @@ function openAgyDbReadOnly(file) {
   }
 }
 
+/**
+ * 会话库的「内容字节数」：steps.step_payload 的长度之和（B14）。给自动捕获的守卫链当增长量
+ * 用——会话库是 WAL 模式，按「主库 + WAL」文件大小计会在 checkpoint（宿主进程退出 / WAL 超过
+ * 自动阈值）时回落，增长量变成负数、下一次捕获被推迟；内容字节数只增不减。
+ * 库打不开 / 没有 steps 表 → null，调用方退回文件大小。
+ */
+export function agyContentBytes(file) {
+  const { db } = openAgyDbReadOnly(file);
+  if (!db) return null;
+  try {
+    const row = db.prepare('SELECT SUM(length(step_payload)) AS n FROM steps').get();
+    return Number.isFinite(row?.n) ? row.n : null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
 /** 只读打开 + 基础可用性探针。打不开（含非 SQLite 文件——node:sqlite 打开是惰性的，
  * 首条查询才报「file is not a database」）→ 抛 E_TRANSCRIPT_UNAVAILABLE，底层错误挂 .cause。 */
 function openAgyDbOrThrow(file) {

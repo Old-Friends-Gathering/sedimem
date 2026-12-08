@@ -1066,7 +1066,7 @@ v1.0 是重构版本，**行为不改，只改结构与文档**。以下五条�
 ## §3.22 v1.1 内部导出登记（第十二轮）
 Q5 契约覆盖按「导出名必须出现在 docs/」判定，这里逐模块登记 v1.1 新增与历史遗漏的导出；语义以各模块顶部注释为准。
 
-**会话（`src/session/`）**：`listSessions`、`renameSession`、`removeSession`、`readSessionRegistry`、`writeSessionRegistry`、`updateSessionRegistry`、`sessionRegistryPath`、`resolveParentScope`、`assertSessionOpen`、`SCRATCH_FORBIDDEN_KINDS`、`autoCheckpoint`、`readDshTranscript`、`readCodexRollout`、`readCodexSession`、`findCodexRolloutById`、`findLatestCodexRollout`、`toTurns`、`parseJsonl`、`compactTranscript`。
+**会话（`src/session/`）**：`listSessions`、`renameSession`、`removeSession`、`readSessionRegistry`、`writeSessionRegistry`、`updateSessionRegistry`、`sessionRegistryPath`、`resolveParentScope`、`assertSessionOpen`、`SCRATCH_FORBIDDEN_KINDS`、`autoCheckpoint`、`readDshTranscript`、`readCodexSession`、`findCodexRolloutById`、`findLatestCodexRollout`、`toTurns`、`parseJsonl`、`compactTranscript`。
 
 **写入/生命周期（`src/api/`）**：`init`、`reload`、`_policy`。
 
@@ -1211,13 +1211,16 @@ export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, 
                                         // process.cwd() 是内核规范形态——macOS /tmp ↔ /private/tmp）
 export function agyConversationsRoot() // ~/.gemini/antigravity-cli/conversations（惰性求值）
 export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation_summaries.db（惰性求值）
+export function agyContentBytes(file)   // 会话库的内容字节数（steps.step_payload 长度之和，B14）：给自动捕获的守卫链
+                                        // 当增长量用，只增不减；库打不开 / 没有 steps 表 → null
 
 // src/session/auto-capture.js（v1.4.4 新增的三个探测函数，与既有 probeCodexTranscript 对称）
 export function probeClaudeTranscript({file})  // stat 级探测 Claude 转录 -> {mtimeMs, size, sessionId, file, kind:'claude'}|null
 export function claudeSessionIdFromPath(file)  // 从转录路径取会话 uuid（取不到退 basename 去扩展名）
-export function probeAgyConversation({file})   // stat 级探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null
-                                        // B14：会话库是 WAL 模式（宿主运行期间新步只提交到 <file>-wal）——mtimeMs
-                                        // 取主库与 -wal 的较大者、size 取两者之和；0 字节 WAL（宿主只是打开过库）不计
+export function probeAgyConversation({file})   // 探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null。
+                                        // B14：会话库是 WAL 模式（宿主运行期间新步只提交到 <file>-wal）——mtimeMs 取
+                                        // 主库与非空 -wal 的较大者（0 字节 WAL 不计）；size 取内容字节数（单调，
+                                        // 不随 checkpoint 回落），库读不出时退回「主库 + WAL」的文件大小之和
 ```
 
 v1.4.4 B7–B9 对既有导出的行为变更（契约口径；实现见各模块顶部注释）：
@@ -1338,6 +1341,19 @@ export function probeTranscript({cwd, sessionsRoot, sessionId}) // DSH 转录的
 export function codexIdFromPath(file)         // 从 Codex rollout 文件名取会话 uuid（取不到退 basename）
 export function readAutoCaptureState(memoHome, taskId, sessionId) // 读 sessions/<taskId>/autocapture.json（无 → null）
 export function isAutoCaptureCandidateTool(name) // 工具名是否在 AUTO_CAPTURE_TOOLS 里
+// src/session/transcript.js（第二轮去重重构：原各文件私有的同实现，现导出共用）
+export function decompressZstdFrames(buf)      // zstd 多帧解码的唯一实现 -> {text, frames, badFrames, bytes}
+                                              // （expand.js 原有一份同构实现，已删除）
+export function safeDirs(dir) / safeDirFiles(dir) // readdir 容错：只列目录 / 只列文件名，读不了返回 []
+                                              // （transcript.js 与 transcript-claude.js 共用）
+// src/session/lifecycle.js
+export function formatSessionStamp(nowMs, withSeconds = true) // 本地时间戳串 yyyymmdd-HHMMSS（false → yyyymmdd-HHmm）；
+                                              // 会话 id、回收站目录名、归档目录名共用同一口径
+// src/session/cli-support.js（CLI 与 MCP 共用；只依赖 session/* 与 core/*）
+export function closeSessionWithPromotion({ service, main, memoHome, scope, meta, closedAt })
+                                              // 关库公共主体：晋升 decision/gotcha → handoff state → 交接文档 →
+                                              // closed meta + 登记文件 → 其余记录 tombstone。幂等判定、parentScope
+                                              // 解析、closedAt 取值、scope 恢复与收官捕获留在 CLI / MCP 各自调用侧
 ```
 
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）
