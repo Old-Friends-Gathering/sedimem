@@ -79,3 +79,15 @@ v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快
 3. **刻意不做**：未实测的客户端不假装支持会话捕获（`capture:false`，只有四家 true，与
    `SOURCE_KINDS` 一致）；不复制转录进 `~/.memo`（段只存路径与锚点）；不做常驻 hook
    （MCP 挂车 + 60s watcher 已覆盖两个时机）。
+
+## v1.4.5 附记（缺陷修正，2026-12）
+
+两处**既有**缺陷（均非 v1.4.4 引入；#291 审核 B 发现，issue #292）：
+
+1. `/api/graph` 的 `service.get` 缺 `await`——`fullById` 存的全是 Promise，disputed-with 边从未出现；
+   supersedes / predicates 恒走回退分支。改为逐条 await + 单条 try/catch（单条读失败等同「取不到」，
+   不拖垮整个图谱请求）。disputed-with 边只在「subject 传字面 `'text'` + 真实 predicate」形态下可达
+   （写入口径能进冲突裁决、图谱聚合口径各自成点），其余数据形态不可达。
+2. MCP server 退出时 `closeAllServices()` 对缓存里的 Promise 调 `close()` 必抛 `TypeError` 且被
+   `drainAndExit` 吞掉——索引 flush 与 `flushHits` 落盘从不执行。缓存改为存 Promise（并发首调仍只建
+   一个 service），close 逐个等解析再关、单个失败不拖累其它，建失败摘掉坏缓存（下次调用重试）。

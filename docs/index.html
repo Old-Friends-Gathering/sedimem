@@ -293,7 +293,8 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.1</b> 自动捕获周期扫描：60s 检查 open 任务，30k 上下文自动落段</li>
   <li><b>v1.4.2</b> 任务库多会话关联：自动登记全部开发会话，逐会话捕获</li>
   <li><b>v1.4.3</b> Codex 会话捕获：<code>--codex</code> 导入 + 自动登记 Codex 会话</li>
-  <li><b>v1.4.4</b> 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 任意 stdio MCP 客户端接入模板与自检（进行中：本地分支，待评审）</li>
+  <li><b>v1.4.4</b> 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 任意 stdio MCP 客户端接入模板与自检</li>
+  <li><b>v1.4.5</b> 两处缺陷修正：<code>/api/graph</code> 补 <code>service.get</code> 的 await（disputed-with 边修复）+ MCP server 退出时 flush 从不执行的缓存缺陷；CodeQL 告警清理（进行中：本地分支，待评审）</li>
 </ol>
 <p class="cap">规则：<code>X.Y</code> 换目录（当前 <code>versions/v1.4</code>），<code>X.Y.Z</code> 同目录补丁；当前版本 <b>v1.4.4</b>。</p>
 </section>

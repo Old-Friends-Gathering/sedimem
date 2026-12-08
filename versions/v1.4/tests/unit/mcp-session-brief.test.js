@@ -110,7 +110,7 @@ async function withServer(fn, { memScope } = {}) {
 test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账（改回只认 DSH_SESSION_ID 此用例必红）', async () => {
   const { cwdToSessionSlug } = await import('../../src/session/transcript.js');
   const { cwdToClaudeSlug } = await import('../../src/session/transcript-claude.js');
-  const { mkdirSync, utimesSync, writeFileSync, readFileSync, existsSync } = await import('node:fs');
+  const { mkdirSync, writeFileSync, readFileSync, existsSync } = await import('node:fs');
   const zlib = await import('node:zlib');
   const nodePath = await import('node:path');
   const SID = '11111111-1111-4111-8111-111111111111';
@@ -148,7 +148,6 @@ test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账
     await cli.tool('memory_session_checkpoint', { scope, checkpoint: { intent: 'x', currentState: '进行中' } });
     const closed = await cli.tool('memory_session_close', { scope });
     assert.equal(closed.isError, false, closed.text);
-    const auto = closed.structured?.autoCapture;
     // 收官捕获本身不登记（maybeAutoCapture 从不写 hostSessionIds）
     const metaRaw = existsSync(join(memoHome, 'sessions', taskId, 'meta.json'))
       ? readFileSync(join(memoHome, 'sessions', taskId, 'meta.json'), 'utf8') : '';

@@ -239,12 +239,6 @@ async function runNodeChild(code, { env = {}, args = [], viaSh = false } = {}) {
   return out;
 }
 
-const exeOf = (line) => {
-  const t = String(line ?? '').trim().split(/\s+/);
-  const base = (x) => (x.includes('/') ? x.slice(x.lastIndexOf('/') + 1) : x);
-  return base(t[0] ?? '');
-};
-
 test('B12 hostAncestry 真实路径：sh -c "node child" 的链第一项是 sh、第二项是 node、到 ppid<=1 停且 <=12 层', async () => {
   const r = await runNodeChild(`
     import { spawnSync } from 'node:child_process';

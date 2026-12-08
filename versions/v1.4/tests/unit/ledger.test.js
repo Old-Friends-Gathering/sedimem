@@ -361,7 +361,6 @@ describe('ledger: B9 转录改写后的锚有效性（generation / fromUuid / to
     await append(1, 3, {
       anchor: { path: anchorPath, fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' },
     });
-    const segId = readSegments({ memoHome: home, taskId: 'task-1' }).segments[0].id;
     assert.deepEqual(
       coveredSeqs({ memoHome: home, taskId: 'task-1', anchorPath, anchorGeneration: 'g1', anchorTurns: seqd }),
       [[1, 3]],

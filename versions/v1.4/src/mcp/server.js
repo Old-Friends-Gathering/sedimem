@@ -15,8 +15,6 @@ import {
 import { checkMcpToken, createMcpTokenGate } from './token-gate.js';
 import { coded } from '../core/errors.js';
 import { postToolAutoCapture, startAutoCaptureWatcher } from '../session/auto-capture.js';
-// 架构边界基线：mcp → session/cli-support 的边由本文件持有（tests/unit/arch-boundaries.test.js）
-import { PROMOTE_KINDS } from '../session/cli-support.js';
 
 /**
  * 解析 server 参数（B6）：`memo mcp --surface core|all [--session-tools]`。

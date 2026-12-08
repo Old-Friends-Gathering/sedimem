@@ -6,7 +6,7 @@
 // 不提交任何二进制文件；假 conversation id、编造对话文本，不含任何真实会话内容。
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -783,11 +783,15 @@ test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较�
   const p2 = probeAgyConversation({ file });
   assert.equal(p2.size, 500, 'checkpoint 后内容字节数不变（按「主库 + WAL」文件大小计会回落，增长量变成负数，下一次捕获被推迟）');
   assert.equal(p2.mtimeMs, statSync(file).mtimeMs, '没有 WAL 时 mtime 取主库的');
-  // 0 字节 WAL：宿主只是打开过库（真实目录里常见），不含内容——不参与 mtime / size
-  writeFileSync(wal, Buffer.alloc(0));
-  const p0 = probeAgyConversation({ file });
+  // 0 字节 WAL：宿主只是打开过库（真实目录里常见），不含内容——不参与 mtime / size。
+  // 在主库副本上探测（CodeQL js/file-system-race：上面刚断言过「WAL 已被 checkpoint 删除」，
+  // 对同一路径再 writeFileSync 会构成先检查后写；对副本 file2 的新建 -wal 没有这个竞争）
+  const file2 = path.join(dir, `${SID}-copy.db`);
+  cpSync(file, file2);
+  writeFileSync(`${file2}-wal`, Buffer.alloc(0));
+  const p0 = probeAgyConversation({ file: file2 });
   assert.equal(p0.size, 500, '空 WAL 不计 size');
-  assert.equal(p0.mtimeMs, statSync(file).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
+  assert.equal(p0.mtimeMs, statSync(file2).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
   // 读不出内容字节数（不是 SQLite 库 / 没有 steps 表）→ size 取 0，不拿文件大小顶替：两种口径混写在
   // 同一个 size 里，一次读失败就会让随后的捕获把文件大小记成基线、之后的增长量长期为负
   const plain = path.join(dir, 'plain.db');

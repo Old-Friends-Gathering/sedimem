@@ -8,6 +8,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createMemoryService } from '../../src/api/service.js';
+import { apiGraph } from '../../src/web/api/read.js';
 import { createAuthedWebServer as createWebServer, installAuthFetch } from '../support/web-auth.js';
 
 // B4：所有 /api/* 需要会话 token；本垫片对登记过的 server 自动补 Authorization（非 GET 再补同源 Origin）
@@ -79,4 +80,67 @@ test('不同 subject 不合并；非结构化每条独立成点', async () => {
   } finally {
     await ctx.close();
   }
+});
+
+test('disputed-with 边：同 slot 的 active + disputed 各自成点后成边（#292）', async () => {
+  const ctx = await setup();
+  try {
+    // 数据形态（#292 排查结论）：subject 传字面 'text' + 真实 predicate——
+    //   写入口径（hygiene/write-gate）里它不是 unstructured（isUnstructured 要求 subject
+    //   与 predicate 归一化后都是 'text'），同 slot 异值且新值更小 → 走 2d 冲突裁决 → disputed；
+    //   图谱聚合口径（裁决 60）里 subject === 'text' 视为非结构化 → 各自成点（R:<id>），
+    //   两条同 slot 记录落在不同节点，disputed-with 边才不会被 a === b 跳掉。
+    //   纯自由文本（text/text）走 2c 永不 disputed；同真实 subject 的记录会聚成同一个
+    //   AGG 点，边同样画不出来——其余数据形态下这条边不可达（见 FIX-2 报告）。
+    const w1 = await ctx.service.write({ text: 'web tier runs redis six', kind: 'fact', subject: 'text', predicate: 'cache', value: '6', source: { agent: 'test' } });
+    const w2 = await ctx.service.write({ text: 'queue bus holds rabbit three', kind: 'fact', subject: 'text', predicate: 'cache', value: '3', source: { agent: 'test' } });
+    assert.equal(w1.action, 'created');
+    assert.equal(w2.action, 'disputed', '前提：同 slot 异值且新值更小 → disputed');
+
+    const g = await (await fetch(`${ctx.base}api/graph?limit=300&days=90`)).json();
+    assert.equal(g.ok, true);
+    const nodeById = new Map(g.nodes.map((n) => [n.id, n]));
+    const dw = g.edges.filter((e) => e.type === 'disputed-with');
+    assert.equal(dw.length, 1, `应恰有一条 disputed-with 边（现有边：${JSON.stringify(g.edges)}）`);
+    const na = nodeById.get(dw[0].from);
+    const nb = nodeById.get(dw[0].to);
+    assert.ok(na && nb, 'disputed-with 两端必须是已存在的节点');
+    assert.notEqual(dw[0].from, dw[0].to, '两端必须是不同节点（各自成点）');
+    const ids = new Set([na, nb].flatMap((n) => (n.chain ?? []).map((c) => c.id)));
+    assert.ok(ids.has(w1.record.id), '边一端应链到 active 记录');
+    assert.ok(ids.has(w2.record.id), '边另一端应链到 disputed 记录');
+    const statuses = [na.status, nb.status].sort();
+    assert.deepEqual(statuses, ['active', 'disputed'], '两端节点一个是 active、一个是 disputed');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('apiGraph：单条 get 抛错不拖垮请求，失败的记录走回退分支（#292）', async () => {
+  // 直调 apiGraph + stub service：一条 get 抛错（库已关 / 读取出错的形态），其余照常。
+  // 修复前：get 的 Promise 不被 await——rejected Promise 进了 fullById 又无人接，
+  // unhandledRejection 直接把测试进程打红；修复后：逐条 try/catch，失败等同「取不到」，
+  // 该记录不进 fullById（与修复前「恒走回退分支」的容错语义一致），图谱照常返回。
+  const recActive = {
+    id: 'rec-active', status: 'active', kind: 'fact', subject: 'text', predicate: 'cache',
+    value: '6', text: 'web tier runs redis six', createdAt: '2026-12-08T00:00:00.000Z', hits: 0, scope: 'repo:stub',
+  };
+  const recDisputed = {
+    id: 'rec-disputed', status: 'disputed', kind: 'fact', subject: 'text', predicate: 'cache',
+    value: '3', text: 'queue bus holds rabbit three', createdAt: '2026-12-08T00:00:01.000Z', hits: 0, scope: 'repo:stub',
+  };
+  const stub = {
+    scope: 'repo:stub',
+    exportRecords: async () => ({ records: [recActive, recDisputed], total: 2, limited: false }),
+    get: async (id) => {
+      if (id === 'rec-disputed') throw new Error('simulated read failure');
+      return recActive;
+    },
+    events: async () => ({ events: [] }),
+    dedupeScan: async () => ({ clusters: [], totalClusters: 0 }),
+  };
+  const g = await apiGraph(stub, new URLSearchParams('limit=300&days=90'));
+  assert.ok(Array.isArray(g.nodes) && g.nodes.length === 2, '两条记录都成点，请求不因单条 get 失败而失败');
+  assert.equal(g.edges.filter((e) => e.type === 'disputed-with').length, 0, 'disputed 记录取不到 → 不出 disputed-with 边（回退分支）');
+  assert.ok(g.nodes.every((n) => (n.predicates ?? []).includes('cache')), '可读记录的 predicate 仍进节点详情');
 });

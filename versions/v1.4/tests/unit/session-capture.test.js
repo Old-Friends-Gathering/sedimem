@@ -300,7 +300,6 @@ describe('capture: captureTask', () => {
       // 模拟上次「追加 B 成功、墓碑失败」：B 直接落盘（带 staleSegmentIds 放行重叠）
       const { readClaudeSession } = await import('../../src/session/transcript-claude.js');
       const tx2 = readClaudeSession({ projectsRoot: claudeRoot, file });
-      const seqd2 = turnsWithSeq(tx2.turns);
       await appendSegmentForTest(home2, 'task-zero', {
         id: 'seg_B_zero', fromSeq: 1, toSeq: 5, createdAt: FIXED_ISO,
         anchor: { path: file, fromSeq: 1, toSeq: 5, generation: tx2.generation, fromUuid: 'u-1', toUuid: 'a-3' },
