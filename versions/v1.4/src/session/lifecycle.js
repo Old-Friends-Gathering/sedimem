@@ -10,6 +10,8 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { systemClock } from '../core/clock.js';
+import { coded } from '../core/errors.js';
+import { parseJsonl } from '../core/jsonl.js';
 import { itemsFileName, scopeFromItemsFileName } from '../config/paths.js';
 import { appendAuditedEventSync } from '../storage/audit.js';
 import { MEMO_FILE_MODE } from '../config/perms.js';
@@ -22,10 +24,25 @@ export const SESSION_PREFIX = 'session:';
 /** session 下禁止写入的 kind（临时库里 fact 没有意义：close 时不会被晋升，等于写了就丢） */
 export const SCRATCH_FORBIDDEN_KINDS = new Set(['fact']);
 
-function err(code, msg) {
-  const e = new Error(msg);
-  e.code = code;
-  return e;
+/** session scope 门禁（E_INVALID_ARG；label 为「函数名: 参数名 必须…」前缀，逐字拼进错误文本） */
+function requireSessionScope(label, scope) {
+  if (!isSessionScope(scope)) {
+    throw coded('E_INVALID_ARG', `${label} ${SESSION_PREFIX}<id>，收到 ${JSON.stringify(scope)}`);
+  }
+}
+
+/**
+ * 本地时间戳串：yyyymmdd-HHMMSS；withSeconds=false → yyyymmdd-HHmm（createSessionId 的粒度）。
+ * removeSession 的回收站目录名与 ledger.archiveTask 的归档目录名共用同一口径（ledger 引此实现）。
+ * @param {number} nowMs
+ * @param {boolean} [withSeconds=true]
+ * @returns {string}
+ */
+export function formatSessionStamp(nowMs, withSeconds = true) {
+  const d = new Date(nowMs);
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}`
+    + `-${p2(d.getHours())}${p2(d.getMinutes())}${withSeconds ? p2(d.getSeconds()) : ''}`;
 }
 
 /**
@@ -34,10 +51,7 @@ function err(code, msg) {
  * @returns {string}
  */
 export function createSessionId(clock = systemClock) {
-  const d = new Date(clock.nowMs ? clock.nowMs() : Date.now());
-  const p2 = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}` +
-    `-${p2(d.getHours())}${p2(d.getMinutes())}`;
+  const stamp = formatSessionStamp(clock.nowMs ? clock.nowMs() : Date.now(), false);
   const hex = randomBytes(2).toString('hex');
   return `${stamp}-${hex}`;
 }
@@ -65,12 +79,12 @@ export function assertWritableKind(scope, kind, opts = {}) {
   if (!isSessionScope(scope)) return;
   if (!opts.internal && opts.input
     && opts.input.subject === 'session' && opts.input.predicate === 'meta') {
-    throw err('E_SESSION_META_PROTECTED',
+    throw coded('E_SESSION_META_PROTECTED',
       `session meta（subject=session & predicate=meta）是生命周期内部记录，普通写入被禁止` +
       `（防伪造 meta 重定向晋升目标）；请通过 session start / close 管理。`);
   }
   if (SCRATCH_FORBIDDEN_KINDS.has(kind)) {
-    throw err('E_SCRATCH_KIND_FORBIDDEN',
+    throw coded('E_SCRATCH_KIND_FORBIDDEN',
       `session scope (${scope}) 下禁止写 kind=${kind}：临时库里的 fact 不会被晋升，` +
       `close 时只保留 decision/gotcha。要写长期事实请写主库。`);
   }
@@ -101,9 +115,7 @@ export function readSessionRegistry(memoHome, scope) {
 
 /** 写/覆盖登记文件（startSession 与 close 用） */
 export function writeSessionRegistry(memoHome, scope, data) {
-  if (!isSessionScope(scope)) {
-    throw err('E_INVALID_ARG', `writeSessionRegistry: scope 必须是 ${SESSION_PREFIX}<id>，收到 ${JSON.stringify(scope)}`);
-  }
+  requireSessionScope('writeSessionRegistry: scope 必须是', scope);
   const file = sessionRegistryPath(memoHome, scope.slice(SESSION_PREFIX.length));
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
@@ -141,7 +153,7 @@ export function resolveParentScope(memoHome, scope, meta) {
 export function assertSessionOpen(memoHome, scope) {
   const reg = readSessionRegistry(memoHome, scope);
   if (reg && reg.status === 'closed') {
-    throw err('E_SESSION_CLOSED',
+    throw coded('E_SESSION_CLOSED',
       `任务库 ${scope} 已关闭，不再接受写入；被 close 后写入的记录既不会晋升也不会被清理。` +
       `请用 memory_session_start 新建任务库，或把当前 scope 切回主库。`);
   }
@@ -169,48 +181,37 @@ function readMetaFrom(records) {
 }
 
 /**
- * 现开一个 session-scoped 服务。
- * 依赖注入：工厂由调用方给（CLI / MCP 各持一把），本模块**不 import api/service.js**——
- * 否则 api/write-path → session/lifecycle → api/service → … 会形成环（W1 用状态机解析器抓到的真环）。
- * @param {(opts: {memoHome: string, scope: string, clock: object}) => Promise<object>} factory
- */
-async function openSessionService(factory, memoHome, scope, clock) {
-  if (typeof factory !== 'function') {
-    throw err('E_INVALID_ARG',
-      'startSession: 未提供 serviceFactory；生成新 session 需要工厂来现开 session-scoped 服务' +
-      '（请传 serviceFactory，或直接传 sessionScope 让调用方自行绑定）');
-  }
-  return factory({ memoHome, scope, clock });
-}
-
-/**
  * 开始一个 session：生成 id、写 meta（kind=state, subject=session, predicate=meta）。
  * 传入的 service 必须绑定主库 scope（close 时晋升目标）；传入 sessionScope 可显式指定
  * 临时库 scope，否则生成新 id 并用 service.memoHome 现开一个 session-scoped 服务。
  * meta 里记录 parentScope = service.scope（主库 scope），close 时据此开主库服务做晋升，
  * 避免「入口 service 因 MEMO_SCOPE 被切到 session 库」导致晋升落错库（v0.6 修复）。
+ * 工厂由调用方给（CLI / MCP 各持一把），本模块**不 import api/service.js**——
+ * 否则 api/write-path → session/lifecycle → api/service → … 会形成环（W1 用状态机解析器抓到的真环）。
  * @param {{service: object, title?: string, repo?: string, clock?: object, sessionScope?: string}} args
  * @returns {Promise<{scope: string, meta: object, parentScope: string}>}
  */
 export async function startSession({
   service, title, repo, clock = systemClock, sessionScope, serviceFactory,
 }) {
-  if (!service) throw err('E_INVALID_ARG', 'startSession: service is required');
-  if (sessionScope !== undefined && !isSessionScope(sessionScope)) {
-    throw err('E_INVALID_ARG',
-      `startSession: sessionScope 必须形如 ${SESSION_PREFIX}<id>，收到 ${JSON.stringify(sessionScope)}`);
-  }
+  if (!service) throw coded('E_INVALID_ARG', 'startSession: service is required');
+  if (sessionScope !== undefined) requireSessionScope('startSession: sessionScope 必须形如', sessionScope);
   // 对抗审核 B1（session-in-session 静默丢数据）：入口 service 绑定的是 session scope 时，
   // parentScope 会指向 session 自身，close 晋升写回自身后被 tombstone 循环当场丢弃。
   // 直接拒绝——要求用绑定主库（repo:/dir:）的服务执行 session start。
   if (isSessionScope(service.scope)) {
-    throw err('E_INVALID_ARG',
+    throw coded('E_INVALID_ARG',
       `startSession: 入口 service 绑定的是 session scope (${service.scope})，不能作为晋升目标；` +
       `请用绑定主库（repo:/dir:）的服务执行 session start`);
   }
   const id = sessionScope ? sessionScope.slice(SESSION_PREFIX.length) : createSessionId(clock);
   const scope = SESSION_PREFIX + id;
-  const svc = await openSessionService(serviceFactory, service.memoHome, scope, clock);
+  if (typeof serviceFactory !== 'function') {
+    throw coded('E_INVALID_ARG',
+      'startSession: 未提供 serviceFactory；生成新 session 需要工厂来现开 session-scoped 服务' +
+      '（请传 serviceFactory，或直接传 sessionScope 让调用方自行绑定）');
+  }
+  const svc = await serviceFactory({ memoHome: service.memoHome, scope, clock });
   // 晋升目标：调用方保证 service 绑主库；记录进 meta，close 时反查
   const parentScope = service.scope;
   const startedAt = clock.now();
@@ -256,11 +257,8 @@ export async function startSession({
  *            facts: number, lastCheckpointAt: string|null, status: string}}
  */
 export function sessionStatus({ service }) {
-  if (!service) throw err('E_INVALID_ARG', 'sessionStatus: service is required');
-  if (!isSessionScope(service.scope)) {
-    throw err('E_INVALID_ARG',
-      `sessionStatus: service.scope 必须是 ${SESSION_PREFIX}<id>，收到 ${JSON.stringify(service.scope)}`);
-  }
+  if (!service) throw coded('E_INVALID_ARG', 'sessionStatus: service is required');
+  requireSessionScope('sessionStatus: service.scope 必须是', service.scope);
   const records = [...service._records.values()];
   const meta = readMetaFrom(records);
   // 状态以登记文件为准（B-03：别的进程 close 过，这里不能仍显示 open）；缺失回落 meta
@@ -298,9 +296,9 @@ export function sessionStatus({ service }) {
  */
 export function sweepSessions({ service, memoHome, olderThanMs, clock = systemClock }) {
   const home = memoHome ?? service?.memoHome;
-  if (!home) throw err('E_INVALID_ARG', 'sweepSessions: memoHome is required');
+  if (!home) throw coded('E_INVALID_ARG', 'sweepSessions: memoHome is required');
   if (!Number.isFinite(olderThanMs) || olderThanMs <= 0) {
-    throw err('E_INVALID_ARG', `sweepSessions: olderThanMs must be positive ms, got ${olderThanMs}`);
+    throw coded('E_INVALID_ARG', `sweepSessions: olderThanMs must be positive ms, got ${olderThanMs}`);
   }
   const itemsDir = path.join(home, 'items');
   const nowMs = clock.nowMs();
@@ -311,46 +309,19 @@ export function sweepSessions({ service, memoHome, olderThanMs, clock = systemCl
     const scope = scopeFromItemsFileName(name);
     if (!scope || !isSessionScope(scope)) continue;
     scanned++;
-    // 登记文件优先（B-02/B-03 后的真相源）；缺失才回落记忆流里的 meta
-    const registry = readSessionRegistry(home, scope);
-    if (registry) {
-      if (registry.status !== 'open' || !registry.startedAt) continue;
-      const ageMs = nowMs - Date.parse(registry.startedAt);
-      if (!Number.isFinite(ageMs) || ageMs < olderThanMs) continue;
-      candidates.push({
-        scope,
-        sessionId: registry.id ?? scope.slice(SESSION_PREFIX.length),
-        title: registry.title ?? '',
-        startedAt: registry.startedAt,
-        ageMs,
-      });
-      continue;
-    }
-    // 逐行找最后一个 meta 版本（同 id 最后一行胜出，但 meta 可能被 supersede 出新 id；
-    // 取 createdAt 最大的那条）
-    let last = null;
-    const lines = readFileSync(path.join(itemsDir, itemsFileName(scope)), 'utf8').split('\n');
-    for (const line of lines) {
-      const t = line.trim();
-      if (t === '') continue;
-      let rec;
-      try { rec = JSON.parse(t); } catch { continue; }
-      if (rec.subject === 'session' && rec.predicate === 'meta'
-        && (!last || (rec.createdAt ?? '') >= (last.createdAt ?? ''))) {
-        last = rec;
-      }
-    }
-    if (!last) continue;
-    let meta;
-    try { meta = JSON.parse(last.value); } catch { continue; }
-    if (!meta || meta.status !== 'open' || !meta.startedAt) continue;
-    const ageMs = nowMs - Date.parse(meta.startedAt);
+    // 登记文件优先（B-02/B-03 后的真相源）；缺失才回落记忆流里的 meta。回落时逐行找
+    // 最后一个 meta 版本（同 id 最后一行胜出，但 meta 可能被 supersede 出新 id；
+    // 取 createdAt 最大的那条——readMetaFrom 与 sessionStatus 同一实现）
+    const info = readSessionRegistry(home, scope)
+      ?? readMetaFrom(parseJsonl(readFileSync(path.join(itemsDir, itemsFileName(scope)), 'utf8')).records);
+    if (!info || info.status !== 'open' || !info.startedAt) continue;
+    const ageMs = nowMs - Date.parse(info.startedAt);
     if (!Number.isFinite(ageMs) || ageMs < olderThanMs) continue;
     candidates.push({
       scope,
-      sessionId: meta.id ?? scope.slice(SESSION_PREFIX.length),
-      title: meta.title ?? '',
-      startedAt: meta.startedAt,
+      sessionId: info.id ?? scope.slice(SESSION_PREFIX.length),
+      title: info.title ?? '',
+      startedAt: info.startedAt,
       ageMs,
     });
   }
@@ -363,19 +334,10 @@ export function sweepSessions({ service, memoHome, olderThanMs, clock = systemCl
 
 /** items/<scope>.jsonl 里 status==='active' 的行数；文件缺失/坏行按 0 处理 */
 function countActiveRecords(itemsPath) {
-  let records = 0;
   try {
-    const lines = readFileSync(itemsPath, 'utf8').split('\n');
-    for (const line of lines) {
-      const t = line.trim();
-      if (t === '') continue;
-      try {
-        const r = JSON.parse(t);
-        if (r && typeof r === 'object' && r.status === 'active') records++;
-      } catch { /* 坏行跳过 */ }
-    }
+    return parseJsonl(readFileSync(itemsPath, 'utf8')).records.filter((r) => r.status === 'active').length;
   } catch { /* 文件缺失等 → 0 */ }
-  return records;
+  return 0;
 }
 
 /**
@@ -385,7 +347,7 @@ function countActiveRecords(itemsPath) {
  * @returns {{tasks: Array<{scope, id, title, status, startedAt, closedAt, records, updatedAt}>}}
  */
 export function listSessions({ memoHome }) {
-  if (!memoHome) throw err('E_INVALID_ARG', 'listSessions: memoHome is required');
+  if (!memoHome) throw coded('E_INVALID_ARG', 'listSessions: memoHome is required');
   const sessionsDir = path.join(memoHome, 'sessions');
   const tasks = [];
   if (!existsSync(sessionsDir)) return { tasks };
@@ -426,21 +388,19 @@ export function listSessions({ memoHome }) {
  * @returns {{scope, title, previous}}
  */
 export function renameSession({ memoHome, scope, title }) {
-  if (!memoHome) throw err('E_INVALID_ARG', 'renameSession: memoHome is required');
-  if (!isSessionScope(scope)) {
-    throw err('E_INVALID_ARG', `renameSession: scope 必须形如 ${SESSION_PREFIX}<id>，收到 ${JSON.stringify(scope)}`);
-  }
+  if (!memoHome) throw coded('E_INVALID_ARG', 'renameSession: memoHome is required');
+  requireSessionScope('renameSession: scope 必须形如', scope);
   if (typeof title !== 'string') {
-    throw err('E_INVALID_ARG', `renameSession: title 必须是非空字符串，收到 ${typeof title}`);
+    throw coded('E_INVALID_ARG', `renameSession: title 必须是非空字符串，收到 ${typeof title}`);
   }
   const trimmed = title.trim();
   if (trimmed.length === 0 || trimmed.length > 80 || /[\n\r]/.test(trimmed)) {
-    throw err('E_INVALID_ARG',
+    throw coded('E_INVALID_ARG',
       `renameSession: title 去首尾空白后须 1..80 字符且不含换行，收到长度 ${trimmed.length}`);
   }
   const cur = readSessionRegistry(memoHome, scope);
   if (!cur) {
-    throw err('E_NOT_FOUND', `renameSession: session ${scope} 不存在（sessions/<id>.json 缺失或损坏）`);
+    throw coded('E_NOT_FOUND', `renameSession: session ${scope} 不存在（sessions/<id>.json 缺失或损坏）`);
   }
   const previous = typeof cur.title === 'string' ? cur.title : '';
   writeSessionRegistry(memoHome, scope, { ...cur, title: trimmed });
@@ -466,22 +426,16 @@ export function renameSession({ memoHome, scope, title }) {
  * @returns {{scope, movedTo, files: string[]}} files 为移动的文件名列表
  */
 export function removeSession({ memoHome, scope, clock = systemClock }) {
-  if (!memoHome) throw err('E_INVALID_ARG', 'removeSession: memoHome is required');
-  if (!isSessionScope(scope)) {
-    throw err('E_INVALID_ARG', `removeSession: scope 必须形如 ${SESSION_PREFIX}<id>，收到 ${JSON.stringify(scope)}`);
-  }
+  if (!memoHome) throw coded('E_INVALID_ARG', 'removeSession: memoHome is required');
+  requireSessionScope('removeSession: scope 必须形如', scope);
   const sessionId = scope.slice(SESSION_PREFIX.length);
   const itemsPath = path.join(memoHome, 'items', itemsFileName(scope));
   const regPath = sessionRegistryPath(memoHome, sessionId);
   const sources = [itemsPath, regPath].filter((p) => existsSync(p));
   if (sources.length === 0) {
-    throw err('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
+    throw coded('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
   }
-  const d = new Date(clock.nowMs ? clock.nowMs() : Date.now());
-  const p2 = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}` +
-    `-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
-  const movedTo = path.join(memoHome, 'trash', stamp);
+  const movedTo = path.join(memoHome, 'trash', formatSessionStamp(clock.nowMs ? clock.nowMs() : Date.now()));
   mkdirSync(movedTo, { recursive: true });
   const files = [];
   for (const src of sources) {
