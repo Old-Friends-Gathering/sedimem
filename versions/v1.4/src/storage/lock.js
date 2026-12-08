@@ -16,7 +16,7 @@ import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
 const POLL_MS = 25;
 const HEARTBEAT_MS = 5000;
 
-function pidAlive(pid) {
+export function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
