@@ -31,6 +31,8 @@ function claudeConfigRootInline(env = process.env) {
  * - exeNames（B10，主控收紧）：宿主进程的可执行名（小写）——祖先链消歧用。
  *   只看可执行名（B12：命令串里的裸宿主名不算，包装 shell 的命令串里常出现宿主名），匹配规则见
  *   harnessMatchesProcess / classifyAncestorLine。
+ * - callMetaKeys（B14）：宿主随每次 tools/call 的 `_meta` 下发会话 id 的键（按序取第一个非空
+ *   字符串）。给不了 env 会话 id 的宿主（实测 agy 1.5.25）走这条路；取值见 sessionIdFromCallMeta。
  */
 export const HARNESSES = Object.freeze([
   {
@@ -57,11 +59,12 @@ export const HARNESSES = Object.freeze([
     sessionEnv: ['ANTIGRAVITY_CONVERSATION_ID'],
     root: () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations'),
     format: 'agy-steps-sqlite+protobuf@1.5',
-    // 实测口径：格式逆向自单机 agy 1.5.23（样本有限）；宿主已升到 1.5.25、其格式未验证（见 transcript-agy.js 文件头）。
-    // exeNames 的两个名字来自文档与猜测——本机 agy 的真实进程名未验证（B12 判定表第 14 行按
-    // 「链上没有已知宿主 → envOnly」兜底，宿主认不出也不影响该形态）。
-    validatedWith: 'agy 1.5.23（单机、样本有限；1.5.25 未验证）',
+    // 实测口径（B14，agy 1.5.25 端到端）：宿主进程名是 `agy`；不给 MCP server 传任何
+    // ANTIGRAVITY_* / AGY_* / GEMINI_* 环境变量——会话 id 只随每次 tools/call 的 _meta 下发
+    // （键名见 callMetaKeys）。sessionEnv 仍保留：用户手工经 env 指定时照旧生效。
+    validatedWith: 'agy 1.5.25（macOS，print 模式端到端；格式逆向自 1.5.23）',
     exeNames: ['agy', 'antigravity'],
+    callMetaKeys: ['antigravity.google/conversation_id', 'antigravity.google/root_conversation_id'],
   },
 ]);
 
@@ -276,6 +279,26 @@ export function detectHarnessEnv(env = process.env, { ancestry } = {}) {
     return { kind: AMBIGUOUS_HARNESS, sessionId: null };
   }
   return envOnly();
+}
+
+/**
+ * 宿主随 tools/call 的 `_meta` 下发的会话 id（B14）。MCP 规范允许客户端在 params._meta 放
+ * namespaced 数据；实测 agy 1.5.25 每次工具调用都带 `antigravity.google/conversation_id`，而 env 里
+ * 没有任何宿主标记。按注册表的 callMetaKeys 逐宿主、逐键取第一个非空白字符串。
+ * 只做取值：不校验 id 形态、不碰文件系统——调用方按 kind 做各自的校验与定位
+ * （agy：findAgyConversationById 只认 uuid 且要求会话库存在，否则不采用）。
+ * @param {unknown} meta tools/call 的 params._meta
+ * @returns {{kind: string, sessionId: string}|null} 没有任何命中 → null
+ */
+export function sessionIdFromCallMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  for (const h of HARNESSES) {
+    for (const key of h.callMetaKeys ?? []) {
+      const v = meta[key];
+      if (typeof v === 'string' && v.trim() !== '') return { kind: h.kind, sessionId: v.trim() };
+    }
+  }
+  return null;
 }
 
 /**

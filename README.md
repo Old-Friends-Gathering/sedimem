@@ -19,7 +19,7 @@
 **AI 会忘记你，它不会。**
 
 - 🔒 **真相层不可变**：`~/.memo/items/<scope>.jsonl` 只追加、永不原地改，改过去 = 追加新版本，可 `as-of` 回查任意时点
-- 🔌 **多端共用一个记忆**：任何支持 stdio MCP 的 agent CLI 都能接上同一个 server、同一个分库（会话自动入账：DSH / Codex CLI / Claude Code 三家已实测；Antigravity 为实验性支持——格式逆向自单机 agy 1.5.23、样本有限，自动登记依赖的 `ANTIGRAVITY_CONVERSATION_ID` 未端到端实测，格式变化显式报错 `E_AGY_FORMAT_UNSUPPORTED` 不静默，本机 agy 已升到 1.5.25、新版格式未验证）
+- 🔌 **多端共用一个记忆**：任何支持 stdio MCP 的 agent CLI 都能接上同一个 server、同一个分库（会话自动入账：DSH / Codex CLI / Claude Code 三家已实测；Antigravity 已在 agy 1.5.25 实测——macOS print 模式下注册连通、挂车捕获与收官捕获走通，交互式长会话未测；格式变化显式报错 `E_AGY_FORMAT_UNSUPPORTED` 不静默）
 - 🧱 **零依赖离线**：14 个模块，0 运行时依赖（Node ≥ 22.15，内置 `node:sqlite` FTS5），不开 LLM 也完整可用
 
 </div>
@@ -322,7 +322,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | 自动捕获周期扫描：open 任务每 60s 检查，30k 上下文自动落段（不依赖 memory 工具调用） | ✅ 已发布 |
 | **v1.4.2** | 任务库多会话关联：自动登记全部开发会话，watcher 逐会话捕获，不再手动 bind | ✅ 已发布 |
 | **v1.4.3** | Codex 会话捕获：`--codex` 手工导入 + 按 id/cwd 自动登记，段标 `source.kind=codex` | ✅ 已发布 |
-| **v1.4.4** | 多 CLI 兼容——Claude Code 会话捕获 + Antigravity 会话捕获（实验性支持）+ 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） |
+| **v1.4.4** | 多 CLI 兼容——Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） |
 | v1.3.1 | 任务库术语与入口修复：MCP 统一「任务库=临时记忆库」、`memory_write` 支持 `scope`、`memory_scope` 补 session 示例 | ✅ 已发布 |
 | v1.3.0 | P0a 地基：CI 跑 CURRENT、覆盖率/Windows 冒烟去硬编码、engines 22.15、文档与门禁对齐 | ✅ 已发布 |
 | v1.2.2 | 文档同步门禁 Q16 + README/项目站补「任务账本」章节与 CLI 速查 | ✅ 已发布 |

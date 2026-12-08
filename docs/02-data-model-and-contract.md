@@ -1136,7 +1136,8 @@ v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部�
 // src/session/harnesses.js（宿主注册表，叶子模块——不得 import 同目录其它模块）
 export const HARNESSES;        // 冻结数组：kind / label / sessionEnv / envMark / root() / exeNames（B12：
                                // 宿主进程可执行名，小写，祖先链判定用；agy 另带 format / validatedWith
-                               // 如实标注口径）——新宿主只在这里加一项
+                               // 如实标注口径与 callMetaKeys——B14：宿主随 tools/call 的 _meta 下发
+                               // 会话 id 的键，目前只有 agy 登记）——新宿主只在这里加一项
 export const SOURCE_KINDS;     // 全部合法来源 kind（由 HARNESSES 派生，冻结）
 export const AMBIGUOUS_HARNESS; // detectHarnessEnv 的歧义 kind 值 'ambiguous-harness'：最近的非包装祖先
                                // 分不清宿主、或祖先链与 env 都认不出唯一宿主时返回；调用方见到它必须
@@ -1166,6 +1167,10 @@ export function harnessMatchesProcess(harness, line) // 一条祖先进程命令
                                       // exeNames 完全相等；路径片段（.claude/shell-snapshots/…）与带前后缀的
                                       // 名字不算；DSH 桌面版 App 路径（DeepSeek Harness.app）单独认
 export function harnessByKind(kind)   // -> 注册项|null（未知 kind 返回 null）
+export function sessionIdFromCallMeta(meta) // -> {kind, sessionId}|null（B14）：宿主随 tools/call 的
+                               // params._meta 下发的会话 id——按注册表 callMetaKeys 逐宿主、逐键取第一个
+                               // 非空白字符串。只做取值：不校验 id 形态、不碰文件系统（调用方按 kind 校验
+                               // 与定位；agy 只认 uuid 且要求会话库存在，否则不采用）
 
 // src/session/transcript-claude.js（Claude Code 转录）
 export function claudeConfigRoot()      // 配置根 = CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，
@@ -1184,7 +1189,7 @@ export function readClaudeSession({projectsRoot, file, sessionId, cwd}) // -> {t
                                         // （不退「同 cwd 最新」）；generation=首条 type 为 user/assistant 且带 uuid
                                         // 记录的 uuid（退回首条带 uuid 的记录，再没有取首行 sha256）——转录代际锚（B10 取法）
 
-// src/session/transcript-agy.js（Antigravity CLI 转录，实验性——格式逆向自单机 agy 1.5.23，样本有限）
+// src/session/transcript-agy.js（Antigravity CLI 转录，agy 1.5.25 实测——格式最初逆向自单机 agy 1.5.23）
 export function decodeProtobuf(buf)   // 最小 protobuf 解码（BigInt varint；未知字段跳过；越界/超 10 字节 E_AGY_FORMAT_UNSUPPORTED）
 export function agyStepToTurn({stepType, payload, idx, status}) // steps.step_payload → {role,text,ts,seq?}|null
                                         // （14=用户 / 15=模型回复；非完成状态、系统来源、其它类型不成 turn；
@@ -1201,7 +1206,9 @@ export function findAgyConversationById(conversationsRoot, sessionId) // 按 <id
 export function findLatestAgyConversation({conversationsRoot, summariesDb, cwd, lookbackDays, now})
                                         // 遍历 conversation_summaries：id 合法 + last_modified_time 在窗口内 +
                                         // workspace_uris（JSON 数组）任一 URI 命中 file://<cwd>（# 按宿主的 %23
-                                        // 编码形态补编后再比）→ 按时间取最新且 .db 存在非空者
+                                        // 编码形态补编后再比）→ 按时间取最新且 .db 存在非空者。B14：字面不等时
+                                        // 两边各去掉 file:// 再取 realpath 比对（agy 记启动时的 $PWD 形态，server 的
+                                        // process.cwd() 是内核规范形态——macOS /tmp ↔ /private/tmp）
 export function agyConversationsRoot() // ~/.gemini/antigravity-cli/conversations（惰性求值）
 export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation_summaries.db（惰性求值）
 
@@ -1209,6 +1216,8 @@ export function agySummariesDb()       // ~/.gemini/antigravity-cli/conversation
 export function probeClaudeTranscript({file})  // stat 级探测 Claude 转录 -> {mtimeMs, size, sessionId, file, kind:'claude'}|null
 export function claudeSessionIdFromPath(file)  // 从转录路径取会话 uuid（取不到退 basename 去扩展名）
 export function probeAgyConversation({file})   // stat 级探测 agy 会话库 -> {mtimeMs, size, sessionId, file, kind:'agy'}|null
+                                        // B14：会话库是 WAL 模式（宿主运行期间新步只提交到 <file>-wal）——mtimeMs
+                                        // 取主库与 -wal 的较大者、size 取两者之和；0 字节 WAL（宿主只是打开过库）不计
 ```
 
 v1.4.4 B7–B9 对既有导出的行为变更（契约口径；实现见各模块顶部注释）：
@@ -1270,6 +1279,18 @@ export async function maybeAutoCapture({..., harnessKind}) // B12 新增可选�
                                        // 成功返回值新增 staleTombstoneErrors（仅非空时带上）：captureTask 带回的
                                        // 失效段打墓碑失败清单，不再静默——周期扫描对每次失败打一条含段 id 与
                                        // 错误码的日志
+```
+
+v1.4.4 B14 的行为变更（agy 1.5.25 端到端实测后；实现见 auto-capture.js 顶部注释）：
+
+```js
+// src/session/auto-capture.js
+export async function postToolAutoCapture({ state, toolName, args, meta, overrides }) // B14 新增入参 meta：
+                                       // tools/call 的 params._meta（server.js 透传）。宿主判定之后、cwd 兜底
+                                       // 之前：sessionIdFromCallMeta(meta) 命中 agy 且 <root>/<id>.db 存在 →
+                                       // 当作精确会话 id（等同 env 会话 id：登记进 hostSessionIds，不受 cwd
+                                       // 兜底时限约束）；祖先链 / env 认出的宿主与它不是同一家 → 不采信，
+                                       // 照旧走 cwd 兜底。歧义宿主（AMBIGUOUS_HARNESS）仍先行 fail-closed
 ```
 
 ## §3.24 v1.4 P0b：trust / taint、按来源删除、profile 与 Web 鉴权（B2/B3/B4）

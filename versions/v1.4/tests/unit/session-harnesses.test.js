@@ -14,7 +14,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   AMBIGUOUS_HARNESS, HARNESSES, SOURCE_KINDS, detectHarnessEnv, harnessByKind, hostAncestry,
-  harnessMatchesProcess, classifyAncestorLine,
+  harnessMatchesProcess, classifyAncestorLine, sessionIdFromCallMeta,
 } from '../../src/session/harnesses.js';
 
 test('AMBIGUOUS_HARNESS：导出常量ambiguous-harness（歧义时 detectHarnessEnv 的 kind 值）', () => {
@@ -36,6 +36,26 @@ test('SOURCE_KINDS：含 dsh/codex/claude/agy 共 4 项且无重复；HARNESSES 
     assert.ok(Array.isArray(h.sessionEnv));
     assert.equal(typeof h.root, 'function');
   }
+});
+
+// ── B14：宿主随 tools/call 的 _meta 下发会话 id（agy 1.5.25 端到端实测）──────────────
+test('B14 sessionIdFromCallMeta：按注册表 callMetaKeys 取宿主随 tools/call 下发的会话 id；只有 agy 登记；非对象 / 无键 / 空白 / 非字符串 → null', () => {
+  const SID = '22222222-2222-4222-8222-222222222222';
+  const KEY = 'antigravity.google/conversation_id';
+  const ROOT_KEY = 'antigravity.google/root_conversation_id';
+  assert.deepEqual(HARNESSES.filter((h) => Array.isArray(h.callMetaKeys)).map((h) => h.kind), ['agy'], '只有 agy 登记 _meta 键');
+  assert.deepEqual(sessionIdFromCallMeta({ [KEY]: SID, progressToken: 'p' }), { kind: 'agy', sessionId: SID });
+  assert.deepEqual(sessionIdFromCallMeta({ [ROOT_KEY]: SID }), { kind: 'agy', sessionId: SID }, '只有 root_conversation_id 时退而取它');
+  assert.deepEqual(
+    sessionIdFromCallMeta({ [ROOT_KEY]: '11111111-1111-4111-8111-111111111111', [KEY]: SID }),
+    { kind: 'agy', sessionId: SID },
+    '两个都有 → conversation_id 优先',
+  );
+  assert.equal(sessionIdFromCallMeta({ progressToken: 'p' }), null, '没有登记的键');
+  assert.equal(sessionIdFromCallMeta({ [KEY]: '   ' }), null, '空白串不算');
+  assert.equal(sessionIdFromCallMeta({ [KEY]: 42 }), null, '非字符串不算');
+  assert.equal(sessionIdFromCallMeta({ [KEY]: '' }), null, '空串不算');
+  for (const bad of [null, undefined, 'x', 42, []]) assert.equal(sessionIdFromCallMeta(bad), null);
 });
 
 // ── B12 第一节：14 行预期表（逐行注入 ancestry；链从近到远、不含自己）──────────

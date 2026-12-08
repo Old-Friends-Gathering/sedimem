@@ -11,9 +11,15 @@
   按 agy 1.5.23 逆向）；段 `source.kind` 扩为 `dsh | codex | claude | agy`，宿主注册表
   `src/session/harnesses.js` 收拢 kind / 会话 env / 转录根目录，UI 段行为 codex / claude / agy 来源
   显示来源徽标（dsh 段不显示）。
-  实测口径如实标注：**DSH / Codex / Claude Code 三家已实测；Antigravity 为实验性支持**——格式逆向自
-  单机 agy 1.5.23、样本有限；自动登记依赖的 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；格式变化
-  显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，新版本下的格式尚未验证。
+  实测口径如实标注：**四家均已本机实测**。Antigravity 的实测范围是 agy 1.5.25（macOS，print 模式）：
+  真实注册并连通，挂车捕获与收官捕获端到端走通；格式最初逆向自单机 agy 1.5.23，格式变化显式报错
+  （`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；交互式长会话未测（范围见 docs/06 §24.2）。
+- **Antigravity 端到端修订（B14，agy 1.5.25 实测后）**：实测发现 agy 不给 MCP server 传任何宿主环境
+  变量，会话 id 只随每次 `tools/call` 的 `_meta` 下发——挂车捕获新增读 `params._meta`
+  （`sessionIdFromCallMeta`，按注册表 `callMetaKeys` 取值，等同 env 会话 id；与祖先链 / env 认出的
+  宿主不是同一家时不采信）。同轮修掉两处 cwd 兜底缺陷：工作区 URI 与 cwd 是同一目录的符号链接两种
+  形态（macOS `/tmp` ↔ `/private/tmp`）时永远匹配不上，改为两边各取 realpath 再比；会话库是 WAL 模式，
+  宿主运行期间新步只进 `-wal`，探测的 mtime / size 改按「主库 + WAL」计（此前进行中的会话会被判成陈旧）。
 - **来源解析与 cwd 兜底（B7 引入；宿主判定规则后被 B12 重写，现行规则见下「宿主判定改由最近的
   非包装祖先进程决定」条）**：`detectHarnessEnv` 在多个宿主同时命中时沿进程祖先链消歧——消不了就
   返回 `ambiguous-harness`：不登记、不捕获（fail-closed），

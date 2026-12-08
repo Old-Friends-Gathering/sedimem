@@ -1,9 +1,9 @@
 // session/transcript-agy.js — Antigravity CLI 会话转录（agy / Gemini，v1.4.4，B4 自 transcript.js 拆出，B9 对齐真实布局）
 //
-// 【实验性支持】以下格式事实逆向自单机 agy 1.5.23 的一个含对话会话（样本有限）；本机 agy 已自动
-// 升级到 1.5.25，新版本写入的会话未经真实库验证。格式一旦变化（字段迁移 / 步类型扩充），本读取器
-// 按 fail-loud 抛 E_AGY_FORMAT_UNSUPPORTED，绝不静默解出空文本——因此 Antigravity 的会话捕获
-// 属实验性支持，稳定之前不要依赖它的捕获结果。
+// 【实测口径】以下格式事实最初逆向自单机 agy 1.5.23 的一个含对话会话（样本有限）；B14 已在 agy 1.5.25
+// （macOS，print 模式）端到端实测：1.5.25 写入的会话库可读，挂车捕获与收官捕获走通（交互式长会话
+// 未测）。格式一旦变化（字段迁移 / 步类型扩充），本读取器按 fail-loud 抛 E_AGY_FORMAT_UNSUPPORTED，
+// 绝不静默解出空文本。
 //
 // 布局（agy 1.5.23）：每个会话是 SQLite 库 ~/.gemini/antigravity-cli/conversations/<uuid>.db，
 // 对话正文在 steps.step_payload（protobuf）；元数据在 conversation_summaries.db。
@@ -26,7 +26,7 @@
 // 打开方式：node:sqlite 只读连接（22.13 起免 flag）。真实库以 WAL 模式运行；只读连接会在 agy
 // 目录留下 -wal / -shm 文件（属正常现象，SQLite 会话结束后由宿主清理）。
 
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -404,7 +404,25 @@ function agyTimeToMs(v) {
  * 的次序不能反——解码会把 URI 里的空格误当分隔符。
  * 命中条件（B9）：decoded === want、raw === wantEnc、或各自加 '/' 前缀（子路径）——
  * 宿主把 # 等保留字符编成 %23，decodeURI 不会还原它们，所以编码形态也要比对一次。
+ * decoded 与 want 另做一次 realpath 等价比对（B14，见 agyPathHits）。
  */
+/**
+ * 解码后的 URI 是否就是 want 或它的子路径（两者都是 file:// URI）。B14（agy 1.5.25 端到端
+ * 实测）：字面不等时两边各去掉 file:// 再做一次 realpath 比对——agy 记的 workspace 是启动时的
+ * $PWD 形态，MCP server 的 process.cwd() 是内核规范形态；macOS 上从 /tmp/… 启动时两者是
+ * `/tmp/x` 与 `/private/tmp/x`，同一目录却字面不等，只按字面比对时 cwd 兜底永远找不到会话。
+ * realpath 失败（目录已删 / 无权限 / 不是本地路径）的一侧保持原样。
+ */
+function agyPathHits(decodedUri, wantUri) {
+  if (decodedUri === wantUri || decodedUri.startsWith(`${wantUri}/`)) return true;
+  if (!decodedUri.startsWith('file://') || !wantUri.startsWith('file://')) return false;
+  let a = decodedUri.slice('file://'.length);
+  let b = wantUri.slice('file://'.length);
+  try { a = realpathSync(a); } catch { /* 保持原样 */ }
+  try { b = realpathSync(b); } catch { /* 保持原样 */ }
+  return a === b || a.startsWith(`${b}/`);
+}
+
 function agyUrisMatch(raw, want) {
   const s = String(raw ?? '');
   if (s === '') return false;
@@ -428,7 +446,7 @@ function agyUrisMatch(raw, want) {
     if (typeof u !== 'string') return false;
     let decoded = u;
     try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
-    return decoded === wantRaw || decoded.startsWith(`${wantRaw}/`) || matchesEncoded(u);
+    return agyPathHits(decoded, wantRaw) || matchesEncoded(u);
   });
 }
 

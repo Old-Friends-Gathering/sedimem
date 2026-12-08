@@ -51,16 +51,16 @@
 
 ## v1.4.4 附记（多 CLI 兼容，2026-12）
 
-v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快照保留）。实测口径：**DSH / Codex /
-Claude Code 三家已实测；Antigravity 为实验性支持**。
+v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快照保留）。实测口径：**四家均已本机实测**
+（Antigravity 的范围是 agy 1.5.25 的 macOS print 模式）。
 
 1. **会话捕获四个来源**：`captureTask` / `memo session capture` 支持 `dsh | codex | claude | agy`。
    Claude Code 适配器读 `~/.claude/projects` 的 JSONL 转录并过滤宿主注入的伪用户行；
    Antigravity（agy / Gemini）适配器读 `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库，
-   自实现最小 protobuf 解码（零依赖，按 agy 1.5.23 逆向）。**Antigravity 为实验性支持**：格式逆向自
-   单机 agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；
-   格式变化会显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，
-   新版本下的格式尚未验证。宿主注册表 `src/session/harnesses.js`
+   自实现最小 protobuf 解码（零依赖，按 agy 1.5.23 逆向）。**Antigravity 已在 agy 1.5.25（macOS，
+   print 模式）端到端实测**：注册连通、挂车捕获、收官捕获走通；agy 不传宿主环境变量，会话 id 随每次
+   `tools/call` 的 `_meta` 下发（B14 起挂车捕获读它，等同 env 会话 id）；格式变化会显式报错
+   （`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；交互式长会话未测（详见仓库 docs/06 §24.2）。宿主注册表 `src/session/harnesses.js`
    收拢 kind / 会话 env / 转录根目录 / 进程可执行名，新接宿主只加一项。宿主判定（B7 引入，B10 / B12
    两轮修订）：由 `hostAncestry()` 沿父进程链找到的**最近的非包装祖先**决定——shell 一律是包装跳过
    （命令串里的宿主名不算），env 只用来给该宿主补会话 id，或祖先链完全没有宿主信息时单独采信；

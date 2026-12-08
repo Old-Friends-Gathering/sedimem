@@ -5,7 +5,7 @@
 
 | 计划 | 对应需求 | 状态 | 覆盖版本 |
 |---|---|---|---|
-| [`v1.4.4-cli-compat.md`](v1.4.4-cli-compat.md) | 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（实验性支持）+ 宿主注册表 + 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） | v1.4.4 |
+| [`v1.4.4-cli-compat.md`](v1.4.4-cli-compat.md) | 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 宿主注册表 + 任意 stdio MCP 客户端接入模板与自检 | 🚧 进行中（本地分支，待评审） | v1.4.4 |
 | [`v1.4.3-codex-capture.md`](v1.4.3-codex-capture.md) | Codex 会话捕获（手工 + 自动） | ✅ 已发布 | v1.4.3 |
 | [`v1.4.2-multi-session.md`](v1.4.2-multi-session.md) | 任务库多会话关联：自动登记全部开发会话 | 已完成（PR #261） | v1.4.2 |
 | [`v1.4.1-auto-capture-watch.md`](v1.4.1-auto-capture-watch.md) | issue #223 后续：周期扫描触发自动捕获 | ✅ 已发布（2026-11-18） | v1.4.1 |

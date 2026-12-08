@@ -17,8 +17,9 @@
 # PATH 里没有 node 的宿主靠 MEMO_NODE 起得来）。--remove 不依赖 node 与入口脚本，
 # 直接 agy mcp remove memo。
 #
-# 核实状态：help-only——命令形态经 `agy mcp add --help` 核对（agy 1.5.23），并已带桩实跑
-# （桩记录参数，未真注册）；本机尚未实际注册过。注册后请先跑
+# 核实状态：registered——命令形态经 `agy mcp add --help` 核对（agy 1.5.23）并带桩实跑，随后在
+# agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用 / 挂车捕获 / 收官捕获端到端实测
+# （测完已注销，本机当前未注册）。注册后请先跑
 # `bash configs/verify-mcp-clients.sh` 体检（或手工 `agy mcp list`）确认。
 set -euo pipefail
 

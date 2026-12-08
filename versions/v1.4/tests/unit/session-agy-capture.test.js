@@ -6,7 +6,7 @@
 // 不提交任何二进制文件；假 conversation id、编造对话文本，不含任何真实会话内容。
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -602,6 +602,42 @@ test('findLatestAgyConversation：空会话（0001-01-01 00:00:00+00:00、step_c
   rmSync(home, { recursive: true, force: true });
 });
 
+// ── 6e. findLatestAgyConversation：符号链接两种形态的 cwd（B14，agy 1.5.25 端到端实测）──────
+test('B14 findLatestAgyConversation：workspace URI 与 cwd 是同一目录的符号链接两种形态（macOS /tmp ↔ /private/tmp）→ 仍命中；链接指向别的目录照旧不命中', () => {
+  const home = tmpDir('realpath');
+  const realProj = path.join(home, 'real', 'proj');
+  mkdirSync(realProj, { recursive: true });
+  const linkProj = path.join(home, 'link-proj');
+  symlinkSync(realProj, linkProj, 'dir');
+  const convRoot = path.join(home, 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const summariesDb = path.join(home, 'conversation_summaries.db');
+  const now = Date.now();
+  const file = path.join(convRoot, `${SID}.db`);
+  createStepsDb(file, [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  const seed = (uris) => {
+    rmSync(summariesDb, { force: true }); // 每个场景重建一份元数据库
+    createSummariesDb(summariesDb, [{ id: SID, time: new Date(now).toISOString(), uris: JSON.stringify(uris) }]);
+  };
+  const q = (cwd) => findLatestAgyConversation({ conversationsRoot: convRoot, summariesDb, cwd, now });
+  // 实测形态（macOS 上从 /tmp/… 启动 agy）：agy 记的是启动时的 $PWD 形态，MCP server 的
+  // process.cwd() 是内核规范形态——只按字面比对时 cwd 兜底永远找不到会话
+  seed([`file://${linkProj}`]);
+  assert.equal(q(realProj), file, '记链接形态、查真实路径 → 命中');
+  seed([`file://${realProj}`]);
+  assert.equal(q(linkProj), file, '记真实路径、查链接形态 → 命中');
+  // 子路径语义保留：workspace 是 cwd（链接形态）的子目录（目录要真实存在，realpath 才解析得了）
+  mkdirSync(path.join(realProj, 'sub'), { recursive: true });
+  seed([`file://${path.join(linkProj, 'sub')}`]);
+  assert.equal(q(realProj), file, 'workspace = cwd 的子目录 → 命中');
+  // 链接指向别的目录（proj 的上一级）→ 仍不命中：realpath 比对不是「有链接就放行」
+  const otherLink = path.join(home, 'link-other');
+  symlinkSync(path.join(home, 'real'), otherLink, 'dir');
+  seed([`file://${otherLink}`]);
+  assert.equal(q(realProj), null, '链接指向别的目录 → 不命中');
+  rmSync(home, { recursive: true, force: true });
+});
+
 // ── 7. captureTask(sourceKind=agy) ─────────────────────────────────
 test('captureTask(sourceKind=agy)：source.kind/sessionId/skippedSteps 透出；dryRun 零写入；重复捕获幂等；sessionId 可经根目录解析', async () => {
   const home = tmpDir('cap');
@@ -721,6 +757,31 @@ test('probeAgyConversation：stat 级探测 kind=agy、sessionId 取文件名去
   rmSync(dir, { recursive: true, force: true });
 });
 
+// ── 9b. probe 的 WAL 口径（B14，agy 1.5.25 端到端实测）────────────────────
+test('B14 probeAgyConversation：WAL 模式下宿主的新步只进 -wal（主库文件到 checkpoint 才变）→ mtime 取两者较大、size 取两者之和；0 字节 WAL 不计', () => {
+  const dir = tmpDir('probe-wal');
+  const file = path.join(dir, `${SID}.db`);
+  writeFileSync(file, Buffer.alloc(1000, 1));
+  const past = new Date(Date.now() - 3_600_000);
+  utimesSync(file, past, past); // 主库一小时前 checkpoint，之后宿主的新步都提交在 WAL 里
+  const wal = `${file}-wal`;
+  writeFileSync(wal, Buffer.alloc(300, 2));
+  const p = probeAgyConversation({ file });
+  assert.equal(p.mtimeMs, statSync(wal).mtimeMs, 'mtime 取主库与 -wal 的较大者（只看主库 → 一小时前，cwd 兜底判为陈旧）');
+  assert.equal(p.size, 1300, 'size = 主库 + WAL');
+  // 宿主退出时 checkpoint 并清掉 WAL → 回到只剩主库
+  unlinkSync(wal);
+  const p2 = probeAgyConversation({ file });
+  assert.equal(p2.size, 1000);
+  assert.equal(p2.mtimeMs, statSync(file).mtimeMs);
+  // 0 字节 WAL：宿主只是打开过库（真实目录里常见），不含内容——不参与 mtime / size
+  writeFileSync(wal, Buffer.alloc(0));
+  const p3 = probeAgyConversation({ file });
+  assert.equal(p3.size, 1000, '空 WAL 不计 size');
+  assert.equal(p3.mtimeMs, statSync(file).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('postToolAutoCapture：ANTIGRAVITY_CONVERSATION_ID 命中 → sourceKind=agy，agyFile/agyConversationsRoot 透传 captureTask', async () => {
   const home = tmpDir('post');
   const agyRoot = path.join(home, 'conversations');
@@ -798,6 +859,92 @@ test('postToolAutoCapture：无 env 会话 id 且 Codex/Claude 均空 → Antigr
   assert.equal(calls[0].sourceKind, 'agy', 'Codex/Claude 均空 → Antigravity 最新兜底');
   assert.equal(calls[0].agyFile, agyFile);
   assert.equal(calls[0].sessionId, SID);
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ── 9c. tools/call 的 _meta 会话 id（B14，agy 1.5.25 端到端实测：env 不传
+// ANTIGRAVITY_CONVERSATION_ID，会话 id 只随每次工具调用的 _meta 下发）──────────────────
+const AGY_META_KEY = 'antigravity.google/conversation_id';
+
+test('B14 postToolAutoCapture：agy 无 env 会话 id，_meta 带 conversation_id → 按 id 精确定位（cwd 兜底不可用也能捕），等同 env 会话 id', async () => {
+  const home = tmpDir('post-meta');
+  const agyRoot = path.join(home, 'conversations');
+  mkdirSync(agyRoot, { recursive: true });
+  const agyFile = path.join(agyRoot, `${SID}.db`);
+  createStepsDb(agyFile, [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  mkdirSync(path.join(home, 'sessions', 'task-meta'), { recursive: true });
+  writeFileSync(path.join(home, 'sessions', 'task-meta', 'segments.jsonl'), '');
+  const calls = [];
+  const captureTaskImpl = async (args) => {
+    calls.push(args);
+    return { created: 1, skipped: 0, segments: [{ source: { kind: args.sourceKind, sessionId: args.sessionId } }] };
+  };
+  // 账本 meta.json 已存在（memo session bind 建立的形态）→ 精确 id 要登记进 hostSessionIds
+  mkdirSync(path.join(MEMO_HOME_TMP, 'sessions', 'task-meta'), { recursive: true });
+  writeFileSync(path.join(MEMO_HOME_TMP, 'sessions', 'task-meta', 'meta.json'), JSON.stringify({ taskId: 'task-meta', status: 'open' }));
+
+  const run = (extra) => postToolAutoCapture({
+    state: { scope: 'session:task-meta' },
+    toolName: 'memory_write',
+    overrides: {
+      memoHome: home, taskId: 'task-meta', cwd: CWD,
+      sessionsRoot: path.join(home, 'dsh'),
+      codexRoot: path.join(home, 'codex'),
+      claudeRoot: path.join(home, 'claude'),
+      // summaries 库不存在：cwd 兜底必然找不到——捕获只能来自 _meta 的 id
+      agyRoot, agySummariesDb: path.join(home, 'absent-summaries.db'),
+      policy: BASE_POLICY, clock: { nowMs: () => 1_000_000 }, captureTaskImpl,
+      // 真实形态：祖先链最近宿主是 agy、env 里没有任何宿主标记
+      env: {}, ancestry: ['agy --print …'],
+      ...extra,
+    },
+  });
+  const r = await run({ meta: { 'antigravity.google/root_conversation_id': SID, [AGY_META_KEY]: SID, progressToken: 'p' } });
+  assert.equal(r?.ran, true);
+  assert.equal(calls[0].sourceKind, 'agy');
+  assert.equal(calls[0].sessionId, SID);
+  assert.equal(calls[0].agyFile, agyFile);
+  assert.equal(calls[0].agyConversationsRoot, agyRoot);
+  assert.deepEqual(
+    JSON.parse(readFileSync(path.join(MEMO_HOME_TMP, 'sessions', 'task-meta', 'meta.json'), 'utf8')).hostSessionIds,
+    [SID], '精确 id 要登记（watcher / 收官捕获按它续捕）',
+  );
+  rmSync(home, { recursive: true, force: true });
+});
+
+test('B14 postToolAutoCapture：_meta 的 id 不采用的三种形态——会话库不存在 / 非 uuid / 祖先链认出的宿主不是同一家 → 都照旧走 cwd 兜底（此处兜底为空 → null），零捕获', async () => {
+  const home = tmpDir('post-meta-neg');
+  const agyRoot = path.join(home, 'conversations');
+  mkdirSync(agyRoot, { recursive: true });
+  createStepsDb(path.join(agyRoot, `${SID}.db`), [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
+  mkdirSync(path.join(home, 'sessions', 'task-neg'), { recursive: true });
+  writeFileSync(path.join(home, 'sessions', 'task-neg', 'segments.jsonl'), '');
+  const OTHER = '33333333-3333-4333-8333-333333333333';
+  const run = (extra) => postToolAutoCapture({
+    state: { scope: 'session:task-neg' },
+    toolName: 'memory_write',
+    overrides: {
+      memoHome: home, taskId: 'task-neg', cwd: CWD,
+      sessionsRoot: path.join(home, 'dsh'), codexRoot: path.join(home, 'codex'), claudeRoot: path.join(home, 'claude'),
+      agyRoot, agySummariesDb: path.join(home, 'absent-summaries.db'),
+      policy: BASE_POLICY, clock: { nowMs: () => 1_000_000 },
+      captureTaskImpl: async () => { assert.fail('不该捕获'); },
+      env: {}, ancestry: ['agy --print …'],
+      ...extra,
+    },
+  });
+  assert.equal(await run({ meta: { [AGY_META_KEY]: OTHER } }), null, 'id 对应的会话库不存在 → 不采用');
+  assert.equal(await run({ meta: { [AGY_META_KEY]: `../../escape/${SID}` } }), null, '非 uuid 形态 → 不采用');
+  assert.equal(
+    await run({
+      meta: { [AGY_META_KEY]: SID },
+      // 祖先链 + env 认出的宿主是 claude（内层 Claude Code 里起的 server），_meta 却带 Antigravity 的键 → 证据互相矛盾，不采信
+      env: { CLAUDECODE: '1' }, ancestry: ['claude --workdir /tmp/x'],
+    }),
+    null,
+    '祖先链认出的宿主不是同一家 → 不采信',
+  );
+  assert.equal(existsSync(path.join(home, 'sessions', 'task-neg', 'autocapture.json')), false, '零捕获、零状态写入');
   rmSync(home, { recursive: true, force: true });
 });
 

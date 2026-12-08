@@ -19,7 +19,7 @@
 **AI forgets you. This doesn't.**
 
 - 🔒 **Immutable truth layer**: `~/.memo/items/<scope>.jsonl` is append-only, never edited in place. Fixing the past means appending a new version; query any point in time with `as-of`
-- 🔌 **One memory, many clients**: any agent CLI that speaks stdio MCP connects to the same server and the same store (session capture: DSH / Codex CLI / Claude Code are tested; Antigravity is **experimental** — format reverse-engineered from a single agy 1.5.23 install with a limited sample, the `ANTIGRAVITY_CONVERSATION_ID` env var has never been end-to-end tested, format changes fail loudly with `E_AGY_FORMAT_UNSUPPORTED` instead of silently, and the local agy has auto-updated to 1.5.25 whose format is unverified)
+- 🔌 **One memory, many clients**: any agent CLI that speaks stdio MCP connects to the same server and the same store (session capture: DSH / Codex CLI / Claude Code are tested; Antigravity is **tested on agy 1.5.25** — macOS print mode: registration, post-tool capture and close capture verified end to end, interactive long sessions not yet tested; format changes fail loudly with `E_AGY_FORMAT_UNSUPPORTED` instead of silently)
 - 🧱 **Zero deps, offline**: 14 modules, 0 runtime deps (Node ≥ 22.15, built-in `node:sqlite` FTS5); fully usable with no LLM at all
 
 </div>
@@ -330,7 +330,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | Periodic auto-capture: scan open tasks every 60s, capture at 30k context without memory tool calls | ✅ Released |
 | **v1.4.2** | Multi-session task stores: auto-register every developing session, watcher captures each session, no manual bind | ✅ Released |
 | **v1.4.3** | Codex capture: `--codex` import + auto-register by id/cwd, segments marked `source.kind=codex` | ✅ Released |
-| **v1.4.4** | Multi-CLI compatibility — Claude Code session capture + Antigravity session capture (**experimental**) + onboarding templates and self-check for any stdio MCP client | 🚧 In progress (local branch, under review) |
+| **v1.4.4** | Multi-CLI compatibility — Claude Code session capture + Antigravity session capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client | 🚧 In progress (local branch, under review) |
 | v1.3.1 | Task-store terminology & entry fix: MCP now says "task store = temporary memory = session:<id>"; `memory_write` accepts a one-shot `scope` | ✅ Shipped |
 | v1.3.0 | P0a foundation: CI follows `versions/CURRENT`, coverage/Windows smoke de-hardcoded, engines 22.15 | ✅ Shipped |
 | v1.2.x | Task context ledger (segments/brief/expand) + task page | ✅ Shipped |

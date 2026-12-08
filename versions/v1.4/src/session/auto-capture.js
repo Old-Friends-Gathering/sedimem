@@ -28,7 +28,7 @@ import {
   agyConversationsRoot as defaultAgyConversationsRoot,
   agySummariesDb as defaultAgySummariesDb,
 } from './transcript-agy.js';
-import { detectHarnessEnv, AMBIGUOUS_HARNESS } from './harnesses.js';
+import { detectHarnessEnv, AMBIGUOUS_HARNESS, sessionIdFromCallMeta } from './harnesses.js';
 import { createLlmPort } from '../llm/port.js';
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -190,12 +190,28 @@ function agySessionIdFromPath(file) {
   return path.basename(String(file)).replace(/\.db$/, '');
 }
 
-/** 探测 Antigravity CLI 会话库的 stat（不存在返回 null）。与 probeClaudeTranscript 对称。 */
+/**
+ * 探测 Antigravity CLI 会话库的 stat（不存在返回 null）。与 probeClaudeTranscript 对称。
+ * B14（agy 1.5.25 端到端实测）：会话库是 WAL 模式——宿主运行期间新步只提交到 <file>-wal，
+ * 主库文件到 checkpoint（进程退出，或 WAL 超过自动 checkpoint 阈值）才变；只看主库会把
+ * 正在进行的会话判成「陈旧」。mtime 取两者较大、size 取两者之和（WAL checkpoint 回主库后
+ * 清零，总和只增不减）。0 字节 WAL 只是宿主打开过库、不含内容，不计。
+ */
 export function probeAgyConversation({ file } = {}) {
   if (!file) return null;
   try {
     const st = statSync(file);
-    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
+    let { mtimeMs, size } = st;
+    try {
+      const wal = statSync(`${file}-wal`);
+      if (wal.size > 0) {
+        mtimeMs = Math.max(mtimeMs, wal.mtimeMs);
+        size += wal.size;
+      }
+    } catch {
+      /* 没有 WAL：已 checkpoint，或宿主没在运行 */
+    }
+    return { mtimeMs, size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
   } catch {
     return null;
   }
@@ -533,10 +549,11 @@ const POST_TOOL_TIMEOUT_MS = 15_000;
  * server.js tools/call 成功路径的挂钩。非 session scope / 非候选工具 → null；
  * 宿主歧义（AMBIGUOUS_HARNESS）或 cwd 兜底找不到可用转录 → null（不登记、不捕获）；
  * 其余 → maybeAutoCapture（自带 try/catch + 超时，绝不抛出）。
+ * meta 是 tools/call 的 params._meta（宿主可能随每次调用下发会话 id，B14）。
  * overrides 仅测试注入（memoHome/taskId/cwd/policy/clock/captureTaskImpl/probe/env/
- * sessionId/codexRoot/claudeRoot/agyRoot/agySummariesDb/now/ancestry）。
+ * sessionId/codexRoot/claudeRoot/agyRoot/agySummariesDb/now/ancestry/meta）。
  */
-export async function postToolAutoCapture({ state, toolName, args, overrides = {} } = {}) {
+export async function postToolAutoCapture({ state, toolName, args, meta, overrides = {} } = {}) {
   try {
     // 生效 scope：调用参数显式给的就优先（memory_write --scope / memory_session_* --task），
     // 否则退回连接级 scope。只认 session:<taskId>——挂车捕获只维护任务账本。
@@ -567,6 +584,20 @@ export async function postToolAutoCapture({ state, toolName, args, overrides = {
       && typeof harness.sessionId === 'string' && harness.sessionId !== ''
       && sid === harness.sessionId) {
       source = { sourceKind: harness.kind };
+    }
+    // B14（agy 1.5.25 实测）：宿主不给 env 会话 id，而是随每次 tools/call 的 _meta 下发。与 env
+    // 会话 id 同等对待——精确 id，不是 cwd 猜的：只认 uuid 形态且会话库存在的值；祖先链 / env
+    // 认出的宿主与它不是同一家 → 证据矛盾，不采信（照旧走下面的 cwd 兜底）。
+    if (!sid) {
+      const callMeta = overrides.meta && typeof overrides.meta === 'object' ? overrides.meta : meta;
+      const hit = sessionIdFromCallMeta(callMeta);
+      const agyFile = (!harness || harness.kind === hit?.kind) && hit?.kind === 'agy'
+        ? findAgyConversationById(overrides.agyRoot || defaultAgyConversationsRoot(), hit.sessionId)
+        : null;
+      if (agyFile) {
+        sid = hit.sessionId;
+        source = { sourceKind: 'agy', agyFile };
+      }
     }
     if (!sid) {
       // cwd 兜底（一次性）：猜出来的 id 只做本次捕获，一律不 rememberSession——不进

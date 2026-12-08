@@ -562,3 +562,53 @@ test('B12 收官捕获按宿主限定 cwd 兜底：harness=claude（仅 CLAUDECO
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// ── B14：挂车捕获读 tools/call 的 _meta（agy 1.5.25 端到端实测形态）────────────────
+// agy 不给 MCP server 传任何宿主 env（没有 ANTIGRAVITY_* / AGY_*），会话 id 只随每次 tools/call
+// 的 _meta 下发。server 不把 params._meta 透传给 postToolAutoCapture 的话，这条链路只能走 cwd
+// 兜底（本用例里兜底为空）→ 零捕获，本用例必红。
+test('B14 挂车捕获读 tools/call 的 _meta：_meta 带 antigravity.google/conversation_id、env 无宿主标记 → 按 id 捕获该会话库并登记', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'memo-b13-meta-'));
+  const memoHome = join(home, 'memo');
+  const SID = '88888888-8888-4888-8888-888888888888';
+  // 会话库放 agy 默认根（$HOME/.gemini/antigravity-cli/conversations）。一步未知类型的步即可：
+  // 本用例只看「捕获是否按 _meta 的 id 发生」，不需要正文
+  const convRoot = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convRoot, { recursive: true });
+  const db = new DatabaseSync(join(convRoot, `${SID}.db`));
+  db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer, step_payload blob)');
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 132, 3, ?)').run(Buffer.alloc(0));
+  db.close();
+  const cli = startServer(memoHome, 'repo:b13-meta', { envOverrides: { HOME: home, MEMO_CAPTURE_CWD: '/tmp/b13-agy-project' } });
+  try {
+    await cli.call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'antigravity-client', version: 'v1.0.0' } });
+    const started = await cli.tool('memory_session_start', { title: 'b13 meta' });
+    const scope = started.structured.scope;
+    const taskId = scope.slice('session:'.length);
+    mkdirSync(join(memoHome, 'sessions', taskId), { recursive: true });
+    writeFileSync(join(memoHome, 'sessions', taskId, 'meta.json'), `${JSON.stringify({ taskId, status: 'open' })}\n`);
+    const msg = await cli.call('tools/call', {
+      name: 'memory_write',
+      arguments: { text: '决定：agy 经 _meta 下发会话 id', kind: 'decision', title: 'b13 meta', scope },
+      // 键名与形态照 agy 1.5.25 实测的 tools/call 请求
+      _meta: {
+        'antigravity.google/artifacts_dir': join(home, 'brain', SID),
+        'antigravity.google/conversation_id': SID,
+        'antigravity.google/root_conversation_id': SID,
+        progressToken: 'p:1',
+      },
+    });
+    assert.equal(msg.result?.isError, undefined, JSON.stringify(msg.result));
+    const auto = msg.result?.structuredContent?.autoCapture;
+    assert.equal(auto?.ran, true, `挂车捕获应按 _meta 的 id 发生：${JSON.stringify(auto)}`);
+    const meta = JSON.parse(readFileSync(join(memoHome, 'sessions', taskId, 'meta.json'), 'utf8'));
+    assert.deepEqual(meta.hostSessionIds, [SID], '精确 id 要登记进 hostSessionIds（watcher / 收官捕获按它续捕）');
+    const state = JSON.parse(readFileSync(join(memoHome, 'sessions', taskId, 'autocapture.json'), 'utf8'));
+    assert.equal(state.sessionId, SID, '捕获状态按该会话 id 记');
+  } finally {
+    cli.kill();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

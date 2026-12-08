@@ -240,7 +240,7 @@ footer a:hover{text-decoration:underline}
 <!-- Many clients -->
 <section>
   <h2>Many Clients</h2>
-  <p class="cap">Every stdio MCP client shares one stdio MCP (10 memory_* + 7 memory_session_* tools; tools/list returns 17) and one <code>MEMO_HOME</code>; session capture is tested on DSH / Codex / Claude Code, while Antigravity is experimental (format reverse-engineered from a single agy 1.5.23 install, limited sample; ANTIGRAVITY_CONVERSATION_ID never end-to-end tested; format changes fail loudly; 1.5.25 unverified). Recipes live in <code>versions/v1.4/configs/clients.json</code>.</p>
+  <p class="cap">Every stdio MCP client shares one stdio MCP (10 memory_* + 7 memory_session_* tools; tools/list returns 17) and one <code>MEMO_HOME</code>; session capture is tested on DSH / Codex / Claude Code, and on Antigravity with agy 1.5.25 (macOS print mode: registration, post-tool capture and close capture verified end to end; format changes fail loudly). Recipes live in <code>versions/v1.4/configs/clients.json</code>.</p>
 <pre><code># DSH: ~/.dsh/profiles/&lt;profile&gt;/cordis.patch.yml (DSH's YAML supports !!js evaluation, same as the in-repo template)
 - insert:
     - id: memory-sedimem
@@ -293,7 +293,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.1</b> Periodic auto-capture: 60s scan of open tasks; 30k context segments</li>
   <li><b>v1.4.2</b> Multi-session task stores: auto-register every developing session, per-session capture</li>
   <li><b>v1.4.3</b> Codex session capture: <code>--codex</code> import + auto-registration by id/cwd</li>
-  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code capture + Antigravity capture (<b>experimental</b>) + onboarding templates and self-check for any stdio MCP client (in progress: local branch, under review)</li>
+  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code capture + Antigravity capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client (in progress: local branch, under review)</li>
 </ol>
 <p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.4</b>.</p>
 </section>

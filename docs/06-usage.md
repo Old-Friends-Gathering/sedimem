@@ -781,7 +781,7 @@ memo session start "加语义检索"            # 建任务库（已有则复用
 memo session capture                       # 规则抽取（零 token）；--llm 走模型，失败自动回落
 memo session capture --codex <rollout.jsonl>  # 从 Codex 会话导入（v1.4.3）；--session-id <id> 可按 id 找
 memo session capture --claude <transcript.jsonl>  # 从 Claude Code 会话导入（v1.4.4）
-memo session capture --agy <conversation.db>      # 从 Antigravity CLI 会话导入（v1.4.4，实验性支持）
+memo session capture --agy <conversation.db>      # 从 Antigravity CLI 会话导入（v1.4.4；agy 1.5.25 实测）
 memo session segments                      # 看段：区间 / 模式 / 是否隔离 / 摘要
 memo session brief                         # 生成简报（pack schema 子集，默认 ≤4000 字）
 memo session expand --segment <segId>      # 按 anchor 还原该段原文（按段 source.kind 选读取器；
@@ -803,8 +803,12 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
 - **周期扫描（v1.4.1，主要路径）**：MCP server 启动时拉起一个 60s 定时器，扫描 `$MEMO_HOME/sessions/*.json` 里所有 `status: open` 的任务，按任务 meta 的 `hostSessionIds`（全部已关联会话，旧库回退 `hostSessionId`）逐个精确定位转录；增长达阈值就 `captureTask`，每个会话各自维护 `autocapture.json` 的 `sessions[<sessionId>]` 状态。agent 在任务库上调用 `memory_session_*` 时会自动登记当前会话，不需要人工 `memo session bind`。不依赖 agent 是否调用 memory 工具，多端同时跑时由 `$MEMO_HOME/autocapture-watch.pid` 保证只有一个 watcher；定时器 `unref()`，不阻止进程退出。
 - **挂车捕获**：MCP server 在每次工具调用完成后，若当前 scope 是 `session:<taskId>` 且账本已存在，
   就检查绑定转录是否增长。转录绑定顺序（B12 起按代码实际顺序：env 会话 id 优先，其次绑定 id）：
-  ① 宿主会话环境变量——按 `detectHarnessEnv` 判出的当前宿主取它的 `sessionEnv` 会话 id
-  （`DSH_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）→
+  ① 宿主会话 id——按 `detectHarnessEnv` 判出的当前宿主取它的 `sessionEnv` 会话 id
+  （`DSH_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）；宿主随
+  `tools/call` 的 `_meta` 下发的会话 id 同等对待（B14，实测 agy 1.5.25：env 里没有任何宿主标记，
+  每次工具调用带 `antigravity.google/conversation_id`；`sessionIdFromCallMeta` 按注册表
+  `callMetaKeys` 取值，只认 uuid 形态且会话库存在的值，与祖先链 / env 认出的宿主不是同一家时
+  不采信）→
   ② `memo session bind` 写进任务 meta 的绑定 id → ③ 进程 cwd 折算 slug 目录下最新转录（兜底）。
   v1.4.4（B7 引入，B10 / B12 两轮修订）起对来源解析加了四条行为约束：
   1. **宿主判定由最近的非包装祖先进程决定（B12 规则）**。`hostAncestry()` 沿父进程链取祖先命令行
@@ -839,10 +843,10 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
      或 cwd 兜底解析。
   测试与排障可设 `MEMO_HOST_ANCESTRY`（JSON 数组）直接覆盖 `hostAncestry()` 的返回值（解析失败按空
   链处理）——它与宿主会话 env 是同一信任级别（谁能给 server 设 env，谁就能设它），正常使用不需要设。
-  **未验证的宿主事实**（如实声明，判定对它们按上述兜底规则工作）：agy 的进程名与 1.5.25 的库格式
-  （`exeNames` 两个名字取自文档与猜测；链上认不出时按「祖先链没有宿主信息 → 只看 env」兜底，不影响
-  该形态）；DSH 命令行版进程的命令行形态（桌面版 App 路径已在本机验证）；Codex 桌面版 spawn MCP
-  server 的进程与环境；`ps` 不可用的平台（祖先链为空 → 退回只看 env）。
+  **未验证的宿主事实**（如实声明，判定对它们按上述兜底规则工作）：agy 注册表里的另一个可执行名
+  `antigravity`（实测 1.5.25 的进程名是 `agy`，前者取自文档）；DSH 命令行版进程的命令行形态
+  （桌面版 App 路径已在本机验证）；Codex 桌面版 spawn MCP server 的进程与环境；`ps` 不可用的平台
+  （祖先链为空 → 退回只看 env）。
   守卫链全部是 stat 级检查（不解压 zstd、
   零 token）：转录 mtime/size 与 `sessions/<taskId>/autocapture.json` 记录一致 → 跳过；增长折算 token
   （`growth / bytesPerToken`）< `captureTokens` → 跳过；达阈值才真正
@@ -859,8 +863,8 @@ v1.2 的账本捕获只有 CLI 手动入口，任务库长期使用时账本会�
   Codex 调 `memory_*` 工具时会自动把当前 Codex 会话登记进 `hostSessionIds`，
   watcher 下一轮按 id 捕获。Codex 没有 DSH 那种进程内 hook，所以不承诺实时，只保证工具调用 / 60s 周期内入账。
   v1.4.4 再补两家：Claude Code 走 `~/.claude/projects` 的 JSONL 转录（`--claude <file>`），Antigravity 走
-  `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库（`--agy <file>`）——Antigravity 为**实验性支持**
-  （见 §24.2 的四事实）；各端配置与实测状态见 §24。
+  `~/.gemini/antigravity-cli/conversations` 的 SQLite 会话库（`--agy <file>`）——Antigravity 已在 agy 1.5.25
+  端到端实测（范围与已知局限见 §24.2）；各端配置与实测状态见 §24。
   Claude Code 一侧（B8/B9）另有四条行为，见 §24 的 Claude 小节；其中「宿主会压缩 / 改写转录」由段锚
   `generation` / `fromUuid` / `toUuid` 防御，失效旧段不计覆盖区间、不拦重叠，账本里可能出现内容重复的段；
   B10 起失效旧段在下次捕获时打墓碑（reason `transcript-rewritten`），简报 / 段列表 / index 不再把被撤回的
@@ -975,14 +979,14 @@ memo audit anchor --git      # 额外 git add/commit 两个本地文件（永不
 机读事实源是 [`versions/v1.4/configs/clients.json`](../versions/v1.4/configs/clients.json)（本表与其一致；
 `verified` 只标本机实测过的条目；`verifiedLevel` 是核实等级闭集：`registered`=本机已注册并连通 /
 `manual`=手工命令在本机实测过 / `help-only`=只核对过命令行帮助 / `docs`=按公开文档整理，未实测）。
-会话捕获口径：**DSH / Codex / Claude Code 三家已实测；Antigravity 为实验性支持**（见下表 agy 行）。
+会话捕获口径：**四家均已本机实测**（Antigravity 的实测范围是 agy 1.5.25 的 print 模式，见下表 agy 行与 §24.2）。
 
 | 客户端 | 配置方式 | 会话捕获 | 实测状态 |
 |---|---|---|---|
 | DSH | `cordis.patch.yml`（`configs/dsh-cordis.patch.yml`，经入口脚本） | ✅ | ✅ 实测（registered） |
 | Codex CLI | `~/.codex/config.toml`（`configs/codex-config.toml`，经入口脚本） | ✅ | 手工命令实测过（manual）；**本机当前未注册**（`codex mcp list` 里没有 memo） |
 | Claude Code | `claude mcp add`（`configs/claude-mcp.sh`，经入口脚本） | ✅ | ✅ 实测（registered）；注册脚本带桩实跑通过（三种模式） |
-| Antigravity CLI（agy / Gemini） | `agy mcp add`（`configs/agy-mcp.sh`，经入口脚本） | ⚠️ 实验性 | help-only：命令形态经 `agy mcp add --help` 核对（1.5.23）并已带桩实跑；本机尚未实际注册。会话捕获为**实验性**——见下方「Antigravity 的行为与已知局限」 |
+| Antigravity CLI（agy / Gemini） | `agy mcp add`（`configs/agy-mcp.sh`，经入口脚本） | ✅ | 实测（registered）：agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用、挂车捕获、收官捕获全部走通；测完已注销（本机当前未注册）。范围与已知局限见 §24.2 |
 | Gemini CLI | `~/.gemini/settings.json`（`configs/gemini-settings.snippet.json`） | — | 按公开文档整理，未实测（docs） |
 | Qwen Code | `~/.qwen/settings.json`（同上 snippet） | — | 按公开文档整理，未实测（docs） |
 | OpenCode | `opencode.json`（`configs/opencode.snippet.json`） | — | 按公开文档整理，未实测（docs） |
@@ -1018,9 +1022,9 @@ bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy 
 见 §22.1）。DSH（`~/.dsh/sessions`）、Codex CLI（`~/.codex/sessions`）、Claude Code（`~/.claude/projects`；
 根目录可被 `CLAUDE_CONFIG_DIR` 改写）
 三家已实测；Antigravity（`~/.gemini/antigravity-cli/conversations`，及其元数据库
-`~/.gemini/antigravity-cli/conversation_summaries.db`，只读打开）为**实验性支持**——格式逆向自单机
-agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；格式变化会
-显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，新版本下的格式尚未验证。
+`~/.gemini/antigravity-cli/conversation_summaries.db`，只读打开）已在 **agy 1.5.25（macOS，print 模式）
+端到端实测**：MCP 接入、按 `_meta` 会话 id 的挂车捕获、收官捕获都走通；格式变化会显式报错
+（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默。未覆盖的范围（交互式 TUI 长会话等）见 §24.2。
 捕获只读这些位置的转录，段只存路径与锚点，不复制正文。`capture:false` 的端只接 MCP 工具面
 （写事实 / 检索 / 简报照常可用），会话过程不自动入账——这是如实标注，不是缺陷。
 官方三步验证（写 → 新进程召回 → 作答）仍跑 `bash versions/v1.4/configs/verify-three-clients.sh`。
@@ -1052,15 +1056,31 @@ agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVE
   （B10 修正：不再挂转录事件自带的 seq——`turn/start` 这类非消息事件也占号，会让同一段展开出
   错位的两三行），与捕获同一个口径。
 
-### 24.2 Antigravity 的行为与已知局限（实验性）
+### 24.2 Antigravity 的行为与已知局限（agy 1.5.25 实测）
 
-先声明口径：**DSH / Codex / Claude Code 三家已实测；Antigravity 为实验性支持**。四个事实——格式逆向自
-单机 agy 1.5.23、样本有限；自动登记依赖的环境变量 `ANTIGRAVITY_CONVERSATION_ID` 没有端到端实测；
-格式变化会显式报错（`E_AGY_FORMAT_UNSUPPORTED`）而不是静默；本机 agy 已自动升级到 1.5.25，
-新版本下的格式尚未验证。在此之下，读取器（B9）的行为是：
+先声明口径：**四家均已本机实测**。Antigravity 的实测范围是 **agy 1.5.25（macOS，print 模式）**：
+真实注册并连通（`initialize` / `tools/list` / `tools/call`），agent 在会话里调 `memory_write` 后挂车捕获
+自动落段（实测一次 7 段、约 50 ms），`memory_session_close` 的收官捕获照常工作。格式最初逆向自单机
+agy 1.5.23（样本有限），1.5.25 写入的会话库经实测可读；格式变化会显式报错（`E_AGY_FORMAT_UNSUPPORTED`）
+而不是静默。**未覆盖的范围**：只测了 print 模式（`agy --print`，每次调用一个短命进程）——交互式 TUI
+长会话、1.5.23 之外新增的步类型未实测；60 s 周期扫描在短命的 print 进程里观察不到（挂车捕获与收官
+捕获已覆盖）。在此之下，读取器与宿主判定的行为是：
 
 - turn 的序号 = 步骤在库里的主键 + 1（可能有洞，不像其它三家连续）；段区间与覆盖判定都按这个序号口径。
 - 按工作区 URI 匹配 cwd 时，宿主把 `#` 编成 `%23`，读取器按同样方式补编后再比。
+- **会话 id 随每次工具调用的 `_meta` 下发，不在环境变量里（B14 实测）**：agy 1.5.25 不给 MCP server 传
+  任何 `ANTIGRAVITY_*` / `AGY_*` / `GEMINI_*` 环境变量，而是每次 `tools/call` 都带
+  `_meta["antigravity.google/conversation_id"]`。挂车捕获把它当精确会话 id（等同 DSH / Claude Code 的
+  env 会话 id）；`ANTIGRAVITY_CONVERSATION_ID` 仅在用户手工设置时生效。
+- **宿主进程名是 `agy`**：祖先链判定（§22.1）在 agy 启动的 server 里认得出它。
+- **cwd 兜底对符号链接两种形态等价（B14 修正）**：agy 记的工作区是启动时的 `$PWD` 形态，server 进程的
+  `process.cwd()` 是内核规范形态——macOS 上从 `/tmp/…` 启动时两者是 `/tmp/x` 与 `/private/tmp/x`，
+  此前只按字面比对，cwd 兜底永远找不到会话；现在两边各取 realpath 再比。
+- **会话库是 WAL 模式，新鲜度与增长量按「主库 + `-wal`」计（B14 修正）**：宿主运行期间新步只提交到
+  `<uuid>.db-wal`，主库文件到进程退出（或 WAL 超过自动 checkpoint 阈值）才变——此前只看主库，
+  进行中的会话会被判成陈旧。已知局限：超长会话里 WAL 被 checkpoint 后原地复用（文件大小停在高水位），
+  期间按字节数计的增长量不再增长，自动捕获会推迟到 WAL 再次超过高水位（内容不丢，收官捕获与手工
+  捕获照常）。
 - 会话 id 必须是 uuid 形态（`<uuid>.db` 直查；非 uuid 一律拒绝，防越出根目录）。
 - 只认两种承载正文的步：用户输入步（step_type=14）与模型回复步（15）。宿主还有多种承载用户或模型文本的步
   （错误消息、反馈、提问回答、通知等）未覆盖，计入 `skippedSteps`（按 step_type 计数，不猜其内部布局）。
