@@ -3,6 +3,7 @@
 // 禁止再各自 readFileSync config/policy.json。
 
 import { readFileSync } from 'node:fs';
+import { coded } from '../core/errors.js';
 
 /** 深合并：plain object 递归合并，数组与标量整体覆盖（overrides 优先）。 */
 function deepMerge(base, overrides) {
@@ -34,9 +35,7 @@ function deepFreeze(obj) {
 function validateKinds(policy) {
   const kinds = policy?.kinds;
   if (!kinds || typeof kinds !== 'object' || Array.isArray(kinds) || Object.keys(kinds).length === 0) {
-    const err = new Error('policy: kinds must be a non-empty object');
-    err.code = 'E_POLICY';
-    throw err;
+    throw coded('E_POLICY', 'policy: kinds must be a non-empty object');
   }
   // 颜色必须是 #rrggbb（六位十六进制），canvas 与 CSS 都能直接吃这个形状
   const colorRe = /^#[0-9a-fA-F]{6}$/;
@@ -47,9 +46,7 @@ function validateKinds(policy) {
       || !Number.isFinite(meta.halfLifeMs) || meta.halfLifeMs <= 0
       || !Number.isFinite(meta.weight) || meta.weight <= 0
       || !colorRe.test(String(meta.color))) {
-      const err = new Error(`policy: kinds.${kind} must be {halfLifeMs>0, weight>0, color:#rrggbb}, got ${JSON.stringify(meta)}`);
-      err.code = 'E_POLICY';
-      throw err;
+      throw coded('E_POLICY', `policy: kinds.${kind} must be {halfLifeMs>0, weight>0, color:#rrggbb}, got ${JSON.stringify(meta)}`);
     }
   }
 }
@@ -66,8 +63,7 @@ export function loadPolicy(overrides) {
     const url = new URL('../../config/policy.json', import.meta.url);
     base = JSON.parse(readFileSync(url, 'utf8'));
   } catch (cause) {
-    const err = new Error(`policy: cannot load config/policy.json (${cause.message})`);
-    err.code = 'E_POLICY';
+    const err = coded('E_POLICY', `policy: cannot load config/policy.json (${cause.message})`);
     err.cause = cause;
     throw err;
   }

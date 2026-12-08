@@ -2,6 +2,7 @@
 // 禁止列表下标、禁止自增整数（docs/02 §2 不变式 1）。
 
 import { randomBytes } from 'node:crypto';
+import { invalid } from './errors.js';
 
 const ENCODING = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford base32（无 I L O U）
 const ID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -10,26 +11,24 @@ const RAND_LEN = 16;
 const MAX_TIME = 32n ** BigInt(TIME_LEN); // 32^10
 const MAX_RAND = 32n ** BigInt(RAND_LEN); // 32^16
 
-function encodeTime(ms) {
-  let t = BigInt(ms);
-  if (t < 0n) t = 0n;
-  if (t >= MAX_TIME) t = MAX_TIME - 1n;
+function encodeFixed(value, len) {
   let out = '';
-  for (let i = TIME_LEN - 1; i >= 0; i--) {
-    out = ENCODING[Number(t % 32n)] + out;
-    t /= 32n;
+  for (let i = 0; i < len; i++) {
+    out = ENCODING[Number(value % 32n)] + out;
+    value /= 32n;
   }
   return out;
 }
 
+function encodeTime(ms) {
+  let t = BigInt(ms);
+  if (t < 0n) t = 0n;
+  if (t >= MAX_TIME) t = MAX_TIME - 1n;
+  return encodeFixed(t, TIME_LEN);
+}
+
 function encodeRand(big) {
-  let v = big % MAX_RAND;
-  let out = '';
-  for (let i = 0; i < RAND_LEN; i++) {
-    out = ENCODING[Number(v % 32n)] + out;
-    v /= 32n;
-  }
-  return out;
+  return encodeFixed(big % MAX_RAND, RAND_LEN);
 }
 
 function randomRand() {
@@ -50,9 +49,7 @@ let _lastRand = -1n;
  */
 export function newId(nowMs = Date.now()) {
   if (!Number.isFinite(nowMs)) {
-    const err = new Error(`newId: nowMs must be finite, got ${nowMs}`);
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid(`newId: nowMs must be finite, got ${nowMs}`);
   }
   let ms = Math.floor(nowMs);
   let rand;

@@ -4,6 +4,8 @@
 //   src/hygiene/conflict.js（charBigrams/signatureSimilarity/containment）。
 // hash.js / suspicious.js / conflict.js 只做 re-export，不再留第二份实现。
 
+import { invalid } from './errors.js';
+
 // ─── 归一化（内容哈希口径，源自 core/hash.js）──────────────────────────
 
 /** 全角（U+FF01–U+FF5E）→ 半角，全角空格 U+3000 → 空格 */
@@ -19,9 +21,7 @@ function toHalfWidth(s) {
  */
 export function normalizeText(s) {
   if (typeof s !== 'string') {
-    const err = new Error(`normalizeText: expect string, got ${typeof s}`);
-    err.code = 'E_INVALID_RECORD';
-    throw err;
+    throw invalid(`normalizeText: expect string, got ${typeof s}`);
   }
   return toHalfWidth(s)
     .toLowerCase()

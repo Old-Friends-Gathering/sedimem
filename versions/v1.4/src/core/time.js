@@ -2,6 +2,8 @@
 // parseComparable 原样搬自 src/hygiene/conflict.js（conflict.js 改为 re-export）；
 // parseAsOf / nowIso / isExpired / DAY_MS 收敛 src/api/* 里手写的 Date.parse 调用。
 
+import { invalidArg } from './errors.js';
+
 /**
  * 把字符串值解析为可比较量（原样搬自 hygiene/conflict.js）。
  * 支持：纯数字（含负数/小数）；ISO 日期时间；m/d、m/d/yyyy、yyyy/m/d 日期。
@@ -66,9 +68,7 @@ export function parseComparable(value) {
 export function parseAsOf(value, label = 'asOf') {
   const ms = typeof value === 'string' ? Date.parse(value) : NaN;
   if (typeof value !== 'string' || Number.isNaN(ms)) {
-    const err = new Error(`${label} must be an ISO-8601 string, got ${JSON.stringify(value)}`);
-    err.code = 'E_INVALID_ARG';
-    throw err;
+    throw invalidArg(`${label} must be an ISO-8601 string, got ${JSON.stringify(value)}`);
   }
   return ms; // 归一化到 UTC（支持 +08:00 等偏移量）
 }

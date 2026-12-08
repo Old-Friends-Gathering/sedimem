@@ -11,6 +11,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { invalidArg } from './errors.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
 
 /**
@@ -51,9 +52,7 @@ export function readScopeOverride(memoHome, key = 'default') {
 /** 写持久化覆盖（原子性够用：单进程、单文件、内容极小）。 */
 export function writeScopeOverride(memoHome, scope, key = 'default') {
   if (!SCOPE_PATTERN.test(scope)) {
-    const e = new Error(`非法 scope: ${scope}`);
-    e.code = 'E_INVALID_ARG';
-    throw e;
+    throw invalidArg(`非法 scope: ${scope}`);
   }
   const file = scopeFilePath(memoHome, key);
   // B4：覆盖文件是「配置」，只该 owner 可读；目录同样收紧（新建时生效）。
@@ -85,23 +84,17 @@ export function initScopeState({ memoHome, cwd = process.cwd(), env = process.en
 export function resolveUseTarget({ scope, path: p, resolveScope }) {
   if (scope != null) {
     if (!SCOPE_PATTERN.test(scope)) {
-      const e = new Error(
+      throw invalidArg(
         `scope 需形如 repo:名字 / dir:名字 / session:<id>（小写字母数字 . _ -，≤64），收到: ${scope}`,
       );
-      e.code = 'E_INVALID_ARG';
-      throw e;
     }
     return scope;
   }
   if (p != null) {
     if (!path.isAbsolute(p)) {
-      const e = new Error(`path 需为绝对路径，收到: ${p}`);
-      e.code = 'E_INVALID_ARG';
-      throw e;
+      throw invalidArg(`path 需为绝对路径，收到: ${p}`);
     }
     return resolveScope({ cwd: p, env: {} }).scope;
   }
-  const e = new Error('use 需要 path（项目根目录）或 scope 之一');
-  e.code = 'E_INVALID_ARG';
-  throw e;
+  throw invalidArg('use 需要 path（项目根目录）或 scope 之一');
 }
