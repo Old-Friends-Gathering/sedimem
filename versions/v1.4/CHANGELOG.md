@@ -9,8 +9,9 @@
 
 - **修 ①：`/api/graph` 的 disputed-with 边从未出现**（`src/web/api/read.js`）。`apiGraph` 里
   `service.get(r.id)` 是 async 却没 `await`，存进 `fullById` 的全是 Promise（恒真值），后面的
-  `full?.predicate ?? r.predicate`、`full?.supersedes` 恒走回退分支；第 4 类「disputed-with」边依赖
-  `full.status === 'disputed'`（Promise 上恒 undefined）——从未出现。修正：逐条 `await`（get 是内存读）+
+  `full?.predicate ?? r.predicate` 恒走回退分支；第 4 类「disputed-with」边依赖
+  `full.status === 'disputed'`（Promise 上恒 undefined）——从未出现。（另一处消费点 `fullById.get(n.id)`
+  因节点 id 带 `AGG:` 前缀本来就取不到，supersedes 边一直来自事件流那一路——既有问题，本次没动。）修正：逐条 `await`（get 是内存读）+
   单条 `try/catch`，单条读失败（库已关等）等同「取不到」走回退分支，不拖垮整个图谱请求。
   数据形态排查结论（如实记录）：这条边只在「subject 传字面 `'text'` + 真实 predicate」的形态下可达——
   写入口径里它不是 unstructured（`isUnstructured` 要求 subject 与 predicate 归一化后都是 `'text'`），
@@ -24,6 +25,10 @@
   缓存首次调用就写入 Promise（并发首次调用仍只建一个 service，调用方照旧 `await`）；`closeAllServices`
   逐个等缓存项解析成 service 再 `close()`，单个失败不拖累其它；建服务失败（import/构造抛错）从缓存摘掉
   失败的 Promise 再抛——失败后下一次 `getService` 会重试（此前同 scope 永远复抛）。
+  补上之后暴露出退出编排的第二层问题（独立审核实测 SIGTERM / SIGINT 100% 丢 hits）：信号一路的
+  `rl.close()` 会同步触发 readline 的 `'close'` 回调，两路退出各进一次收尾，后进来的看到已被清空的缓存
+  立刻 `process.exit(0)`，把前一次还在写的 flush 截断（stdin EOF 一路不受影响）→ `drainAndExit`
+  改成单飞，两路只走同一次收尾。新增 3 条真实进程用例钉住 EOF / SIGTERM / SIGINT 三路退出前的落盘。
 - **CodeQL 清理**（v1.4.4 合并后 main 的全量分析新报）：删未用 import/变量（`session-agy-capture.test.js`
   的 `unlinkSync`、`session-harnesses.test.js` 的 `exeOf`、`session-capture.test.js` 的 `seqd2`、
   `mcp-session-brief.test.js` 的 `auto` 与 `utimesSync`、`ledger.test.js` 的 `segId`、`src/mcp/server.js`

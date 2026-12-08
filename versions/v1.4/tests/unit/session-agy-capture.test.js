@@ -788,6 +788,7 @@ test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较�
   // 对同一路径再 writeFileSync 会构成先检查后写；对副本 file2 的新建 -wal 没有这个竞争）
   const file2 = path.join(dir, `${SID}-copy.db`);
   cpSync(file, file2);
+  utimesSync(file2, past, past); // 副本的 mtime 也拨到一小时前（checkpoint 已把原件刷成「现在」）
   writeFileSync(`${file2}-wal`, Buffer.alloc(0));
   const p0 = probeAgyConversation({ file: file2 });
   assert.equal(p0.size, 500, '空 WAL 不计 size');

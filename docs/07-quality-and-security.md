@@ -23,7 +23,7 @@ cd "$(cat versions/CURRENT)" && node eval/run.js   # 行为（I1–I56）
 
 | 项 | 指标 | 阈值 | 失败含义 |
 |---|---|---|---|
-| `test (22)` / `test (24)` | `node --test 'tests/**/*.test.js'` | **0 失败**（2026-12-08 实测 1060 用例） | 行为回归，或测试自身有竞态（历史上 I8 就因此偶发红，已修根因） |
+| `test (22)` / `test (24)` | `node --test 'tests/**/*.test.js'` | **0 失败**（2026-12-08 实测 1063 用例） | 行为回归，或测试自身有竞态（历史上 I8 就因此偶发红，已修根因） |
 | `eval (I1–I56)` | `eval/run.js` 退出码 | **全 PASS**（最近一次见 `eval/results/LATEST.json`） | 注入式行为契约破了：重复/冲突/过时/删除/投毒/配额/改写/并发/时区/遮蔽/裁决回路/中文改写等 56 条 |
 | `windows-smoke` | `node tools/windows-smoke.mjs`（`windows-latest`） | **全部 PASS** | Windows 真相层文件名 / 分库枚举 / `compact` / `nightly` 之一回归（见 §一.1） |
 | 关键指标 | `dupRatio` / `conflictRate` | `dupRatio = 0`；`conflictRate` 只允许由**真冲突用例**产生 | 冗余或冲突治理失效 |
@@ -157,7 +157,7 @@ Pages 构建是异步的（实测 2–5 分钟），脚本默认重试 20×15s�
 
 | 门禁 | 结果 |
 |---|---|
-| 单元 + 注入式 | **1060 tests**（1059 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-08 本地分支实跑，中性祖先链与本会话真实链两种环境同数）（`node --test 'tests/**/*.test.js'`） |
+| 单元 + 注入式 | **1063 tests**（1062 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-08 本地分支实跑，中性祖先链与本会话真实链两种环境同数）（`node --test 'tests/**/*.test.js'`） |
 | 评测 | **eval I1–I56 全 PASS**（`node eval/run.js`；2026-12-08 本地分支实跑 56 / 56；归档值 `eval/results/LATEST.json`（2026-11-18T15:33:59Z，56/56 通过）） |
 | 质量 | **15/15**（Q2：源码总量 21997/22000 行——上限未动，v1.4.5 缺陷修正净增 10 行；其余 Q1–Q16 达标） |
 | 安全 | 9/9（含 S9：src/web 无写接口、只绑回环） |

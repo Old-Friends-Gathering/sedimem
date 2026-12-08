@@ -228,24 +228,27 @@ async function main() {
       });
   });
 
-  // 排空在途请求后统一退出；SIGINT/SIGTERM 先关 readline，stdin EOF（客户端断开）不重复关。
-  const drainAndExit = async (stopIdle) => {
+  // 排空在途请求后统一退出。单飞：信号一路的 rl.close() 会同步触发下面的 'close'，两路退出只能走同一次
+  // 收尾——否则后进来的看到已被 closeAllServices 清空的缓存会立刻 process.exit(0)，把前一次还在写的
+  // flush 截断（stdin EOF 一路不受影响；实测 SIGTERM / SIGINT 100% 丢 hits，#292 审核）。
+  let exiting;
+  const drainAndExit = () => (exiting ??= (async () => {
+    idleDeriver.stop();
     while (inFlight > 0) await new Promise((r) => setTimeout(r, 10));
     try {
-      if (stopIdle) idleDeriver.stop();
       autoWatcher.stop();
       await closeAllServices();
     } finally {
       process.exit(0);
     }
-  };
-  const shutdown = async () => {
+  })());
+  const shutdown = () => {
     rl.close();
-    await drainAndExit(true);
+    return drainAndExit();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-  rl.on('close', () => drainAndExit(false));
+  rl.on('close', drainAndExit);
 }
 
 main().catch((err) => {
