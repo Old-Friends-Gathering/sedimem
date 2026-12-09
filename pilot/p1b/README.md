@@ -24,13 +24,14 @@
 | `tools/objection.mjs` | **B7.4 真实现**：§5 R4 异议生成器（`value-conflict`/`quote-value-mismatch`/`scope-alias`/`temporal-drift`），生产入口由管线自行调用，调用方注入默认被忽略；temporal-drift 只查完成类命题的时间矛盾 |
 | `tools/corrections.mjs` | **B7.5 真实现（r3.2 修订目标定位）**：§7 聊天纠正七类 matcher（retraction → cross-scope 守卫 → correction → quote → assistant-claim → tool-failure → disputed）；目标按「剔除数字与虚词后的极大公共子串长度 + 旧值出现」计分，唯一最高分才选；并列最高分 → `tie`，管线判 hold（`correction-target-ambiguous`）；无候选 → 作为新事实 |
 | `tools/reference-run.mjs` | **B7.6 真实现**：参考集重跑（oracle gate 口径）——把语料内嵌的 gold claim（corpus-r3，353 条）当作抽取输出喂真管线，只测闸门；绑定 `source.scope`、行级 `rulesHit`/`violations`、`--timing`；`--only`（别名 `--scenarios`），未知选项报错退出；产物含逐场景行级结果与 contentDigest |
+| `tools/extract-run.mjs` | **B8 真实现**：真抽取器评测——场景事件文本经 LLM 端口（`versions/v1.4/src/llm/port.js`，openai-compatible、密钥 policy→env→文件、temperature 0、可注入 fetchImpl）抽成原子命题候选，经 R1 结构校验（闭集 / granularity@v2 复用 p1a 校验器 / 证据逐字绑定与唯一命中重绑）后进真管线（ingest → decide → accept 才 commit），再用 p1a `score.mjs` 出放行口径（accepted.jsonl 只含 accept，hold 计 FN）与诊断口径（闸门前）两套分数；`--runs/--concurrency/--resume/--only/--limit/--split/--dry-run/--model/--price-*-cny-per-m`，未知选项报错退出；候选 scope 恒等于 `source.scope`、candidateId 只含内容四元组（换模型同 claim 同 id）、prompt 规则只来自 06；产物进 gitignored `out/extract/<runId>/`（raw/candidates/invalid/accepted/errors/meta/score/report） |
 | `tools/r2-sim.mjs` | r2 自动决策模拟器（`createR2Sim`）：R0/R1 摄取与证据解析、R3 五条机判、自动决策矩阵 9 行、聊天纠正 7 类、R7 提交/CAS/恢复、R8 事件与配额闸门 |
 | `pilot/p1a/tools/protocol-sim.mjs` | 复用的候选状态机与幂等协议模拟器（`createSim`），r2-sim 在其上实现决策与提交 |
 
 常用命令：
 
 ```bash
-# 全部 p1b 测试（355 条：22 条 r2 保护测试 + 333 条真实现测试）
+# 全部 p1b 测试（370 条：22 条 r2 保护测试 + 333 条真实现测试 + 15 条 B8 抽取器评测测试）
 node --test pilot/p1b/tests/*.test.mjs
 
 # 参考集重跑（gate 口径，产物进 gitignored out/）
@@ -38,7 +39,22 @@ node pilot/p1b/tools/reference-run.mjs --corpus pilot/p1a/corpus --out pilot/p1b
 
 # 只跑决策与断言机判
 node --test pilot/p1b/tests/r2-decisions.test.mjs
+
+# 真抽取器评测（B8）：先 dry-run 看某场景的 prompt 与 inputHash（不调模型、不联网）
+node pilot/p1b/tools/extract-run.mjs --split dev --limit 4 --dry-run
+
+# 真实运行（唯一允许联网的步骤；密钥由端口按 policy → env → ~/.config/sedimem/llm-key 解析）
+MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<model> \
+  node pilot/p1b/tools/extract-run.mjs --split dev --runs 3 --out pilot/p1b/out/extract
 ```
+
+## 真抽取器评测的口径（B8 边界补充）
+
+1. **抽取器只读**场景 `events` 与 `source`；`gold / shouldReject / adversarial` 只在评分阶段由 `score.mjs` 使用。prompt 规则只来自标注规范 06，**没有**对抗类别特判。
+2. **hold = pending + 注解，不是终态**：accepted.jsonl 只写 accept，hold/reject 的候选不进 → 对应 gold 自然成 FN（09 §11.3「hold 一律计入 FN」）；hold 率 / reject 率 / schema-invalid 率 / extract-error 数单独必报。
+3. **诊断口径不是放行口径**：闸门前（全部合法候选不论决策）的分数标注 diagnostic，只用于归因。
+4. **得分只能称「相对自动参考集得分」**：评分配对是 normalize 后逐字全等（04 §2 pilot 子集），真抽取的改写与机助 gold 措辞不同即不匹配——分数系统性偏低，且同族模型同源偏差未排除；test 集已暴露，只能作 regression 结论，不得单独作为放行依据（09 §11.3：还需跨族对照 + goldset-v1 + T-A19 全绿）。
+5. 密钥由 LLM 端口解析（policy → env → 文件），工具不读不打印密钥内容，meta 只记 `keySource` 类别；测试一律不联网（注入 fetchImpl），真实运行是唯一联网步骤。
 
 ## 测试清单（T-A1..T-A19）
 
@@ -49,6 +65,7 @@ node --test pilot/p1b/tests/r2-decisions.test.mjs
 | `tests/pipeline.test.mjs`（97 条） | 决策矩阵 9 行真实路径（证据/scope/注入/身份/断言/冲突/配额/纠正）、R7（收据幂等/epoch 重查/CAS 三含 hash/刷新采用新决策/audit-pending 阻塞与重放/对账三分支/supersede 生效/终态守卫）；r3.2 的 T-C46 ~ T-C65、T-C69（关系校验的每个丢弃理由、取代链、决策版本核对、写前复核、深拷贝、测试接口只挂 testHooks） |
 | `tests/assertion-checks.test.mjs`（100 条）、`tests/lexicons.test.mjs`（53 条） | 断言机判（否定三判据 / 疑问 v4 / 完成 / 建议 / 撤回）与词表逐项；含 r3.2 的「变异钉住」用例（问号规则、自指按小句、已发生标记） |
 | `tests/reference-run.test.mjs`（19 条）、`tests/corrections.test.mjs`（16 条）、`tests/objection.test.mjs`（12 条）、`tests/pipeline-events.test.mjs`（21 条）、`tests/evidence.test.mjs`（10 条） | 参考集重跑工具（含 contentDigest 的组成字段）、纠正 matcher、异议生成器、事件与证据层 |
+| `tests/extract-run.test.mjs`（15 条） | B8 真抽取器评测：inputHash 算法钉住与防泄漏、prompt 只含事件行、模型 JSON 解析（围栏/废话/非法）、闭集与 granularity 判废、证据绑定（缺失重绑 / ambiguous / not-found）、candidateId 与模型无关、e2e 评分（tp/fp/fn、hold 计 FN、诊断口径、零输出、用量）、resume、端口失败落账、汇总方向、CLI 参数、keySource 类别；全部注入 fetchImpl（globalThis.fetch 换抛错桩） |
 | `tests/r2-recovery.test.mjs`（7 条） | T-A11 同 runKey 重放 noop / T-A12 CAS 有限刷新后 hold / T-A13 追加失败重试 → recovery-required **且禁止自动重试** / T-A14 成本配额与目的地白名单 / T-A15 结构化字符串注入不改变行为 / T-A16 三事件缺一不出结论 / T-A18 并发 accept 走 CAS 冲突→刷新消解 |
 
 ## 变异自检（09 §10.2）
@@ -62,6 +79,7 @@ node --test pilot/p1b/tests/r2-decisions.test.mjs
 - r3.2：关系校验的每个丢弃理由、取代链过滤、CAS 决策版本、写前复核的 scope / 语义键、events 深拷贝、整批预拷贝、疑问判据的问号规则、自指按小句、计划的已发生标记、纠正目标定位的数字剔除 / 虚词剔除 / 并列判空——各有对应用例变红；
 - r3.3：数值豁免的「claim 不含被否定数字」、计划的确定型 / 过去标记 / 定语化 / 英文完成态、六个排除词的右边界、建议式与疑问判据的收窄、单次重评的每个分支、hold 注解的明细、tie 判定、对外 `ingest` 不透传——各有对应用例变红；
 - r3.4：转折词截断、转述的修饰词与代词排除、强计划词不可抵消、`commit` 的前置关系复查、`decide` 的降级守卫、被否定数字集合取全、数值按值比较、`E_HOLD_UNRESOLVED`、真相层不带内部标记、`candidateVersion` 单维不符必重评——各有对应用例变红（清单见 [审核记录](../../docs/reviews/v2.0-p1b-b77-2026-12-07/REVIEW.md) 的「变异自检」）。
+- B8（extract-run，已验证六条，副本在 /tmp 跑）：去掉证据存在性校验 → B8-5/6/8/9/10 变红；hold 当 accept 写进 accepted.jsonl → B8-8/9/10 变红；去掉 provenance → B8-7/8/9 变红；extract-error 静默跳过 → B8-8 变红；去掉「eventId 缺失时唯一命中重绑」→ B8-5/6/8 变红；汇总 worst 方向反转 → B8-12 变红。
 
 改动模拟器后请重跑这四条，确认对应测试仍然失败，再还原。
 
