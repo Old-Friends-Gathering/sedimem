@@ -228,9 +228,8 @@ async function main() {
       });
   });
 
-  // 排空在途请求后统一退出。单飞：信号一路的 rl.close() 会同步触发下面的 'close'，两路退出只能走同一次
-  // 收尾——否则后进来的看到已被 closeAllServices 清空的缓存会立刻 process.exit(0)，把前一次还在写的
-  // flush 截断（stdin EOF 一路不受影响；实测 SIGTERM / SIGINT 100% 丢 hits，#292 审核）。
+  // 排空在途请求后统一退出。单飞：信号一路的 rl.close() 会同步触发下面的 'close'，两路退出只能走同一次收尾
+  // ——否则后进来的看到已被清空的缓存会立刻 process.exit(0)，截断前一次还在写的 flush（实测 SIGTERM 必丢 hits）。
   let exiting;
   const drainAndExit = () => (exiting ??= (async () => {
     idleDeriver.stop();

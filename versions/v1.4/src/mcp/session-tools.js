@@ -64,7 +64,7 @@ export async function closeAllServices() {
     try {
       const svc = await p;
       await svc.close();
-    } catch { /* 单个 close 失败不拖累其它 */ }
+    } catch (e) { process.stderr.write(`[memo-mcp] service.close 失败（${e?.code ?? e?.message ?? e}）：hits / 索引可能未落盘\n`); } // 单个失败不拖累其它
   }));
 }
 

@@ -148,8 +148,9 @@ export async function close(svc) {
     if (!svc._closed) {
       // 对抗审核 S-1：短命 CLI 进程退出时，索引里排队的向量任务会被丢掉
       // （hybrid 索引的 flush 是「等待在途任务」，不是 flush 到磁盘——向量是先落盘再入内存的）。
-      if (typeof svc.index?.flush === 'function') await svc.index.flush();
+      // 先落 hits（本地、毫秒级）再等向量链（每条记录一次 HTTP，可能很慢或挂起）：客户端等不及杀进程时至少 hits 不丢。
       await svc.flushHits();
+      if (typeof svc.index?.flush === 'function') await svc.index.flush();
     }
   } finally {
     svc._closed = true;

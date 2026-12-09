@@ -71,7 +71,9 @@ async function writeSearchThenEnd(endMode) {
     assert.notEqual(s.result?.isError, true, `search 失败：${s.result?.content?.[0]?.text}`);
     if (endMode === 'eof') child.stdin.end();
     else child.kill(endMode);
-    const ex = await Promise.race([exited, new Promise((r) => setTimeout(() => r({ timeout: true }), 10_000))]);
+    let timer;
+    const ex = await Promise.race([exited, new Promise((r) => { timer = setTimeout(() => r({ timeout: true }), 10_000); })]);
+    clearTimeout(timer);
     if (ex.timeout) { child.kill('SIGKILL'); await exited; }
     return { ex, ...diskHits(memoHome) };
   } finally {
@@ -81,7 +83,9 @@ async function writeSearchThenEnd(endMode) {
 }
 
 for (const mode of ['eof', 'SIGTERM', 'SIGINT']) {
-  test(`MCP server 经 ${mode === 'eof' ? 'stdin EOF' : mode} 退出前把检索累计的 hits 落盘（#292）`, async () => {
+  test(`MCP server 经 ${mode === 'eof' ? 'stdin EOF' : mode} 退出前把检索累计的 hits 落盘（#292）`,
+    // Windows 上 kill(SIGTERM / SIGINT) 不经信号处理器直接终止进程，只有 EOF 一路可测
+    { skip: process.platform === 'win32' && mode !== 'eof' }, async () => {
     const r = await writeSearchThenEnd(mode);
     assert.equal(r.ex.timeout, undefined, '进程应在 10 秒内退出（收尾不得卡死）');
     assert.equal(r.ex.code, 0, `退出码应为 0，实际 ${JSON.stringify(r.ex)}`);

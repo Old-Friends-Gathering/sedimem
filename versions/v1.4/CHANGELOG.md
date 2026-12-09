@@ -29,6 +29,11 @@
   `rl.close()` 会同步触发 readline 的 `'close'` 回调，两路退出各进一次收尾，后进来的看到已被清空的缓存
   立刻 `process.exit(0)`，把前一次还在写的 flush 截断（stdin EOF 一路不受影响）→ `drainAndExit`
   改成单飞，两路只走同一次收尾。新增 3 条真实进程用例钉住 EOF / SIGTERM / SIGINT 三路退出前的落盘。
+  顺带两处收尾（复核建议）：`service.close()` 改成先落 hits、再等向量链（配置了 http embedder 时链上每条记录
+  一次 HTTP，可能很慢或挂起；客户端等不及杀进程时至少 hits 不丢）；`closeAllServices` 里单个 close 失败
+  打一行 stderr（此前静默，锁超时或写盘失败时 hits 丢而无人知）。**已知未做**（都不是这次引入）：
+  退出时数据锁被别的进程占着最多等 15 秒（`withLock` 超时）后放弃落盘；SIGHUP 未接收尾；退出不等
+  在途的 watcher / 派生 tick。
 - **CodeQL 清理**（v1.4.4 合并后 main 的全量分析新报）：删未用 import/变量（`session-agy-capture.test.js`
   的 `unlinkSync`、`session-harnesses.test.js` 的 `exeOf`、`session-capture.test.js` 的 `seqd2`、
   `mcp-session-brief.test.js` 的 `auto` 与 `utimesSync`、`ledger.test.js` 的 `segId`、`src/mcp/server.js`
