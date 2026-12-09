@@ -5,6 +5,7 @@
 
 | 计划 | 对应需求 | 状态 | 覆盖版本 |
 |---|---|---|---|
+| [`v1.4.6-exit-graph-hygiene.md`](v1.4.6-exit-graph-hygiene.md) | issue [#295](https://github.com/Old-Friends-Gathering/sedimem/issues/295)：MCP server SIGHUP 不走收尾 + `/api/graph` 的 supersedes「记录自身字段」来源恒取不到 + 三条日历依赖用例修正 + CodeQL 旧告警 dismiss + 净减 17 行去重腾 Q2 余量 | 已合并（PR #297） | v1.4.6 |
 | [`v1.4.5-close-flush-graph-await.md`](v1.4.5-close-flush-graph-await.md) | issue [#292](https://github.com/Old-Friends-Gathering/sedimem/issues/292)：`/api/graph` 补 `service.get` 的 await（disputed-with 边）+ MCP server 退出 flush 缓存缺陷 + CodeQL 告警清理 | 已合并（PR #293） | v1.4.5 |
 | [`v1.4.4-cli-compat.md`](v1.4.4-cli-compat.md) | 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 宿主注册表 + 任意 stdio MCP 客户端接入模板与自检 | 已合并（PR #291） | v1.4.4 |
 | [`v1.4.3-codex-capture.md`](v1.4.3-codex-capture.md) | Codex 会话捕获（手工 + 自动） | ✅ 已发布 | v1.4.3 |

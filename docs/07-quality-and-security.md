@@ -2,8 +2,8 @@
 
 > doc-kind: contract
 > doc-version: 1.4
-> verified-at: 2026-12-08
-> verified-against: main @ fbb68ef（v1.4.5 已合并；§七基线数字为 2026-12-09 在该提交实测）
+> verified-at: 2026-12-09
+> verified-against: main @ 6cc7b16（v1.4.6 已合并；§七基线数字为 2026-12-09 在该提交实测）
 
 本文件是**门禁的权威说明**：每一项指标怎么算、阈值多少、失败时怎么处理、谁能改阈值。
 脚本是实现，本文件是契约——两者不一致时以本文件为准，并提 issue 修脚本。
@@ -23,7 +23,7 @@ cd "$(cat versions/CURRENT)" && node eval/run.js   # 行为（I1–I56）
 
 | 项 | 指标 | 阈值 | 失败含义 |
 |---|---|---|---|
-| `test (22)` / `test (24)` | `node --test 'tests/**/*.test.js'` | **0 失败**（2026-12-08 实测 1063 用例） | 行为回归，或测试自身有竞态（历史上 I8 就因此偶发红，已修根因） |
+| `test (22)` / `test (24)` | `node --test 'tests/**/*.test.js'` | **0 失败**（2026-12-09 实测 1066 用例） | 行为回归，或测试自身有竞态（历史上 I8 就因此偶发红，已修根因） |
 | `eval (I1–I56)` | `eval/run.js` 退出码 | **全 PASS**（最近一次见 `eval/results/LATEST.json`） | 注入式行为契约破了：重复/冲突/过时/删除/投毒/配额/改写/并发/时区/遮蔽/裁决回路/中文改写等 56 条 |
 | `windows-smoke` | `node tools/windows-smoke.mjs`（`windows-latest`） | **全部 PASS** | Windows 真相层文件名 / 分库枚举 / `compact` / `nightly` 之一回归（见 §一.1） |
 | 关键指标 | `dupRatio` / `conflictRate` | `dupRatio = 0`；`conflictRate` 只允许由**真冲突用例**产生 | 冗余或冲突治理失效 |
@@ -153,13 +153,13 @@ Pages 构建是异步的（实测 2–5 分钟），脚本默认重试 20×15s�
   指标发生漂移就更新本文件（指标漂移本身就是信号，不要静默改阈值让数字好看）。
 - **禁止**：删除检查项、加 `// q-check-ignore` 式逃逸、把失败改成 warning 了事。
 
-## 七、当前基线（2026-12-08 实测，v1.4.4 本地分支）
+## 七、当前基线（2026-12-09 实测，v1.4.6 本地分支）
 
 | 门禁 | 结果 |
 |---|---|
-| 单元 + 注入式 | **1063 tests**（1062 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-08 本地分支实跑，中性祖先链与本会话真实链两种环境同数）（`node --test 'tests/**/*.test.js'`） |
+| 单元 + 注入式 | **1066 tests**（1065 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-09 v1.4.6 本地分支实跑，中性祖先链与本会话真实链两种环境同数。写死日期的夹具必须同时注入时钟，或改为相对真实时刻：v1.4.4 / v1.4.5 带入三条漏注入的用例（引信分别是 2 天、2 天、90 天），到期后在 CI 上自行变红，v1.4.6 修正并把全部测试文件的时钟平移到未来时刻复扫过一遍）（`node --test 'tests/**/*.test.js'`） |
 | 评测 | **eval I1–I56 全 PASS**（`node eval/run.js`；2026-12-08 本地分支实跑 56 / 56；归档值 `eval/results/LATEST.json`（2026-11-18T15:33:59Z，56/56 通过）） |
-| 质量 | **15/15**（Q2：源码总量 22000/22000 行——上限未动，v1.4.5 缺陷修正净增 13 行、已压线；其余 Q1–Q16 达标） |
+| 质量 | **15/15**（Q2：源码总量 21990/22000 行——上限未动，v1.4.6 先净减 17 行去重、再净增 7 行修两处行为缺陷；其余 Q1–Q16 达标） |
 | 安全 | 9/9（含 S9：src/web 无写接口、只绑回环） |
 | 覆盖率 | 数值不落盘，跑 `node tools/coverage-gate.mjs` 实时采集（阈值 lines ≥ 85% / branches ≥ 70% / functions ≥ 90%）；eval 基线见 `eval/results/LATEST.json` |
 | Windows | `tools/windows-smoke.mjs` 全 PASS（`windows-latest` job 见 §一.1） |

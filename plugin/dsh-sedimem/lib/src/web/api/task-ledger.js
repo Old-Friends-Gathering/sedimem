@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { invalidArg, notFound } from '../../core/errors.js';
-import { coveredSeqs, readIndex, readSegments } from '../../session/ledger.js';
+import { coveredSeqs, readIndex, readSegments, taskExists } from '../../session/ledger.js';
 import { readDshTranscript } from '../../session/transcript.js';
 import {
   DEFAULT_MAX_CHARS, briefJson, readTaskMeta,
@@ -38,19 +38,6 @@ export function parseTaskArg(query) {
     throw invalidArg(`task must look like 20261114-2221-6a5b (pattern ${TASK_ID_RE}), got ${JSON.stringify(raw)}`);
   }
   return raw;
-}
-
-/**
- * 任务存在判定：账本目录（meta/segments/index 任一）或 v1.2 之前的登记文件
- * `sessions/<taskId>.json` 存在即视为存在。空任务（只有 meta、还没有段）也要能打开，
- * 所以不能只按 segments.jsonl 判断。
- */
-function taskExists(memoHome, taskId) {
-  const dir = path.join(memoHome, 'sessions', taskId);
-  return existsSync(path.join(dir, 'meta.json'))
-    || existsSync(path.join(dir, 'segments.jsonl'))
-    || existsSync(path.join(dir, 'index.json'))
-    || existsSync(path.join(memoHome, 'sessions', `${taskId}.json`));
 }
 
 function requireTask(service, query) {

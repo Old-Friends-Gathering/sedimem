@@ -148,16 +148,19 @@ function codexSessionsRoot() {
   return path.join(process.env.HOME ?? os.homedir(), '.codex', 'sessions');
 }
 
-/** 探测 Codex rollout 的 stat（不存在返回 null）。 */
-export function probeCodexTranscript({ file } = {}) {
+/** 探测宿主转录文件的 stat（不存在返回 null）：sessionId 提取与 kind 因宿主而异（codex/claude 同构）。 */
+function probeHostStat(file, idFromPath, kind) {
   if (!file) return null;
   try {
     const st = statSync(file);
-    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: codexIdFromPath(file), file, kind: 'codex' };
+    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: idFromPath(file), file, kind };
   } catch {
     return null;
   }
 }
+
+/** 探测 Codex rollout 的 stat（不存在返回 null）。 */
+export const probeCodexTranscript = ({ file } = {}) => probeHostStat(file, codexIdFromPath, 'codex');
 
 /** 从 rollout 文件名取 Codex session id（rollout-...-<uuid>.jsonl）。 */
 export function codexIdFromPath(file) {
@@ -171,15 +174,7 @@ function claudeProjectsRoot() {
 }
 
 /** 探测 Claude Code 转录的 stat（不存在返回 null）。 */
-export function probeClaudeTranscript({ file } = {}) {
-  if (!file) return null;
-  try {
-    const st = statSync(file);
-    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: claudeSessionIdFromPath(file), file, kind: 'claude' };
-  } catch {
-    return null;
-  }
-}
+export const probeClaudeTranscript = ({ file } = {}) => probeHostStat(file, claudeSessionIdFromPath, 'claude');
 
 /** 从转录文件名取 Claude session id（<uuid>.jsonl）；找不到就返回去扩展名的 basename。 */
 export function claudeSessionIdFromPath(file) {

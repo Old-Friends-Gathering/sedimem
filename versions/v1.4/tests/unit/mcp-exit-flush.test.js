@@ -3,7 +3,7 @@
 //（索引 flush + flushHits 落盘）一次都没执行。补上之后又暴露第二层：收到 SIGTERM / SIGINT 时
 // shutdown() 里的 rl.close() 会同步触发 'close' 回调，两路退出各自进一次收尾——后进来的看到已清空的
 // 缓存立刻 process.exit(0)，把前一次还在写的 flush 截断（stdin EOF 一路正常）。
-// 三条用例分别钉住：EOF / SIGTERM / SIGINT 退出后，检索累计的 hits 必须已经落盘。
+// 四条用例分别钉住：EOF / SIGTERM / SIGINT / SIGHUP 退出后，检索累计的 hits 必须已经落盘。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -82,9 +82,9 @@ async function writeSearchThenEnd(endMode) {
   }
 }
 
-for (const mode of ['eof', 'SIGTERM', 'SIGINT']) {
-  test(`MCP server 经 ${mode === 'eof' ? 'stdin EOF' : mode} 退出前把检索累计的 hits 落盘（#292）`,
-    // Windows 上 kill(SIGTERM / SIGINT) 不经信号处理器直接终止进程，只有 EOF 一路可测
+for (const mode of ['eof', 'SIGTERM', 'SIGINT', 'SIGHUP']) {
+  test(`MCP server 经 ${mode === 'eof' ? 'stdin EOF' : mode} 退出前把检索累计的 hits 落盘（#292/#295）`,
+    // Windows 上 kill(SIGTERM / SIGINT / SIGHUP) 不经信号处理器直接终止进程，只有 EOF 一路可测
     { skip: process.platform === 'win32' && mode !== 'eof' }, async () => {
     const r = await writeSearchThenEnd(mode);
     assert.equal(r.ex.timeout, undefined, '进程应在 10 秒内退出（收尾不得卡死）');
