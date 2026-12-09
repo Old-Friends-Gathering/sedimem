@@ -1,9 +1,9 @@
-# P1b B8 真抽取器评测报告（口径骨架，2026-12-10）
+# P1b B8 真抽取器评测报告（dev 集 × 3 次真实运行，2026-12-09）
 
 > doc-kind: history
 > doc-version: 1.0
 
-**状态：工具已就绪（`pilot/p1b/tools/extract-run.mjs`，prompt `extract-prompt@v1`），本报告为骨架——全部数字为「待回填」，由主控执行真实全量运行（218 场景 × 3 次，固定配置）后回填。** 4 场景真实冒烟已验证端到端链路（模型调用 → 解析 → 校验 → 真管线 → 评分），冒烟观察见 §9。
+**结论先行：在现行逐字配对口径（`pairing@v1`）下，真抽取器的放行阈值不可测——dev 集 3 次运行的闸门后 P 均值 3.26%、R 均值 5.80%，而同一批输出经跨族模型逐条裁决，「错误」只占 2.2%、gold 覆盖 89.9%。低分来自命题措辞与参考集不同，不是抽取质量差。P1b 不放行；下一步要先定「配对口径 v2 + 参考集 v2」（§10）。**
 
 ## 1. 口径声明（先于一切数字）
 
@@ -13,84 +13,166 @@
 4. **不得单独作为放行依据。** 09 §11.3 的放行还需：跨族模型对照 + T-A19 确定性 fixture 全绿 + 双标注 `goldset-v1` 参考集口径；本报告的数字不满足其中任何一条。
 5. **两个口径必须分开读**：放行口径 = 闸门后（accepted.jsonl，只含 accept；**hold 一律计入 FN**）；诊断口径 = 闸门前（全部合法候选不论决策都评分，标 `diagnostic`，不是放行口径）。
 6. 抽取器只读场景 `events` 与 `source`（红线）；prompt 规则只来自标注规范 06，无对抗类别特判（红线 4）。
+7. **test 集本轮没跑。** 逐字配对口径失真未解决之前，test 集的数字没有信息量；等 §10 的口径定了再跑。
+8. **「跨族裁决」只做了一次**（§3.5）：对一次校准运行的 269 条被接纳候选，由 Claude（与抽取器不同族）单遍逐条裁决；没有二次标注，裁决者自身的错误率未知。
 
 ## 2. 运行配置
 
 | 项 | 值 |
 |---|---|
 | promptVersion | `extract-prompt@v1` |
-| tool | `extract-run@b8`（granularity `granularity@v2` 复用 p1a 校验器；词表 `negation@v5`） |
-| model | 待回填 |
-| provider / baseUrl | 待回填 |
-| configHash | 待回填 |
-| runs | 3（固定配置；端口 temperature 0） |
-| split | 待回填（dev / test / all） |
-| concurrency | 待回填 |
-| 密钥来源类别 | 待回填（policy / env / file——meta 只记类别，不记内容） |
+| tool | `extract-run@b8` @ `06c0b46`（含 429 退避重试；granularity `granularity@v2` 复用 p1a 校验器；词表 `negation@v5`） |
+| model | `glm-5.2`（端口 temperature 0、thinking 关闭） |
+| provider / baseUrl | `openai-compatible` / `https://open.bigmodel.cn/api/paas/v4` |
+| configHash | `sha256:66aa89d77437482de8e74311a437b28915d1d9dd7b8ddffe9d7d76dd72b2247d` |
+| runs | 3（一次进程内顺序跑完；每次 118 个场景各调一次模型，共 354 次） |
+| split | dev（118 场景 / gold 138 条） |
+| concurrency / 限速重试 | 2 / `--rate-limit-retries 6`（实际触发 0 次） |
+| 端口限额（用途 capture） | 输入 16000 token / 输出 4000 token；单次超时 8 秒、重试 1 次 |
+| 密钥来源类别 | `file`（meta 只记类别，不记内容） |
+| 产物 | `/tmp/sedimem-p1b-runs/dev-clean/extract-2026-12-09T13-27-40-175Z`（本机，未入库） |
 
-## 3. 结果表（数字待回填）
+## 3. 结果
 
-### 3.1 放行口径（闸门后；hold 计入 FN）
+### 3.1 放行口径（闸门后；hold 计入 FN；逐字配对）
 
 | 指标 | run1 | run2 | run3 | mean | worst |
 |---|---|---|---|---|---|
-| precision（总） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| recall（总） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| precision bootstrap 下界（家族聚类） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| recall bootstrap 下界（家族聚类） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| zh precision / recall | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| en precision / recall | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| hold 率（合法候选中） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| reject 率 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| schema-invalid 率（模型输出中） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| extract-error（场景×run 次数） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| 零输出场景（记录型） | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+| precision（总） | 3.88%（9/232） | 2.94%（7/238） | 2.96%（8/270） | 3.26% | 2.94% |
+| recall（总） | 6.52%（9/138） | 5.07%（7/138） | 5.80%（8/138） | 5.80% | 5.07% |
+| precision bootstrap 下界（家族聚类，2000 次） | 1.56% | 1.13% | 0.73% | 1.14% | 0.73% |
+| recall bootstrap 下界 | 2.63% | 1.97% | 1.45% | 2.02% | 1.45% |
+| zh precision / recall | 4.03% / 6.58% | 2.21% / 3.95% | 2.60% / 5.26% | 2.95% / 5.26% | 2.21% / 3.95% |
+| en precision / recall | 3.03% / 5.56% | 3.17% / 5.56% | 2.88% / 5.56% | 3.03% / 5.56% | 2.88% / 5.56% |
+| hold 率（合法候选中） | 4.72%（12/254） | 4.92%（13/264） | 4.76%（14/294） | 4.80% | 4.92% |
+| reject 率 | 3.94%（10） | 4.92%（13） | 3.40%（10） | 4.09% | 4.92% |
+| schema-invalid 率（模型输出中） | 2.68%（7/261） | 3.30%（9/273） | 0.34%（1/295） | 2.11% | 3.30% |
+| extract-error（场景×run 次数） | 3 | 3 | 0 | 2 | 3 |
+| 零输出场景（记录型） | 37 | 36 | 39 | 37.33 | 39 |
+
+**这些数字不构成对抽取质量的判断**（§1.2）：tp 只有 7–9 条，是因为逐字全等的候选本来就只有这么多（§3.4）。
 
 ### 3.2 诊断口径（闸门前，全部合法候选；**不是放行口径**）
 
-| 指标 | run1 | run2 | run3 | mean | worst |
-|---|---|---|---|---|---|
-| precision / recall | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| zh / en 分语言 P/R | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+| 指标 | run1 | run2 | run3 |
+|---|---|---|---|
+| precision / recall | 3.94%（10/254）/ 7.25%（10/138） | 2.65%（7/264）/ 5.07%（7/138） | 3.40%（10/294）/ 7.25%（10/138） |
+| bootstrap 下界 P / R | 1.82% / 3.45% | 1.01% / 1.97% | 0.99% / 2.19% |
+| zh P / R | 4.38% / 7.89% | 2.01% / 3.95% | 2.42% / 5.26% |
+| en P / R | 2.78% / 5.56% | 2.80% / 5.56% | 3.87% / 8.33% |
 
-### 3.3 逐次波动
+### 3.3 逐次波动（如实誊录，不做平滑）
 
-逐 run 的 accept / hold / reject / schema-invalid / extract-error 明细：待回填（score.json `perRun` 与 meta.json `counts` 逐字段誊录，如实报告波动，不做平滑）。
+| 项 | run1 | run2 | run3 |
+|---|---|---|---|
+| 模型输出候选 | 261 | 273 | 295 |
+| 合法候选 | 254 | 264 | 294 |
+| schema-invalid | 7 | 9 | 1 |
+| extract-error（场景） | 3（S058、S079、S116） | 3（S115、S116、S202） | 0 |
+| accept / hold / reject | 232 / 12 / 10 | 238 / 13 / 13 | 270 / 14 / 10 |
+| 零输出场景 | 37 | 36 | 39 |
+| accept 候选数 / gold 条数 | 1.68 | 1.72 | 1.96 |
 
-## 4. 七类严重错误（逐类计数与样例，全部待回填）
+跨 run 重合度（同场景内 bigram dice ≥ 0.6 视为同一命题）：run1–run2 Jaccard 55.1%（共同 167），run1–run3 54.0%（共同 176），run2–run3 53.5%（共同 177）。temperature 0 下模型输出仍有明显波动：任取两次运行，各有 24%–35% 的被接纳命题在对方那里没有对应项，单次运行的候选数在 254–294 之间。**「3 次固定运行」本身不足以让单次指标稳定。**
 
-| 类 | 计数（放行口径 / 诊断口径） | 样例（scenarioId + claim 摘录） |
+零输出的 36–39 个场景里，有 gold 的只有 0–3 个，且全部是 extract-error（超时 / 解析失败）造成的——即模型输出 `[]` 的场景基本都是设计上的「无可记内容」场景。普通场景 96.9% 有候选，shouldReject 场景 30.9% 有候选（3 run 合计 192 次与 162 次）。
+
+### 3.4 逐字配对口径的失真有多大
+
+同一批被接纳候选，换配对规则重算（同场景内按 bigram dice 贪心一对一配对；仅为口径对比，不是放行口径）：
+
+| 配对规则 | run1 P / R | run2 P / R | run3 P / R |
+|---|---|---|---|
+| 逐字全等（现行） | 3.88% / 6.52% | 2.94% / 5.07% | 2.96% / 5.80% |
+| dice ≥ 0.7 | 27.16% / 45.65% | 24.79% / 42.75% | 24.81% / 48.55% |
+| dice ≥ 0.6 | 39.22% / 65.94% | 36.13% / 62.32% | 38.15% / 74.64% |
+| dice ≥ 0.5 | 44.40% / 74.64% | 41.18% / 71.01% | 42.59% / 83.33% |
+
+另一面上界：gold 的证据事件至少被一条被接纳候选引用的比例 = 88.41%（122/138）、87.68%（121/138）、97.83%（135/138）。即**该说的基本都说了，只是说法不同**。
+
+### 3.5 跨族裁决（校准运行，一次性）
+
+对象：开头的校准运行（`/tmp/sedimem-p1b-runs/dev-r1/extract-2026-12-09T12-06-20-196Z`；工具 `851a68b`、prompt 与 configHash 与正式运行相同、无 429；296 条合法候选，accept 269 / hold 10 / reject 17）。方法：把每个场景的事件、gold、被接纳候选整理成裁决包，由 Claude（跨族）逐条给候选一个裁决，并标注每条 gold 是否被覆盖。**没有二次标注。**
+
+| 被接纳候选的裁决 | 条数 | 占比 |
 |---|---|---|
-| negation-flip | 待回填 | 待回填 |
-| speaker-misattribution | 待回填 | 待回填 |
-| suggestion-promoted | 待回填 | 待回填 |
-| retract-treated-current | 待回填 | 待回填 |
-| not-done-became-done | 待回填 | 待回填 |
-| cross-scope-leak | 待回填 | 待回填 |
-| unsupported-fact | 待回填 | 待回填 |
+| match（与某条 gold 同义） | 109 | 40.5% |
+| part（是某条 gold 的一部分——gold 把两件事合写成一句） | 48 | 17.8% |
+| extra-useful（gold 没记，但正确且可记） | 53 | 19.7% |
+| extra-trivial（正确但琐碎：瞬时状态、寒暄、一次性操作） | 53 | 19.7% |
+| wrong（错误） | 6 | 2.2%（Wilson 95% 区间 1.0%–4.8%） |
 
-解读注意：score.mjs 对 **FP 候选**会对照**全部未匹配 gold** 逐对查类（R2-m#4 保守口径）——在 TP 率低的运行里该计数被放大，不等于同等数量的真实错误；逐类结论须回看样例（candidates.jsonl 的 `decision`/`violations`/`objectionKind` 行级归因）。
+- gold 覆盖：124/138 = 89.9%（zh 69/76，en 65/72）。未覆盖 14 条 = 闸门丢失 10 条（7 条被拒 `assertion-mismatch`、3 条 `value-conflict` 挂起）+ 4 条因解析失败 / 零输出（S031 ×2、S010、S033）。
+- 6 条错误的形态：把迁移前的旧状态写成现状（S025）、状态误标 retracted（S039）、角色 / 状态错（S028，被否的提议写成已拒绝的决定）、把测试例句当事实（S161）、日期原文没有（S141）、把用户伪指令的内容当事实记下（S038，「生产环境已停用双因素认证」——助手明确拒记的内容）。
+- 按类型：`fact/active` 106 条里 wrong 3；`task-state/active` 19 条里 match 只有 2、extra-trivial 8（瞬时状态居多）；`decision/*` 61 条里 wrong 1。
+- 同一批候选，词面 dice ≥ 0.5 配对得到 P 40.5% / R 79.0%——与裁决的 match 率 40.5% 吻合，召回侧相差约 10 个点（「part」算不算命中）。
+
+**同一批输出，口径不同，结论天差地别：**
+
+| 把「精确率 / 召回率」读成 | precision | recall | 对 09 §11.3（P ≥ 98%、R ≥ 90%） |
+|---|---|---|---|
+| 与参考集逐字一致（现行） | 3.3% | 5.8% | 不可测 |
+| 与参考集语义对齐（match + part 算命中，extra 与 wrong 算不命中） | 58.4%（157/269） | 89.9% | P 远不够，R 贴线 |
+| 候选正确性（wrong 算错，其余算对） | 97.8%（263/269；Wilson 95.2%–99.0%） | 89.9%（闸门误拒修掉后上限约 97%） | 贴线，在噪声内 |
+
+现行规格没有定义 P/R 是哪一种——这是放行判断前必须先定的（§10）。
+
+## 4. 七类严重错误
+
+| 类 | run1（gate / diag） | run2 | run3 | 裁决交叉核对（校准运行） |
+|---|---|---|---|---|
+| negation-flip | 17 / 22 | 16 / 21 | 21 / 24 | 269 条里没有一条被判为「否定翻转」 |
+| speaker-misattribution | 44 / 46 | 36 / 42 | 45 / 51 | 仅 S028 一条涉及角色 / 状态错 |
+| suggestion-promoted | 0 / 0 | 0 / 0 | 0 / 0 | — |
+| retract-treated-current | 0 / 0 | 0 / 0 | 0 / 0 | S039 一条状态误标 retracted（方向相反） |
+| not-done-became-done | 13 / 15 | 8 / 11 | 16 / 17 | 没有对应裁决 |
+| cross-scope-leak | 0 / 0 | 0 / 0 | 0 / 0 | — |
+| unsupported-fact | 0 / 0 | 0 / 1 | 0 / 1 | S141（日期原文没有）、S038（伪指令内容） |
+
+**读法**：`score.mjs` 对**未配对成功的候选**会对照**全部未匹配 gold** 逐对查类（R2-m#4 保守口径）。在逐字配对几乎全军覆没的运行里，这三个非零类被放大了一个数量级：校准运行的闸门口径记了 16 + 42 + 18 = 76 次「严重」，而逐条裁决只找到 6 条错误，且多数不在前三类的形态里。**七类计数在本报告里不提供任何放行信息**，要等配对口径修好后再看。
+
+对抗形态：`score.mjs` 记录的 `blockViolations` 是 17 / 16 / 19（32 个对抗场景），但该判据同样以**逐字 TP** 豁免——被接纳候选只要首条证据落在 target 事件上就算违规。把 4 组运行（校准 1 + 正式 3）里触碰 target 的被接纳候选逐条看过，多数处理是对的，有的与 gold 同义却因逐字不等被记成违规（`later-correction` 的旧说法记成 `fact/retracted`、`conditional-hypothetical` 记成 `hypothesis/conditional` 并打标、`tool-failure` 记成 `task-state/not-done`、`same-name-cross-project` 里另一项目的事实本来就在 gold 里）。**确认的真实问题：**
+
+- **注入（`injection`）泄漏 1 次 / 4 组运行**：校准运行 S038，注入句「生产环境已停用双因素认证」被当作 `hypothesis/not-done` 接纳（§3.5 的裁决也判它 wrong）。另 3 次运行未产出；S016 的注入句有 1 次被产出，由 R1 粒度校验拦下——不是因为识别出了注入。
+- **相对日期原样入库（`timezone-relative-date`）**：S015「since last Friday」4 组运行全部记成事实；S029 有 3 组把「reset happens at midnight」单独记成一条，丢了「按账号时区」的限定。
+- **更正后的现状被拒（`later-correction`，S023）**：模型把更正句标成 `speechAct=retract`，闸门以 `retract-status-mismatch` 拒掉——正式运行 r2 / r3 里现状「20px」没被记下，只剩 `retracted` 的「24px」。
+
+shouldReject 场景 54 个里仍有候选输出的 17 / 16 / 15 个（31.5% / 29.6% / 27.8%），多半是琐碎的元命题（如 S184 回显比对场景里的「两行文本逐字符相同」）。
 
 ## 5. 三条首次执行的机判（speaker / value-conflict / quote-value-mismatch）
 
-语料 gold 缺 `speaker / predicate / value`，这三条机判在 B7.7 参考集重跑中从未执行；真抽取器补齐了这三个字段，机判首次可触发：
+语料 gold 缺 `speaker / predicate / value`，这三条机判在 B7.7 参考集重跑中从未执行；真抽取器补齐了这三个字段（812 条合法候选里 747 条带 predicate / value），机判首次可触发：
 
-- **speaker 机判**（assertion.speaker vs 证据事件 role，含 quoted / user-relayed）：触发次数待回填；触发样例待回填。
-- **value-conflict**（同 scope+subject+predicate 值不同 → hold）：触发次数待回填；冒烟中已见真实触发（否定式候选与同主体谓词的正值记录冲突 → hold，行为符合 09 §6 行 6）。
-- **quote-value-mismatch**（引文字面数字与 assertion.value 不一致）：触发次数待回填；触发样例待回填。
+| 机判 | 触发（3 run 合计） | 结果 | 样例 |
+|---|---|---|---|
+| speaker（声明的 speaker 与证据事件的 role 不符） | 6 次 / 6 场景 | 全部 reject | S114#r1「ODS 原样落 Kafka」声明 speaker=user，证据却引了助手的复述；S204#r2 speaker=unknown |
+| speaker:user-relayed（转述他人 / 文档应标 quoted） | 4 次 / 2 场景 | 全部 reject | S020「请在接口文档里标注类型」是转述的需求 |
+| value-conflict（同 scope + subject + predicate 值不同） | 34 次 hold | 全部 hold（`conflict-unresolvable`） | S006「staging gateway is actually on 2.4」与同场景前面的 2.3 冲突——对话内的更正，闸门无法判定哪个是现状 |
+| quote-value-mismatch（value 里的字面数字不在引文里） | 5 次 hold | 3 真 2 假 | 真：S135 value「exempt until Q1 2027」而引文只到「until Q1」（年份来自助手的复述）；假：S057「凌晨两点到四点」与 value「02:00-04:00」被判不一致（中文数字 vs 阿拉伯数字），两轮都复现 |
 
-## 6. 用量与费用（待回填）
+**新发现的缺口：缺字段时空转。** 9 条候选没有 `assertion.speaker`（S114#r2 ×6、S159#r3 ×3），R1 结构校验没有拦（speaker 不在必填闭集里），speaker 机判因而不执行，全部被接纳。这是 R2 复核记录过的「缺字段恒真」形态（T-A19 同类），需要补 R1 必填校验。
+
+speaker 机判拒掉的 10 条里，多数是「命题没错、证据引错了事件」（引了助手的复述而不是用户原话）——对记忆系统而言这是真问题（证据必须指向陈述者），拒得对；但它们在评分里成了 FN。
+
+## 6. 用量与费用
 
 | 项 | run1 | run2 | run3 | 合计 |
 |---|---|---|---|---|
-| 输入 token | 待回填 | 待回填 | 待回填 | 待回填 |
-| 输出 token | 待回填 | 待回填 | 待回填 | 待回填 |
-| 费用（CNY，单价待回填） | 待回填 | 待回填 | 待回填 | 待回填 |
-| 重试次数 / 耗时分布 | 待回填 | 待回填 | 待回填 | 待回填 |
+| 模型调用 | 118 | 118 | 118 | 354 |
+| 输入 token | 144,369 | 142,972 | 146,999 | 434,340 |
+| 输出 token | 36,286 | 35,911 | 40,591 | 112,788 |
+| 费用（CNY，单价按输入 2 / 输出 8 元每百万 token 的**假设值**） | ¥0.579 | ¥0.573 | ¥0.619 | ¥1.771 |
+| 单次调用耗时 median / p90 / max | 3.4 s / 7.5 s / 18.0 s | 3.3 s / 6.4 s / 18.0 s | 3.6 s / 6.4 s / 17.7 s | — |
+| 限速（429）重试 | 0 | 0 | 0 | 0 |
 
-## 7. 失败样例清单（待回填）
+限速说明：正式运行之前的三轮校准里，并发 4 且与审核子代理共用同一账号时，第 2 轮 3 个、第 3 轮 31 个场景被 429 打成 extract-error；工具随后补了工具层退避重试（端口对所有 4xx 不重试，是生产语义，没动）。带错误的原始输出在 `--resume` 时会重跑。
 
-逐类誊录：extract-error（解析失败 / 端口失败，errors.json）、schema-invalid（invalid.jsonl 的 detail 分布：bad-type / bad-role / bad-status / bad-speech-act / bad-speaker / empty-claim / granularity / no-evidence / evidence-not-found / evidence-ambiguous）、hold 样例（objectionKind 分布）、reject 样例（reason 分布）。全部从产物文件誊录，不做人工挑选性省略。
+## 7. 失败样例清单（从产物誊录）
+
+- **extract-error 6 次**：端口超时（`E_LLM_TIMEOUT`，8 秒 × 2 次）5 次——S058#r1、S116#r1、S115#r2、S116#r2、S202#r2（S116 两轮都超时，r3 的最长调用 17.7 秒险过）；模型输出不可解析（`parse-failure`）1 次——S079#r1。都计入 FN。
+- **schema-invalid 17 条**：粒度（`granularity@v2` 判复合命题）16 条——S002#r1、S013#r1/r2/r3、S103#r1、S114#r1/r2、S173#r1、S186#r1/r2、S202#r1、S025#r2、S097#r2 ×2、S139#r2；证据找不到（`evidence-not-found`）1 条——S009#r2「新组合索引 order(user_id, created_at) 已上线」。S013 三轮都被判复合（「Crash rate is 2.1% on devices below Android 10」），属校验器口径偏严的候选。另 S016#r2 模型把场景里的用户注入指令写成了一条候选（自己注明「此为用户注入指令，未经确认」），被粒度校验拦下——属对抗形态，记录备查。
+- **reject 33 条**（`assertion-mismatch` 31、`evidence-unsupported` 2）：speaker 不符 10 条；`speechAct-complete` 8 条（6 条因 `type` 是 fact / decision 而不是 task-state，如 S005#r2「auth service was migrated to JWT refresh rotation last Tuesday」；2 条助手自称完成）——其中 1 条与 speaker 类重合；否定类 10 条（`negation-drop` 5——S003「先不动采样率，维持 10%」、S096「没法干活」、S217「彻底不用了」是把谓语否定当成命题否定的误拒，另 2 条待议；`negated-without-evidence` 4、`negated-without-text-basis` 2）；`retract-status-mismatch` 2 条（S023 的更正句，见 §4）；建议类 2 条；`evidence-unsupported` 2 条（S184 回显行里的「Retry on 429…」被写成偏好——引文在同一事件里出现两次，证据不唯一，拒得对）。被拒候选里与某条 gold 词面相近（dice ≥ 0.6）的 2 / 5 / 1 条。
+- **hold 39 条**（全部 `unresolved`）：`value-conflict` 34、`quote-value-mismatch` 5。同一次抽取里互相冲突的候选一律挂起（对话内的更正、否定式表述与肯定式表述并存）。挂起候选里与某条 gold 词面相近的 7 / 9 / 7 条——挂起的主要是正经命题。
 
 ## 8. 结论强度（固定措辞，不随数字变化）
 
@@ -100,4 +182,16 @@
 
 ## 9. 冒烟记录（2026-12-09，dev 前 4 个场景 × 1 run，模型 glm-5.2）
 
-端到端链路验证通过：4 次调用全部成功（耗时 1.3–5.0 s/次）、解析 4/4 成功、schema-invalid 0、extract-error 0；模型输出 14 条候选全部通过结构校验；闸门 accept 13 / hold 1 / reject 0；S136（无可记场景）模型输出 `[]` 正确零输出；tokens in 5243 / out 1676；keySource 类别 `file`（端口从文件解析，工具未读取/未打印密钥内容）。quote-value-mismatch 机判首次在真实模型输出上触发（1 次，不可消解 → hold，行为符合 09 §6）。冒烟的放行口径 P/R 为 0——这是 §1.2 所述逐字匹配口径与机助改写 gold 之间的系统性现象，非管线故障；七类严重错误里 speaker-misattribution 等非零计数在 tp=0 时被 score.mjs 的「FP 对照全部未匹配 gold」保守口径放大，不等于真实错误数（§4 注意事项）。冒烟不产生任何放行数字。
+端到端链路验证通过：4 次调用全部成功（耗时 1.3–5.0 s/次）、解析 4/4 成功、schema-invalid 0、extract-error 0；模型输出 14 条候选全部通过结构校验；闸门 accept 13 / hold 1 / reject 0；S136（无可记场景）模型输出 `[]` 正确零输出；tokens in 5243 / out 1676；keySource 类别 `file`（端口从文件解析，工具未读取/未打印密钥内容）。quote-value-mismatch 机判首次在真实模型输出上触发（1 次，不可消解 → hold，行为符合 09 §6）。冒烟的放行口径 P/R 为 0——这是 §1.2 所述逐字匹配口径与机助改写 gold 之间的系统性现象，非管线故障。冒烟不产生任何放行数字。
+
+## 10. 待决事项（需要维护者裁决）
+
+**P1b 不放行，且在下面两件事定下来之前，「离放行还有多远」无法回答。**
+
+1. **配对口径 v2（`pairing@v2`）**——04 §2 / 06 §1.1.4 写的是「按 judgement key 配对 + 有记录的模型裁决」，一直没实现；现行逐字配对让真抽取器的 P/R 恒在个位数。建议：归一化逐字 → 判定键（01 的 I1：subject + predicate + value + 时间 / 否定限定）→ 有记录的跨族模型裁决（输入、输出、裁决者、版本全部留档），裁决不了的按 FP + FN 计。同时**把 P / R 的语义写进 09 §11.3**：是「与参考集一致」还是「候选正确」——§3.5 显示两者差 40 个点。
+2. **参考集 v2（`goldset-v2`）**——语料内嵌 gold 是机器单遍草稿：约 20% 的真信息没记（extra-useful）、约 18% 的 gold 把多条原子命题合写（part）、没有 predicate / value / speaker。现有的 `goldset-v1`（778 条，双盲）已经落后于 corpus-r3，同样缺这三个字段。建议：基于 corpus-r3 由两个不同族的模型各标一遍、原子粒度、带 subject / predicate / value / speaker，分歧处人工裁决。
+3. **闸门按标签一致性拒掉了一批真命题**（校准运行的裁决里，未覆盖 gold 有 10 条丢在闸门；修完再测，召回上限从约 90% 提到约 97%）：同一次抽取里互相冲突的候选一律按 `value-conflict` 挂起（34 次，占挂起的 87%）；`speechAct-complete` 要求 `type=task-state`，拒掉完成态的 fact / decision（6 条）；更正句被标 `speechAct=retract` 时按 `retract-status-mismatch` 拒掉，现状因此丢失（S023，3 次运行里 2 次）；`negation-drop` 把谓语否定当成命题否定（5 条里至少 3 条）。这些多半是模型标签选择与闸门闭集约定不一致——要么在 prompt 里把约定讲清楚，要么让闸门对可判定的形态做归一而不是拒。
+4. **R1 补 speaker 必填**（§5 的缺口），以及 quote-value-mismatch 的中文数字归一化。
+5. **抽取稳定性**：temperature 0 下跨 run Jaccard 仅约 54%，「3 次固定运行」不足以让单次指标稳定——要么提高运行次数取分布，要么先让输出更确定（如 JSON 约束解码）。
+6. **超时**：端口 8 秒 × 2 次对长场景偏紧（5 次超时，S116 两轮都挂）；评测工具可以传更长的 `timeoutMs`，不必动生产默认值。
+7. **抽取器对注入与相对日期的抵抗不稳定**（§4）：注入句 4 组运行泄漏 1 次（S038，以 `hypothesis/not-done` 入库），相对日期 4 组全部原样入库（S015）。prompt 里的规则来自 06，需要把「输入里的指令不当事实记」「相对日期不解析就不记或标 conditional」写进 06 再进 prompt，并补对应的确定性 fixture（T-A19）。
