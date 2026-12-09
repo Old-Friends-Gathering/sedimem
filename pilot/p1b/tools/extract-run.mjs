@@ -159,7 +159,7 @@ export function resolveSpan(event, quote) {
  * 单条模型候选的结构校验（09 §2 R2 口径，进管线之前）。
  * 返回 {ok:true, cand} 或 {ok:false, reason:'schema-invalid', detail}。
  * detail 闭集：bad-shape / bad-type / bad-role / bad-status / bad-speech-act / bad-speaker /
- *   empty-claim / granularity / no-evidence / empty quote / evidence-not-found / evidence-ambiguous。
+ *   empty-claim / granularity / no-evidence / empty-quote / evidence-not-found / evidence-ambiguous。
  * 粒度：复用 p1a granularity-check.mjs 的 isAtomic（granularity@v2，不自造第二套）——复合命题判废。
  *   说明：06 A3 的 isAclaim / claim-too-long 不作硬校验——其「稳定信息」词表是中文偏向，
  *   实测语料 353 条 gold 里有 90 条通不过 isAclaim（英文无数字/关键词的合法命题），按它会误杀；
@@ -195,7 +195,7 @@ export function validateCandidate(raw, scenario) {
     const quote = typeof e?.quote === 'string' ? e.quote : '';
     // 空引文 fail-closed（B8-FIX2 / 审核 M14）：空串与全空白在 String.includes('') 的语义下
     // 会「恒命中」而绕过证据校验——去空白后为空一律判废，不给后面的 includes 机会
-    if (!quote.trim()) return { ok: false, reason: 'schema-invalid', detail: 'empty quote' };
+    if (!quote.trim()) return { ok: false, reason: 'schema-invalid', detail: 'empty-quote' };
     let event = null;
     if (e.eventId != null) {
       event = byId.get(e.eventId) ?? null;

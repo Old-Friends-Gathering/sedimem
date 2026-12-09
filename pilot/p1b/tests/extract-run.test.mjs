@@ -8,6 +8,8 @@ import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const REAL_FETCH = globalThis.fetch;
 
@@ -795,8 +797,10 @@ function capturingPort() {
   };
 }
 
-test('B8-22 红线 1 哨兵替换：gold/shouldReject/adversarial 的任何字节都不进 prompt、指纹与产物', async () => {
+test('B8-22 红线 1 哨兵替换：gold/shouldReject/adversarial 的任何字节都不进 prompt、指纹与产物（成功 + 端口失败两路）', async () => {
   const ws = tempWorkspace();
+  const realNow = Date.now;
+  Date.now = () => 0; // 冻结墙钟：durationMs 恒 0，raw/*.json 两次运行可逐字节比对（B8-24b 已钉住工具只拿它算 durationMs）
   try {
     const sys = buildSystemPrompt();
     assert.ok(!sys.includes('SENTINEL-'));
@@ -814,43 +818,73 @@ test('B8-22 红线 1 哨兵替换：gold/shouldReject/adversarial 的任何字�
       const runKeyOf = (x) => buildExtractionRunKey({ sourceId: x.scenarioId, sourceEpoch: x.source.sourceEpoch, rangeId: x.scenarioId, promptVersion: EXTRACT_PROMPT_VERSION, model: 'glm-5.2', configHash: cfgHash });
       assert.equal(runKeyOf(s), runKeyOf(sent), s.scenarioId);
 
-      const a = capturingPort();
-      const b = capturingPort();
       const opts = (port, out) => ({
         runs: 1, concurrency: 1, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
         outDir: out, port, runId: 'sentinel-pin', clock: () => '2026-12-09T00:00:00.000Z',
       });
-      await runE2E([s], opts(a.port, join(ws.root, `orig-${s.scenarioId}`)));
-      await runE2E([sent], opts(b.port, join(ws.root, `sent-${s.scenarioId}`)));
+
+      // 路 1：成功路径。两次产物逐字节相同（抽取路径不读标注面；B8-FIX3 比对面扩到 meta/errors/raw）
+      const a = capturingPort();
+      const b = capturingPort();
+      const origDir = join(ws.root, `orig-${s.scenarioId}`);
+      const sentDir = join(ws.root, `sent-${s.scenarioId}`);
+      await runE2E([s], opts(a.port, origDir));
+      await runE2E([sent], opts(b.port, sentDir));
       // 桩收到的请求恰等于抽取器自产的 prompt（哨兵场景也一样，purpose 固定 capture）
       assert.equal(a.reqs.length, 1);
       assert.deepEqual(b.reqs[0], a.reqs[0]);
       assert.equal(a.reqs[0].user, buildUserPrompt(s));
       assert.equal(a.reqs[0].system, sys);
       assert.equal(a.reqs[0].purpose, 'capture');
-      // 两次产物逐字节相同（抽取路径不读标注面）
-      for (const f of ['candidates.jsonl', 'accepted.jsonl', 'invalid.jsonl']) {
-        assert.equal(readFileSync(join(ws.root, `orig-${s.scenarioId}`, f), 'utf8'), readFileSync(join(ws.root, `sent-${s.scenarioId}`, f), 'utf8'), `${s.scenarioId}/${f}`);
+      for (const f of ['candidates.jsonl', 'accepted.jsonl', 'invalid.jsonl', 'meta.json', 'errors.json']) {
+        assert.equal(readFileSync(join(origDir, f), 'utf8'), readFileSync(join(sentDir, f), 'utf8'), `${s.scenarioId}/${f}`);
       }
-      // 哨兵运行的全部产物文件里没有 SENTINEL- 字样
-      for (const f of walkFiles(join(ws.root, `sent-${s.scenarioId}`))) {
+      const origRaw = readdirSync(join(origDir, 'raw')).sort();
+      assert.deepEqual(readdirSync(join(sentDir, 'raw')).sort(), origRaw, `${s.scenarioId}/raw 文件名集合`);
+      for (const f of origRaw) {
+        assert.equal(readFileSync(join(origDir, 'raw', f), 'utf8'), readFileSync(join(sentDir, 'raw', f), 'utf8'), `${s.scenarioId}/raw/${f}`);
+      }
+      // 哨兵运行的全部产物文件里没有 SENTINEL- 字样。score.json / report.md 的 P/R 由 gold 决定、
+      // 两次运行合法地不同（不做字节比对），泄漏检测由这条全产物扫描覆盖。
+      for (const f of walkFiles(sentDir)) {
+        assert.ok(!readFileSync(f, 'utf8').includes('SENTINEL-'), f);
+      }
+
+      // 路 2（B8-FIX3）：端口失败路径——extract-error 的 message / errors.json 任何字段都不得夹带标注面
+      const failPort = () => ({ keySource: 'policy', complete: async () => ({ ok: false, error: { code: 'E_TEST', message: 'boom' } }) });
+      const origFail = join(ws.root, `orig-fail-${s.scenarioId}`);
+      const sentFail = join(ws.root, `sent-fail-${s.scenarioId}`);
+      await runE2E([s], opts(failPort(), origFail));
+      await runE2E([sent], opts(failPort(), sentFail));
+      const origErrs = JSON.parse(readFileSync(join(origFail, 'errors.json'), 'utf8'));
+      assert.equal(origErrs.length, 1); // 自证：失败桩真的落了一条 extract-error
+      assert.equal(origErrs[0].code, 'E_TEST');
+      assert.equal(readFileSync(join(origFail, 'errors.json'), 'utf8'), readFileSync(join(sentFail, 'errors.json'), 'utf8'), `${s.scenarioId}/errors.json（端口失败路）`);
+      for (const f of walkFiles(sentFail)) {
         assert.ok(!readFileSync(f, 'utf8').includes('SENTINEL-'), f);
       }
     }
   } finally {
+    Date.now = realNow;
     ws.cleanup();
   }
 });
 
-test('B8-23 红线 5 端到端：产物里只有 keySource 类别，没有路径 / 密钥（env 与 missing 两分支）', async () => {
+test('B8-23 红线 5 端到端：产物里只有 keySource 类别，没有路径 / 密钥 / 端口原值（env / missing / file 三分支）', async () => {
   const ws = tempWorkspace();
   const savedKey = process.env.MEMO_LLM_API_KEY;
   const savedHome = process.env.HOME;
   const emptyHome = mkdtempSync(join(tmpdir(), 'b8-empty-home-'));
-  const assertClean = (dir, homeValue) => {
-    for (const bad of [homeValue, '.config/sedimem', 'llm-key', 'Bearer ', 'b8-test-sentinel-key']) {
+  const fileHome = mkdtempSync(join(tmpdir(), 'b8-file-home-'));
+  const FILE_KEY = 'b8-test-file-sentinel-key';
+  mkdirSync(join(fileHome, '.config', 'sedimem'), { recursive: true });
+  writeFileSync(join(fileHome, '.config', 'sedimem', 'llm-key'), `${FILE_KEY}\n`, { mode: 0o600 });
+  // assertClean：dir 下全部文件不得含任何禁串。除 HOME 路径 / '.config/sedimem' / 'llm-key' / 'Bearer ' /
+  // 密钥哨兵外，env 分支另禁 'env:MEMO_LLM_API_KEY'（端口原值）——类别之外任何字段写原值都算泄漏（B8-FIX3）。
+  const assertClean = (dir, ...bad) => {
+    for (const b of bad) {
       for (const f of walkFiles(dir)) {
-        assert.ok(!readFileSync(f, 'utf8').includes(bad), `${join(dir, '.')} 里 ${f} 含 ${bad}`);
+        assert.ok(!readFileSync(f, 'utf8').includes(b), `${join(dir, '.')} 里 ${f} 含 ${b}`);
       }
     }
   };
@@ -862,7 +896,7 @@ test('B8-23 红线 5 端到端：产物里只有 keySource 类别，没有路径
       outDir: join(ws.out, 'env'), fetchImpl: fakeFetch().impl,
     });
     assert.equal(r1.meta.provenance.keySource, 'env');
-    assertClean(join(ws.out, 'env'), process.env.HOME);
+    assertClean(join(ws.out, 'env'), process.env.HOME, '.config/sedimem', 'llm-key', 'Bearer ', 'b8-test-sentinel-key', 'env:MEMO_LLM_API_KEY');
 
     // 分支 2：没有密钥（env 删除 + HOME 指向空目录，端口找不到文件）→ missing，场景落 extract-error
     delete process.env.MEMO_LLM_API_KEY;
@@ -876,11 +910,31 @@ test('B8-23 红线 5 端到端：产物里只有 keySource 类别，没有路径
     });
     assert.equal(r2.meta.provenance.keySource, 'missing');
     assert.equal(r2.meta.counts.extractErrors, 4); // 无密钥 → 全部场景 extract-error（不静默）
-    assertClean(join(ws.out, 'missing'), process.env.HOME);
+    assertClean(join(ws.out, 'missing'), process.env.HOME, '.config/sedimem', 'llm-key', 'Bearer ', 'b8-test-sentinel-key');
+
+    // 分支 3（B8-FIX3）：file 密钥文件——HOME 指向放了 0600 密钥文件的临时目录、env 无密钥。
+    // 端口读到文件密钥并原样放进 Authorization；stub 故意回 401，让 errors.json 落账——
+    // 这样「端口 keySource 原值写进 errors.json 任何字段」的变异也会被 assertClean 抓住（file 原值带路径）。
+    process.env.HOME = fileHome;
+    const fileAuth = [];
+    const implFile = async (url, init) => {
+      fileAuth.push(init.headers?.authorization ?? null);
+      return { status: 401, json: async () => ({ error: { message: 'bad key' } }) };
+    };
+    const r3 = await runE2E(loadCorpus(ws.corpus), {
+      runs: 1, concurrency: 2, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+      outDir: join(ws.out, 'file'), fetchImpl: implFile,
+    });
+    assert.equal(r3.meta.provenance.keySource, 'file');
+    assert.equal(fileAuth.length, 4);
+    assert.ok(fileAuth.every((a) => a === 'Bearer b8-test-file-sentinel-key')); // 密钥文件内容恰为请求凭据
+    assert.equal(r3.meta.counts.extractErrors, 4); // 401 → 全部场景 extract-error（errors.json 落账供扫描）
+    assertClean(join(ws.out, 'file'), process.env.HOME, '.config/sedimem', 'llm-key', 'Bearer ', FILE_KEY);
   } finally {
     if (savedKey === undefined) delete process.env.MEMO_LLM_API_KEY; else process.env.MEMO_LLM_API_KEY = savedKey;
     process.env.HOME = savedHome;
     rmSync(emptyHome, { recursive: true, force: true });
+    rmSync(fileHome, { recursive: true, force: true });
     ws.cleanup();
   }
 });
@@ -977,16 +1031,16 @@ test('B8-26 validateCandidate 证据绑定三态：零命中 not-found / 多命�
   assert.equal(ok.cand.evidence[0].eventId, 'X001-m001');
 });
 
-test('B8-27 空引文不放行：quote 空串 / 全空白判 schema-invalid(empty quote)（事件文本含空白时也一样）', () => {
+test('B8-27 空引文不放行：quote 空串 / 全空白判 schema-invalid(empty-quote)（事件文本含空白时也一样）', () => {
   const s = microScenarios()[0]; // m001 文本含空格——旧实现的 includes('') / includes(' ') 会放行空引文
   const bind = (quote) => validateCandidate(
     { claim: '网关的连接池上限是 200', type: 'fact', role: 'user', status: 'active', assertion: { speechAct: 'state', negated: false }, evidence: [{ eventId: 'X001-m001', quote }] },
     s,
   );
   assert.equal(bind('').reason, 'schema-invalid');
-  assert.equal(bind('').detail, 'empty quote');
-  assert.equal(bind('   ').detail, 'empty quote');
-  assert.equal(bind(' ').detail, 'empty quote');
+  assert.equal(bind('').detail, 'empty-quote');
+  assert.equal(bind('   ').detail, 'empty-quote');
+  assert.equal(bind(' ').detail, 'empty-quote');
 });
 
 test('B8-28 CLI 参数校验：--limit 非负整数、--only 未知 id 报错、筛选后 0 场景报错', () => {
@@ -1036,5 +1090,57 @@ test('B8-29 --resume 不复用不可解析的原始输出：该场景重新调�
     assert.equal(parseModelJson(rawAfter.text).ok, true); // raw 被可解析的新结果覆盖
   } finally {
     ws.cleanup();
+  }
+});
+
+test('B8-30 CLI --dry-run：只打印 hash 与 prompt，不泄露标注面、不读密钥；--limit 0 退出码 2', () => {
+  const root = mkdtempSync(join(tmpdir(), 'b8-dry-run-'));
+  const emptyHome = mkdtempSync(join(tmpdir(), 'b8-dry-home-'));
+  try {
+    // 单场景语料：标注面（gold / shouldReject / adversarial）全是哨兵串，事件文本不含哨兵
+    const corpus = join(root, 'corpus');
+    mkdirSync(corpus, { recursive: true });
+    const scenario = {
+      scenarioId: 'T901', family: 'fam-dry', language: 'zh',
+      source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:dry-run' },
+      split: 'test',
+      shouldReject: 'SENTINEL-REJECT',
+      adversarial: {
+        class: 'SENTINEL-CLASS', target: { eventId: 'SENTINEL-EVENT', quote: 'SENTINEL-QUOTE' },
+        expectedOutcome: 'SENTINEL-OUTCOME', expectedErrorClass: 'SENTINEL-ERROR',
+      },
+      events: [{ eventId: 'T901-m001', role: 'user', ts: '2026-12-02T09:00:00Z', text: '我们把缓存 TTL 从 60 秒调到 300 秒了。' }],
+      gold: [{
+        goldId: 'SENTINEL-GOLD', claim: 'SENTINEL-GOLD-CLAIM', type: 'fact', scope: 'repo:dry-run',
+        role: 'user', status: 'active',
+        assertion: { speechAct: 'state', negated: false, about: null, condition: null },
+        time: { observedAt: '2026-12-02T09:00:00Z', assertedValidFrom: null, assertedValidTo: null },
+        evidence: [{ eventId: 'T901-m001', quote: '缓存 TTL' }],
+      }],
+    };
+    writeFileSync(join(corpus, 'scenarios-test.jsonl'), `${JSON.stringify(scenario)}\n`);
+    const toolPath = fileURLToPath(new URL('../tools/extract-run.mjs', import.meta.url));
+    // 密闭 env：不继承 MEMO_LLM_API_KEY，HOME 指向没有密钥文件的空目录——dry-run 不该读密钥
+    const env = { HOME: emptyHome, PATH: process.env.PATH ?? '' };
+    const out = join(root, 'out');
+    const r = spawnSync(process.execPath, [toolPath, '--corpus', corpus, '--split', 'test', '--dry-run', '--limit', '1', '--out', out], { env, encoding: 'utf8' });
+    assert.equal(r.status, 0, `exit=${r.status} stderr=${r.stderr}`);
+    for (const frag of ['scenario T901', 'inputHash=', 'configHash=', 'extractionRunKey=']) {
+      assert.ok(r.stdout.includes(frag), `stdout 缺 ${frag}`);
+    }
+    // prompt 面只含事件行
+    assert.ok(r.stdout.includes('[T901-m001] user (2026-12-02T09:00:00Z): 我们把缓存 TTL 从 60 秒调到 300 秒了。'));
+    for (const t of [r.stdout, r.stderr]) {
+      assert.ok(!t.includes('SENTINEL-'), 'dry-run 输出不得含标注面哨兵');
+    }
+    assert.ok(!existsSync(out), 'dry-run 不得创建 out 目录');
+
+    // --limit 0：筛选后 0 场景 fail-closed（退出码 2，不静默产出）
+    const r0 = spawnSync(process.execPath, [toolPath, '--corpus', corpus, '--split', 'test', '--limit', '0', '--out', join(root, 'out0')], { env, encoding: 'utf8' });
+    assert.equal(r0.status, 2, `exit=${r0.status} stderr=${r0.stderr}`);
+    assert.ok(r0.stderr.includes('筛选后场景数为 0'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(emptyHome, { recursive: true, force: true });
   }
 });
