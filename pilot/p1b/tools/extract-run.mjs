@@ -353,7 +353,6 @@ export async function completeWithRateLimitRetry(port, req, { sleep, retries = D
 // ── 场景级流程：R1 调模型 → 校验 → 真管线（ingest → decide → accept 才 commit）──
 
 async function extractOne(scenario, run, ctx) {
-  const rangeId = scenario.scenarioId;
   const inputHash = deriveInputHash(scenario);
   const extractionRunKey = ctx.extractionRunKeys.get(scenario.scenarioId);
   const rawPath = join(ctx.rawDir, `${scenario.scenarioId}.r${run}.json`);
