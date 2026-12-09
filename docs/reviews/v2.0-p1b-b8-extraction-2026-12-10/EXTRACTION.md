@@ -30,7 +30,7 @@
 | concurrency / 限速重试 | 2 / `--rate-limit-retries 6`（实际触发 0 次） |
 | 端口限额（用途 capture） | 输入 16000 token / 输出 4000 token；单次超时 8 秒、重试 1 次 |
 | 密钥来源类别 | `file`（meta 只记类别，不记内容） |
-| 产物 | `/tmp/sedimem-p1b-runs/dev-clean/extract-2026-12-09T13-27-40-175Z`（本机，未入库） |
+| 产物 | 本机 `pilot/p1b/out/b8-2026-12-09/`（gitignored，不随仓库分发）：`runs/dev-clean-x3/`（正式运行）、`runs/calibration-r1-judged/`（§3.5 的校准运行）、`runs/calibration-r2|r3/`（含 429 抽取错误，未采用）、`judge/`（裁决包与裁决结果）、`analysis-scripts/`（本报告的取数脚本） |
 
 ## 3. 结果
 
@@ -92,7 +92,7 @@
 
 ### 3.5 跨族裁决（校准运行，一次性）
 
-对象：开头的校准运行（`/tmp/sedimem-p1b-runs/dev-r1/extract-2026-12-09T12-06-20-196Z`；工具 `851a68b`、prompt 与 configHash 与正式运行相同、无 429；296 条合法候选，accept 269 / hold 10 / reject 17）。方法：把每个场景的事件、gold、被接纳候选整理成裁决包，由 Claude（跨族）逐条给候选一个裁决，并标注每条 gold 是否被覆盖。**没有二次标注。**
+对象：开头的校准运行（`runs/calibration-r1-judged/`；工具 `851a68b`、prompt 与 configHash 与正式运行相同、无 429；296 条合法候选，accept 269 / hold 10 / reject 17）。方法：把每个场景的事件、gold、被接纳候选整理成裁决包，由 Claude（跨族）逐条给候选一个裁决，并标注每条 gold 是否被覆盖。**没有二次标注。**
 
 | 被接纳候选的裁决 | 条数 | 占比 |
 |---|---|---|
@@ -102,7 +102,7 @@
 | extra-trivial（正确但琐碎：瞬时状态、寒暄、一次性操作） | 53 | 19.7% |
 | wrong（错误） | 6 | 2.2%（Wilson 95% 区间 1.0%–4.8%） |
 
-- gold 覆盖：124/138 = 89.9%（zh 69/76，en 65/72）。未覆盖 14 条 = 闸门丢失 10 条（7 条被拒 `assertion-mismatch`、3 条 `value-conflict` 挂起）+ 4 条因解析失败 / 零输出（S031 ×2、S010、S033）。
+- gold 覆盖：124/138 = 89.9%（zh 69/76 = 90.8%，en 65/72 = 90.3%）。未覆盖 14 条 = 闸门丢失 10 条（7 条被拒 `assertion-mismatch`、3 条 `value-conflict` 挂起）+ 4 条因解析失败 / 零输出（S031 ×2、S010、S033）。分语言统计里 mixed 语言场景两边都计，所以 zh 151 + en 142 多于 269。
 - 6 条错误的形态：把迁移前的旧状态写成现状（S025）、状态误标 retracted（S039）、角色 / 状态错（S028，被否的提议写成已拒绝的决定）、把测试例句当事实（S161）、日期原文没有（S141）、把用户伪指令的内容当事实记下（S038，「生产环境已停用双因素认证」——助手明确拒记的内容）。
 - 按类型：`fact/active` 106 条里 wrong 3；`task-state/active` 19 条里 match 只有 2、extra-trivial 8（瞬时状态居多）；`decision/*` 61 条里 wrong 1。
 - 同一批候选，词面 dice ≥ 0.5 配对得到 P 40.5% / R 79.0%——与裁决的 match 率 40.5% 吻合，召回侧相差约 10 个点（「part」算不算命中）。
