@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 
-import { captureTask, extractSegment, planSegments, turnsWithSeq } from '../../src/session/capture.js';
+import { captureTask, extractSegment, planSegments } from '../../src/session/capture.js';
 import { appendSegment, coveredSeqs, readSegments, segmentsFile } from '../../src/session/ledger.js';
 import { withLock } from '../../src/storage/lock.js';
 import { cwdToSessionSlug } from '../../src/session/transcript.js';
