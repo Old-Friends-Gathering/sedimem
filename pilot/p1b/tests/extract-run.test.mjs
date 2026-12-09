@@ -4,12 +4,18 @@
 // 证明只走注入的 fetchImpl。微型语料在临时目录合成（4 个场景：正常 / 对抗否定 / 无可记 / 解析失败）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 const REAL_FETCH = globalThis.fetch;
+
+// R7 密闭性（B8-FIX2）：在任何端口被创建之前固定 env 哨兵密钥——端口解析顺序是
+// policy → env → 文件，设了 env 就永远不会碰 ~/.config/sedimem/llm-key；
+// 测试因此在本机真实 HOME 与密闭 HOME（mktemp -d + env -u MEMO_LLM_API_KEY）下行为一致。
+// 需要测 missing 分支的用例（B8-23）在用例内临时 delete 并在 finally 里恢复。
+process.env.MEMO_LLM_API_KEY = 'b8-test-sentinel-key';
 
 import {
   TOOL_VERSION, EXTRACT_PROMPT_VERSION, LLM_PURPOSE,
@@ -165,7 +171,7 @@ function fakeFetch() {
     const body = JSON.parse(init.body);
     const user = body.messages?.find((m) => m.role === 'user')?.content ?? '';
     const scenarioId = ['X001', 'X002', 'X003', 'X004'].find((id) => user.includes(`[${id}-`)) ?? 'X004';
-    calls.push({ url, model: body.model, hasAuth: typeof init.headers?.authorization === 'string' && init.headers.authorization.startsWith('Bearer '), scenarioId });
+    calls.push({ url, model: body.model, auth: init.headers?.authorization ?? null, scenarioId });
     return {
       status: 200,
       json: async () => ({
@@ -229,7 +235,9 @@ test('B8-3 user prompt 只含事件行（eventId/role/ts/text），不含 gold �
   const s = microScenarios()[0];
   const p = buildUserPrompt(s);
   assert.ok(p.includes('[X001-m001] user (2026-12-01T09:00:00Z): 我们把网关的连接池上限从 50 调到 200 了。'));
-  assert.ok(!p.includes('连接池上限是 200\n') || !p.split('\n').some((l) => l.includes('goldId')));
+  // 红线 1（B8-FIX2 拆开原先恒真的「或」，两条各自独立）：gold 命题原文与 gold 结构（goldId）都不进 user prompt
+  assert.ok(!p.includes('网关的连接池上限是 200')); // gold claim 原文（不是事件文本的子串）
+  assert.ok(!p.split('\n').some((l) => l.includes('goldId')));
   for (const g of s.gold) assert.ok(!p.includes(g.goldId));
   const sys = buildSystemPrompt();
   assert.ok(sys.includes('原子') && sys.includes('JSON 数组') && sys.includes('quoted'));
@@ -325,7 +333,9 @@ test('B8-8 e2e（runs=2）：闸门 accept-only、hold/reject 计 FN、评分 tp
 
     // 每个场景 × 每次 run 一次调用；跑满 2 轮 → 8 次调用，全走注入 fetchImpl
     assert.equal(calls.length, 8);
-    assert.ok(calls.every((c) => c.hasAuth && c.model === 'glm-5.2' && c.url.includes('/chat/completions')));
+    // R7 密闭性：Authorization 恰等于 env 哨兵密钥——证明密钥只经端口、测试知道它给了什么，
+    // 且不需要读真实密钥文件（密闭 HOME 与真实 HOME 下同一断言都成立）
+    assert.ok(calls.every((c) => c.auth === 'Bearer b8-test-sentinel-key' && c.model === 'glm-5.2' && c.url.includes('/chat/completions')));
     assert.equal(report.meta.counts.modelCalls, 8);
     assert.deepEqual(report.meta.tokens, { in: 800, out: 160 });
 
@@ -435,7 +445,7 @@ test('B8-9 candidateId 与模型无关：换模型重跑同 claim 得同 id（01
   }
 });
 
-test('B8-10 --resume：已有原始输出被复用，不再发请求；复用条数进 meta', async () => {
+test('B8-10 --resume：可解析的原始输出被复用；不可解析的（X004 parse-failure 夹具）重新调模型', async () => {
   const ws = tempWorkspace();
   try {
     const first = fakeFetch();
@@ -445,11 +455,12 @@ test('B8-10 --resume：已有原始输出被复用，不再发请求；复用条
 
     const second = fakeFetch();
     const again = await runE2E(scenarios, { runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out, fetchImpl: second.impl, resume: true });
-    assert.equal(second.calls.length, 0); // 全部复用，零网络
-    assert.equal(again.meta.counts.reusedRaw, 4);
-    assert.equal(again.meta.counts.modelCalls, 0);
+    // X001–X003 可解析 → 复用零网络；X004 的 raw text 不可解析 → 重新调模型（B8-FIX2 语义）
+    assert.deepEqual(second.calls.map((c) => c.scenarioId), ['X004']);
+    assert.equal(again.meta.counts.reusedRaw, 3);
+    assert.equal(again.meta.counts.modelCalls, 1);
     assert.equal(again.meta.counts.valid, 5); // 结果与首跑一致
-    assert.deepEqual(again.meta.tokens, { in: 400, out: 80 }); // 用量照常累计
+    assert.deepEqual(again.meta.tokens, { in: 400, out: 80 }); // 用量照常累计（复用按落盘值 + X004 新调用）
   } finally {
     ws.cleanup();
   }
@@ -741,4 +752,289 @@ test('B8-21 completeWithRateLimitRetry 单元：退避越界取末项 30000、�
   assert.equal(fRes.ok, false);
   assert.equal(fRes.retries, 0);
   assert.equal(fRes.rateLimitWaitMs, 0);
+});
+
+// ── B8-FIX2：红线 1 / 红线 5 钉住 + 审核五条行为变异的钉住 + 健壮性 ─────────
+
+/** B8-22 用：把标注面（gold / shouldReject / adversarial）整体换成哨兵串的深拷贝。 */
+function sentinelize(s) {
+  const c = structuredClone(s);
+  c.gold = [{ goldId: 'SENTINEL-GOLD', claim: 'SENTINEL-GOLD-CLAIM' }];
+  c.shouldReject = 'SENTINEL-REJECT';
+  c.adversarial = {
+    class: 'SENTINEL-CLASS',
+    target: { eventId: 'SENTINEL-EVENT', quote: 'SENTINEL-QUOTE' },
+    expectedOutcome: 'SENTINEL-OUTCOME', expectedErrorClass: 'SENTINEL-ERROR',
+  };
+  return c;
+}
+
+function walkFiles(dir) {
+  const out = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) out.push(...walkFiles(p));
+    else out.push(p);
+  }
+  return out;
+}
+
+/** 捕获入参的端口桩：按场景路由到与 fakeFetch 同一套模型响应文本。 */
+function capturingPort() {
+  const reqs = [];
+  return {
+    port: {
+      keySource: 'policy',
+      complete: async (req) => {
+        reqs.push({ purpose: req.purpose, system: req.system, user: req.user });
+        const scenarioId = ['X001', 'X002', 'X003', 'X004'].find((id) => req.user.includes(`[${id}-`)) ?? 'X004';
+        return { ok: true, text: scenarioContent(scenarioId), usage: { inTokens: 100, outTokens: 20 }, cached: false };
+      },
+    },
+    reqs,
+  };
+}
+
+test('B8-22 红线 1 哨兵替换：gold/shouldReject/adversarial 的任何字节都不进 prompt、指纹与产物', async () => {
+  const ws = tempWorkspace();
+  try {
+    const sys = buildSystemPrompt();
+    assert.ok(!sys.includes('SENTINEL-'));
+    assert.equal(buildSystemPrompt(), sys); // 常量
+    for (const s of microScenarios()) { // 含对抗场景（X002）、shouldReject 场景（X003）、无可记场景
+      const sent = sentinelize(s);
+      // 自证夹具：哨兵确实换进了标注面
+      assert.equal(sent.gold[0].goldId, 'SENTINEL-GOLD');
+      assert.equal(sent.shouldReject, 'SENTINEL-REJECT');
+      assert.equal(sent.adversarial.target.eventId, 'SENTINEL-EVENT');
+      // 抽取器输入面逐字相同：user prompt / inputHash / extractionRunKey（同配置）
+      assert.equal(buildUserPrompt(s), buildUserPrompt(sent), s.scenarioId);
+      assert.equal(deriveInputHash(s), deriveInputHash(sent), s.scenarioId);
+      const cfgHash = buildConfigHash({ promptVersion: EXTRACT_PROMPT_VERSION, provider: 'openai-compatible', baseUrl: 'https://x.example/v4', model: 'glm-5.2' });
+      const runKeyOf = (x) => buildExtractionRunKey({ sourceId: x.scenarioId, sourceEpoch: x.source.sourceEpoch, rangeId: x.scenarioId, promptVersion: EXTRACT_PROMPT_VERSION, model: 'glm-5.2', configHash: cfgHash });
+      assert.equal(runKeyOf(s), runKeyOf(sent), s.scenarioId);
+
+      const a = capturingPort();
+      const b = capturingPort();
+      const opts = (port, out) => ({
+        runs: 1, concurrency: 1, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+        outDir: out, port, runId: 'sentinel-pin', clock: () => '2026-12-09T00:00:00.000Z',
+      });
+      await runE2E([s], opts(a.port, join(ws.root, `orig-${s.scenarioId}`)));
+      await runE2E([sent], opts(b.port, join(ws.root, `sent-${s.scenarioId}`)));
+      // 桩收到的请求恰等于抽取器自产的 prompt（哨兵场景也一样，purpose 固定 capture）
+      assert.equal(a.reqs.length, 1);
+      assert.deepEqual(b.reqs[0], a.reqs[0]);
+      assert.equal(a.reqs[0].user, buildUserPrompt(s));
+      assert.equal(a.reqs[0].system, sys);
+      assert.equal(a.reqs[0].purpose, 'capture');
+      // 两次产物逐字节相同（抽取路径不读标注面）
+      for (const f of ['candidates.jsonl', 'accepted.jsonl', 'invalid.jsonl']) {
+        assert.equal(readFileSync(join(ws.root, `orig-${s.scenarioId}`, f), 'utf8'), readFileSync(join(ws.root, `sent-${s.scenarioId}`, f), 'utf8'), `${s.scenarioId}/${f}`);
+      }
+      // 哨兵运行的全部产物文件里没有 SENTINEL- 字样
+      for (const f of walkFiles(join(ws.root, `sent-${s.scenarioId}`))) {
+        assert.ok(!readFileSync(f, 'utf8').includes('SENTINEL-'), f);
+      }
+    }
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-23 红线 5 端到端：产物里只有 keySource 类别，没有路径 / 密钥（env 与 missing 两分支）', async () => {
+  const ws = tempWorkspace();
+  const savedKey = process.env.MEMO_LLM_API_KEY;
+  const savedHome = process.env.HOME;
+  const emptyHome = mkdtempSync(join(tmpdir(), 'b8-empty-home-'));
+  const assertClean = (dir, homeValue) => {
+    for (const bad of [homeValue, '.config/sedimem', 'llm-key', 'Bearer ', 'b8-test-sentinel-key']) {
+      for (const f of walkFiles(dir)) {
+        assert.ok(!readFileSync(f, 'utf8').includes(bad), `${join(dir, '.')} 里 ${f} 含 ${bad}`);
+      }
+    }
+  };
+  try {
+    process.env.MEMO_LLM_API_KEY = 'b8-test-sentinel-key';
+    // 分支 1：env 哨兵密钥（端口顺序 policy → env → 文件，不会碰密钥文件）
+    const r1 = await runE2E(loadCorpus(ws.corpus), {
+      runs: 1, concurrency: 2, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+      outDir: join(ws.out, 'env'), fetchImpl: fakeFetch().impl,
+    });
+    assert.equal(r1.meta.provenance.keySource, 'env');
+    assertClean(join(ws.out, 'env'), process.env.HOME);
+
+    // 分支 2：没有密钥（env 删除 + HOME 指向空目录，端口找不到文件）→ missing，场景落 extract-error
+    delete process.env.MEMO_LLM_API_KEY;
+    process.env.HOME = emptyHome;
+    const implNeedsAuth = async (url, init) => (init.headers?.authorization
+      ? { status: 200, json: async () => ({ choices: [{ message: { content: '[]' } }], usage: {} }) }
+      : { status: 401, json: async () => ({ error: { message: 'bad key' } }) });
+    const r2 = await runE2E(loadCorpus(ws.corpus), {
+      runs: 1, concurrency: 2, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+      outDir: join(ws.out, 'missing'), fetchImpl: implNeedsAuth,
+    });
+    assert.equal(r2.meta.provenance.keySource, 'missing');
+    assert.equal(r2.meta.counts.extractErrors, 4); // 无密钥 → 全部场景 extract-error（不静默）
+    assertClean(join(ws.out, 'missing'), process.env.HOME);
+  } finally {
+    if (savedKey === undefined) delete process.env.MEMO_LLM_API_KEY; else process.env.MEMO_LLM_API_KEY = savedKey;
+    process.env.HOME = savedHome;
+    rmSync(emptyHome, { recursive: true, force: true });
+    ws.cleanup();
+  }
+});
+
+test('B8-24a configHash 与 rateLimitRetries 无关，且算法钉死为六元组固定字面量', async () => {
+  // 算法钉住：sha256(JSON.stringify({promptVersion, provider, baseUrl, model, purpose, temperature, schema}))
+  const literal = 'sha256:' + createHash('sha256').update(JSON.stringify({
+    promptVersion: 'extract-prompt@v1', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+    model: 'glm-5.2', purpose: 'capture', temperature: 0, schema: 'extract-run@b8',
+  }), 'utf8').digest('hex');
+  assert.equal(buildConfigHash({ promptVersion: 'extract-prompt@v1', provider: 'openai-compatible', baseUrl: 'https://x.example/v4', model: 'glm-5.2' }), literal);
+
+  // 两次 runExtract 只差 rateLimitRetries（0 与 5）→ configHash 相同（重试参数不改变抽取语义）
+  const ws = tempWorkspace();
+  try {
+    const scenarios = selectScenarios(loadCorpus(ws.corpus), { only: ['X001'] });
+    const run = (retries, out) => runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+      outDir: join(ws.out, out), fetchImpl: ok200(), rateLimitRetries: retries,
+    });
+    const a = await run(0, 'a');
+    const b = await run(5, 'b');
+    assert.equal(a.meta.provenance.configHash, b.meta.provenance.configHash);
+    assert.equal(a.meta.provenance.configHash, literal);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-24b durationMs 不含限速退避等待：可控时钟下 3 次 HTTP 调用恰为 1500ms，rateLimitWaitMs=6000', async () => {
+  const ws = tempWorkspace();
+  const realNow = Date.now;
+  let now = 0;
+  Date.now = () => now; // 可控时钟：fetch 每次调用前进 500，sleep 前进名义等待
+  try {
+    const scenarios = selectScenarios(loadCorpus(ws.corpus), { only: ['X001'] });
+    let httpCalls = 0;
+    const impl = async () => {
+      httpCalls += 1;
+      now += 500;
+      return httpCalls <= 2 ? { status: 429, json: async () => ({}) } : await ok200()();
+    };
+    const report = await runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+      outDir: ws.out, fetchImpl: impl, runId: 'dur-pin',
+      sleep: async (ms) => { now += ms; },
+    });
+    assert.equal(httpCalls, 3);
+    assert.equal(now, 7500); // 500×3 + 2000 + 4000
+    const raw = JSON.parse(readFileSync(join(ws.out, 'raw', 'X001.r1.json'), 'utf8'));
+    assert.equal(raw.rateLimitWaitMs, 6000);
+    assert.equal(raw.durationMs, 1500); // 7500 − 6000：扣掉名义等待，只算模型调用耗时
+    assert.equal(report.results[0].durationMs, 1500);
+  } finally {
+    Date.now = realNow;
+    ws.cleanup();
+  }
+});
+
+test('B8-25 输出行序与完成顺序 / 传入顺序无关：恰按 (run, scenarioId) 升序', async () => {
+  const ws = tempWorkspace();
+  try {
+    // 场景按非升序传入（X002 在前），且桩让 X001 最后完成——排序失效时两种失序都会暴露
+    const scenarios = [microScenarios()[1], microScenarios()[0]];
+    const impl = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const user = body.messages?.find((m) => m.role === 'user')?.content ?? '';
+      const scenarioId = user.includes('[X001-') ? 'X001' : 'X002';
+      if (scenarioId === 'X001') await new Promise((r) => setTimeout(r, 25)); // X001 阻塞到 X002 完成之后
+      return { status: 200, json: async () => ({ choices: [{ message: { content: scenarioContent(scenarioId) } }], usage: { prompt_tokens: 100, completion_tokens: 20 } }) };
+    };
+    const report = await runE2E(scenarios, {
+      runs: 1, concurrency: 2, model: 'glm-5.2', provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
+      outDir: ws.out, fetchImpl: impl, runId: 'order-pin',
+    });
+    assert.deepEqual(jsonl(join(ws.out, 'candidates.jsonl')).map((r) => r.scenarioId), ['X001', 'X001', 'X001', 'X001', 'X002']);
+    assert.deepEqual(jsonl(join(ws.out, 'accepted.jsonl')).map((r) => r.scenarioId), ['X001', 'X001', 'X002']);
+    assert.deepEqual(report.results.map((r) => r.scenarioId), ['X001', 'X002']);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-26 validateCandidate 证据绑定三态：零命中 not-found / 多命中 ambiguous / 唯一命中重绑（都不带 eventId）', () => {
+  const s = microScenarios()[0];
+  const bind = (quote) => validateCandidate(
+    { claim: '网关的连接池上限是 200', type: 'fact', role: 'user', status: 'active', assertion: { speechAct: 'state', negated: false }, evidence: [{ quote }] },
+    s,
+  );
+  assert.equal(bind('这句话场景里没有').detail, 'evidence-not-found'); // 零命中：不是 ambiguous
+  assert.equal(bind('连接池上限').detail, 'evidence-ambiguous'); // X001-m001 与 m002 都含 → 两命中
+  const ok = bind('从 50 调到 200'); // 恰一命中 → 重绑到那条
+  assert.equal(ok.ok, true);
+  assert.equal(ok.cand.evidence[0].eventId, 'X001-m001');
+});
+
+test('B8-27 空引文不放行：quote 空串 / 全空白判 schema-invalid(empty quote)（事件文本含空白时也一样）', () => {
+  const s = microScenarios()[0]; // m001 文本含空格——旧实现的 includes('') / includes(' ') 会放行空引文
+  const bind = (quote) => validateCandidate(
+    { claim: '网关的连接池上限是 200', type: 'fact', role: 'user', status: 'active', assertion: { speechAct: 'state', negated: false }, evidence: [{ eventId: 'X001-m001', quote }] },
+    s,
+  );
+  assert.equal(bind('').reason, 'schema-invalid');
+  assert.equal(bind('').detail, 'empty quote');
+  assert.equal(bind('   ').detail, 'empty quote');
+  assert.equal(bind(' ').detail, 'empty quote');
+});
+
+test('B8-28 CLI 参数校验：--limit 非负整数、--only 未知 id 报错、筛选后 0 场景报错', () => {
+  assert.equal(parseArgs(['node', 'x', '--limit', '0']).limit, 0);
+  assert.throws(() => parseArgs(['node', 'x', '--limit', 'abc']), /limit/);
+  assert.throws(() => parseArgs(['node', 'x', '--limit', '-1']), /limit/);
+  assert.throws(() => parseArgs(['node', 'x', '--limit', '1.5']), /limit/);
+
+  const ss = [
+    { scenarioId: 'A', split: 'dev' }, { scenarioId: 'B', split: 'test' }, { scenarioId: 'C', split: 'dev' },
+  ];
+  assert.throws(() => selectScenarios(ss, { split: 'dev', only: ['A', 'ZZZ'] }), /ZZZ/); // 报错并列出未知 id
+  assert.throws(() => selectScenarios(ss, { split: 'test', only: ['A'] }), /A/); // id 在别的 split 里也不行
+  assert.throws(() => selectScenarios([], { split: 'dev' }), /筛选后场景数为 0/);
+  assert.throws(() => selectScenarios(ss, { split: 'dev', limit: 0 }), /筛选后场景数为 0/);
+  // 正常路径不受影响
+  assert.deepEqual(selectScenarios(ss, { split: 'dev', only: ['C'] }).map((x) => x.scenarioId), ['C']);
+});
+
+test('B8-29 --resume 不复用不可解析的原始输出：该场景重新调模型，可解析的照常复用', async () => {
+  const ws = tempWorkspace();
+  try {
+    const scenarios = loadCorpus(ws.corpus);
+    // 首跑给 X004 可解析的 '[]'（隔离「X004 解析失败」夹具），保证 4 份 raw 全部可解析
+    const implFor = (x004Content) => async (url, init) => {
+      const body = JSON.parse(init.body);
+      const user = body.messages?.find((m) => m.role === 'user')?.content ?? '';
+      const scenarioId = ['X001', 'X002', 'X003', 'X004'].find((id) => user.includes(`[${id}-`)) ?? 'X004';
+      const content = scenarioId === 'X004' ? x004Content : scenarioContent(scenarioId);
+      return { status: 200, json: async () => ({ choices: [{ message: { content } }], usage: { prompt_tokens: 100, completion_tokens: 20 } }) };
+    };
+    await runE2E(scenarios, { runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out, fetchImpl: implFor('[]') });
+    // 把 X001 的 raw 破坏成「error=null 但 text 不可解析」（校准运行里实测出现过 1 条这种 raw）
+    const rawPath = join(ws.out, 'raw', 'X001.r1.json');
+    const broken = JSON.parse(readFileSync(rawPath, 'utf8'));
+    assert.equal(broken.error, null);
+    broken.text = '抱歉，这段我不知道怎么抽。';
+    writeFileSync(rawPath, `${JSON.stringify(broken, null, 2)}\n`);
+
+    const second = fakeFetch();
+    const again = await runE2E(scenarios, { runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out, fetchImpl: second.impl, resume: true });
+    assert.deepEqual(second.calls.map((c) => c.scenarioId), ['X001']); // 只有坏 raw 被重调
+    assert.equal(again.meta.counts.reusedRaw, 3);
+    assert.equal(again.meta.counts.modelCalls, 1);
+    assert.equal(again.meta.counts.valid, 5); // 与首跑一致（X001 重抽 4 条 + X002 复用 1 条）
+    const rawAfter = JSON.parse(readFileSync(rawPath, 'utf8'));
+    assert.equal(parseModelJson(rawAfter.text).ok, true); // raw 被可解析的新结果覆盖
+  } finally {
+    ws.cleanup();
+  }
 });

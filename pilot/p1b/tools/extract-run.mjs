@@ -159,7 +159,7 @@ export function resolveSpan(event, quote) {
  * 单条模型候选的结构校验（09 §2 R2 口径，进管线之前）。
  * 返回 {ok:true, cand} 或 {ok:false, reason:'schema-invalid', detail}。
  * detail 闭集：bad-shape / bad-type / bad-role / bad-status / bad-speech-act / bad-speaker /
- *   empty-claim / granularity / no-evidence / evidence-not-found / evidence-ambiguous。
+ *   empty-claim / granularity / no-evidence / empty quote / evidence-not-found / evidence-ambiguous。
  * 粒度：复用 p1a granularity-check.mjs 的 isAtomic（granularity@v2，不自造第二套）——复合命题判废。
  *   说明：06 A3 的 isAclaim / claim-too-long 不作硬校验——其「稳定信息」词表是中文偏向，
  *   实测语料 353 条 gold 里有 90 条通不过 isAclaim（英文无数字/关键词的合法命题），按它会误杀；
@@ -193,7 +193,9 @@ export function validateCandidate(raw, scenario) {
   const evidence = [];
   for (const e of rawEvs) {
     const quote = typeof e?.quote === 'string' ? e.quote : '';
-    if (!quote) return { ok: false, reason: 'schema-invalid', detail: 'evidence-not-found' };
+    // 空引文 fail-closed（B8-FIX2 / 审核 M14）：空串与全空白在 String.includes('') 的语义下
+    // 会「恒命中」而绕过证据校验——去空白后为空一律判废，不给后面的 includes 机会
+    if (!quote.trim()) return { ok: false, reason: 'schema-invalid', detail: 'empty quote' };
     let event = null;
     if (e.eventId != null) {
       event = byId.get(e.eventId) ?? null;
@@ -356,13 +358,15 @@ async function extractOne(scenario, run, ctx) {
   const extractionRunKey = ctx.extractionRunKeys.get(scenario.scenarioId);
   const rawPath = join(ctx.rawDir, `${scenario.scenarioId}.r${run}.json`);
 
-  // 原始输出复用（--resume）：已有且非错误的原始输出直接复用，不再调模型；被复用条数记进 meta
+  // 原始输出复用（--resume）：已有、非错误且**可解析**的原始输出直接复用，不再调模型；
+  // error=null 但 text 解析失败的 raw（校准运行里实测出现过 1 条）重跑时要重新调模型；
+  // 被复用条数记进 meta
   let call = null;
   let reused = false;
   if (ctx.resume && existsSync(rawPath)) {
     try {
       const prev = JSON.parse(readFileSync(rawPath, 'utf8'));
-      if (prev && prev.error == null && typeof prev.text === 'string') {
+      if (prev && prev.error == null && typeof prev.text === 'string' && parseModelJson(prev.text).ok) {
         call = prev;
         reused = true;
       }
@@ -452,6 +456,11 @@ async function extractOne(scenario, run, ctx) {
         opId: `${ctx.runId}-r${run}-${scenario.scenarioId}-op${opSeq}`,
         expected: { candidateVersion: r.candidateVersion, evidenceHash: r.evidenceHash, expectedTruthRevision: r.expectedTruthRevision },
       });
+      // fail-closed（B8-FIX2 / 审核次要项）：非 committed 的提交不许把候选记成 accepted——
+      // 当前管线不会触发（decide=accept 后 commit 必 committed），守卫防未来回归
+      if (commit.kind !== 'committed') {
+        throw new Error(`commit.kind=${commit.kind} 非 committed（scenarioId=${scenario.scenarioId} candidateId=${item.candidateId}）：未提交的候选不得写入 accepted.jsonl`);
+      }
       accepted.push({ ...record, commitKind: commit.kind, recordId: commit.recordId ?? null });
     }
   });
@@ -516,8 +525,20 @@ export function aggregateRuns(perRunMetrics) {
 export function selectScenarios(scenarios, { split = 'dev', only = null, limit = null } = {}) {
   let list = scenarios;
   if (split !== 'all') list = list.filter((s) => s.split === split);
-  if (only && only.length > 0) list = list.filter((s) => only.includes(s.scenarioId));
+  if (only && only.length > 0) {
+    // CLI 参数校验（B8-FIX2）：--only 的 id 必须都在所选 split 里，否则报错并列出未知 id
+    const known = new Set(list.map((s) => s.scenarioId));
+    const unknown = only.filter((id) => !known.has(id));
+    if (unknown.length > 0) {
+      throw new Error(`--only 含不在 split=${split} 里的场景 id：${unknown.join(', ')}；可选：${[...known].join(', ') || '（无）'}`);
+    }
+    list = list.filter((s) => only.includes(s.scenarioId));
+  }
   if (limit != null) list = list.slice(0, limit);
+  if (list.length === 0) {
+    // fail-closed：筛选后 0 场景时报错退出，不静默产出 P/R 为 null 的空产物
+    throw new Error(`筛选后场景数为 0（split=${split}${only?.length ? `，only=${only.join(',')}` : ''}${limit != null ? `，limit=${limit}` : ''}），不产出空评测结果`);
+  }
   return list;
 }
 
@@ -791,6 +812,7 @@ export function parseArgs(argv, { env = process.env } = {}) {
   if (!Number.isInteger(out.runs) || out.runs < 1) throw new Error('--runs 必须是正整数');
   if (!Number.isInteger(out.concurrency) || out.concurrency < 1) throw new Error('--concurrency 必须是正整数');
   if (!Number.isInteger(out.rateLimitRetries) || out.rateLimitRetries < 0) throw new Error('--rate-limit-retries 必须是非负整数（0 = 关闭限速重试）');
+  if (out.limit != null && (!Number.isInteger(out.limit) || out.limit < 0)) throw new Error('--limit 必须是非负整数');
   out.model = out.model ?? (env.MEMO_LLM_MODEL ?? '');
   return out;
 }
@@ -815,7 +837,13 @@ async function main() {
   const baseUrl = process.env.MEMO_LLM_BASE_URL ?? '';
   const model = args.model || process.env.MEMO_LLM_MODEL || '';
   const scenariosAll = loadCorpusDir(args.corpus);
-  const scenarios = selectScenarios(scenariosAll, { split: args.split, only: args.only, limit: args.limit });
+  let scenarios;
+  try {
+    scenarios = selectScenarios(scenariosAll, { split: args.split, only: args.only, limit: args.limit });
+  } catch (e) {
+    process.stderr.write(`${e.message}\n`);
+    process.exit(2);
+  }
 
   const configHash = buildConfigHash({ promptVersion: EXTRACT_PROMPT_VERSION, provider, baseUrl, model });
 

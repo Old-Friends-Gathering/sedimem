@@ -32,6 +32,8 @@
 | 密钥来源类别 | `file`（meta 只记类别，不记内容） |
 | 产物 | 本机 `pilot/p1b/out/b8-2026-12-09/`（gitignored，不随仓库分发）：`runs/dev-clean-x3/`（正式运行）、`runs/calibration-r1-judged/`（§3.5 的校准运行）、`runs/calibration-r2|r3/`（含 429 抽取错误，未采用）、`runs/smoke-4scenarios/`（§9）、`judge/`（裁决包与裁决结果）、`analysis-scripts/`（本报告的取数脚本） |
 
+正式运行之后工具又有一轮修订（独立审核 F 之后）：空引文判废、`--resume` 不复用不可解析的原始输出、CLI 参数校验、`commit.kind` 守卫、测试补到 30 条并在无密钥的密闭环境下全过。对既有原始输出核对过：空引文 0 条；`error=null` 但不可解析的原始输出 2 条（正式运行 S079#r1、校准运行 r1 的 S031#r1，都已记为 extract-error）——这轮修订不改变本报告的数字，只是日后对同一目录 `--resume` 会为这两条重发调用。
+
 ## 3. 结果
 
 ### 3.1 放行口径（闸门后；hold 计入 FN；逐字配对）
