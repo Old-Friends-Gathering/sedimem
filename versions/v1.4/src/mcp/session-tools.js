@@ -10,6 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 // 会话工具（v0.6 W2）：MCP 侧直接复用 session 数据层与 CLI 的晋升白名单，入口层只做参数校验
 import { coded } from '../core/errors.js';
+import { resolveScope } from '../core/scope.js';
 import {
   isSessionScope, startSession, sessionStatus, sweepSessions,
   resolveParentScope,
@@ -18,7 +19,7 @@ import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../sessio
 import { closeSessionWithPromotion } from '../session/cli-support.js';
 import { maybeAutoCapture } from '../session/auto-capture.js';
 import { detectHarnessEnv, AMBIGUOUS_HARNESS } from '../session/harnesses.js';
-import { readSegments } from '../session/ledger.js';
+import { readSegments, taskExists } from '../session/ledger.js';
 import { briefJson, readTaskMeta, renderBriefText } from '../session/ledger-brief.js';
 import {
   clientKey,
@@ -78,15 +79,6 @@ const LEDGER_TASK_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** 账本工具硬超时：文件读都在本地，15s 仍无结果说明磁盘/锁异常，直接失败而不是挂住 agent。 */
 const LEDGER_TOOL_TIMEOUT_MS = 15000;
 
-/** 任务存在判定（与 web/api/task-ledger.js 同口径：账本三件套或 v1.2 前登记文件任一存在）。 */
-function ledgerTaskExists(taskId) {
-  const dir = path.join(MEMO_HOME, 'sessions', taskId);
-  return existsSync(path.join(dir, 'meta.json'))
-    || existsSync(path.join(dir, 'segments.jsonl'))
-    || existsSync(path.join(dir, 'index.json'))
-    || existsSync(path.join(MEMO_HOME, 'sessions', `${taskId}.json`));
-}
-
 /**
  * 解析账本工具的目标任务：`scope`（session:<id>）优先，否则 `task`；两者都给时必须指向同一任务。
  * 不接受「缺省用当前 scope」——账本工具是只读的，静默落到某个分库上比报错更危险。
@@ -115,7 +107,7 @@ function resolveLedgerTaskArg(a) {
   if (taskId === null) {
     throw coded('E_INVALID_ARG', 'task 与 scope 至少给一个（task 形如 20261114-2221-6a5b，scope 形如 session:<id>）');
   }
-  if (!ledgerTaskExists(taskId)) {
+  if (!taskExists(MEMO_HOME, taskId)) {
     throw coded('E_NOT_FOUND', `任务 ${taskId} 不存在（${path.join(MEMO_HOME, 'sessions', taskId)} 与登记文件均缺失）`);
   }
   return taskId;
@@ -174,7 +166,6 @@ async function mainScopeFor(state, sessionScope, meta) {
   if (parentScope) return parentScope;
   if (sessionOrigins.has(sessionScope)) return sessionOrigins.get(sessionScope);
   if (!isSessionScope(state.scope)) return state.scope;
-  const { resolveScope } = await import('../core/scope.js');
   return resolveScope({ cwd: process.cwd(), env: process.env });
 }
 
@@ -203,7 +194,6 @@ async function closeSessionTool(a, state) {
       let mainScope = await mainScopeFor(state, scope, status.meta);
       if (isSessionScope(mainScope)) mainScope = resolveParentScope(MEMO_HOME, scope, status.meta).parentScope || state.scope;
       if (isSessionScope(mainScope)) {
-        const { resolveScope } = await import('../core/scope.js');
         mainScope = resolveScope({ cwd: process.cwd(), env: {} }).scope;
       }
       await restoreScopeAfterClose(state, scope, mainScope);
@@ -284,7 +274,6 @@ export function makeServiceFacade(state) {
  * 否则 DSH 把 scope 切到 A 之后，Claude 在项目 B 启动也会读到 A（跨项目污染）。
  */
 export async function initConnScope(client) {
-  const { resolveScope } = await import('../core/scope.js');
   let st = initScopeStateFrom({ memoHome: MEMO_HOME, cwd: process.cwd(), env: process.env, resolveScope, client });
   if (isSessionScope(st.scope)) {
     const svc = await getService(st.scope);
@@ -315,7 +304,6 @@ export async function scopeToolHandler(a, ctx) {
       structured: { scope: ctx.scope, source: ctx.scopeSource, client: clientKey(ctx.client), memoHome: MEMO_HOME },
     };
   }
-  const { resolveScope } = await import('../core/scope.js');
   const next = resolveUseTarget({ scope: a.scope, path: a.path, resolveScope });
   const svc = await getService(next); // 先建好；建失败则不改状态（fail-loud）
   if (isSessionScope(next)) {

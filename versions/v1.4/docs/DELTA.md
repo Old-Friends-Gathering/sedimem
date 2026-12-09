@@ -94,3 +94,22 @@ v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快
    一个 service），close 逐个等解析再关、单个失败不拖累其它，建失败摘掉坏缓存（下次调用重试）。
    补上后暴露退出编排的双重进入（SIGTERM / SIGINT 时 `rl.close()` 同步触发 `'close'`，两路各进一次
    收尾，后者立刻 `process.exit(0)` 截断前者的 flush）→ `drainAndExit` 改成单飞。
+
+## v1.4.6 附记（缺陷修正 + 去重，2026-12）
+
+三处**既有**缺陷（v1.4.5 合并后的独立审核指出、当时刻意没动，issue #295）+ 一轮小去重：
+
+1. SIGHUP 不走收尾——信号收尾只挂了 `SIGINT` / `SIGTERM`，关终端杀进程时「退出前落盘」不生效。
+   `SIGHUP` 挂同一个 `shutdown`；真实进程用例矩阵加入 SIGHUP 一路（修复前红：被信号杀死而非正常退出）。
+2. `/api/graph` 的 supersedes 边「记录自身字段」来源恒取不到——用聚合节点 id（`AGG:*`）查以记录 id
+   为键的 `fullById` 恒 miss，边只来自事件流一路。改为遍历 `picked` 取 `full.supersedes`、newId 传
+   记录 id；与事件流一路共用同一个 `seen` 去重。用例：事件流不可读时恰一条（修复前 0 条）；可读时
+   两路去重仍恰一条。
+3. embedder 的 CodeQL 行内抑制注释拆成两行、不紧贴 `fetch`，未被识别。合并成紧贴单行、理由保留
+   （本地无 CodeQL，合并后以 PR 告警为准）。
+
+去重（Q2 上限 22000 零余量，先净减 25 行再放修正，最终 21980/22000）：两份任务存在判定收敛为
+`session/ledger.js` 的 `taskExists`；两份宿主转录探测收敛为 `probeHostStat`；四处 `core/scope.js`
+动态 import 改静态；`write-gate` 删除本地 `isUnstructured`、改用 `conflict.js` 导出（可达输入等价）。
+行为快照与基线逐叶相同（除版本号与日历日期噪声）。已知未做（保持既有行为）：`withLock` 15 秒
+超时 < 陈旧线 30 秒、`dropService` 孤儿 service、退出不等在途 watcher / 派生 tick。

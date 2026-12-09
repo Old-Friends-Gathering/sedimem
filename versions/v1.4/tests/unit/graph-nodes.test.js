@@ -144,3 +144,47 @@ test('apiGraph：单条 get 抛错不拖垮请求，失败的记录走回退分�
   assert.equal(g.edges.filter((e) => e.type === 'disputed-with').length, 0, 'disputed 记录取不到 → 不出 disputed-with 边（回退分支）');
   assert.ok(g.nodes.every((n) => (n.predicates ?? []).includes('cache')), '可读记录的 predicate 仍进节点详情');
 });
+
+test('supersedes 边（记录自身字段来源）：事件流不可读时仍恰有一条（#295）', async () => {
+  const ctx = await setup();
+  try {
+    // 用非结构化记录（不传 subject）：supersede 会继承旧记录的 subject，同 subject 的两条记录
+    // 会聚成同一个 AGG 节点（a === b 被跳过），这条边就画不出来了；非结构化各自成点（R:<id>）。
+    const w1 = await ctx.service.write({ text: '部署端口原来是 8080', kind: 'fact', source: { agent: 'test' } });
+    const sup = await ctx.service.supersede({ oldId: w1.record.id, value: '9090', text: '部署端口改成 9090', source: { agent: 'test' } });
+    assert.equal(sup.record.supersedes, w1.record.id, '前提：新记录带 supersedes 字段');
+    // 事件流不可读（#295 场景）：supersedes 边只能靠记录自身的 supersedes 字段画出来
+    ctx.service.events = async () => { throw new Error('simulated events unreadable'); };
+    const g = await (await fetch(`${ctx.base}api/graph?limit=300&days=90`)).json();
+    assert.equal(g.ok, true);
+    const supEdges = g.edges.filter((e) => e.type === 'supersedes');
+    assert.equal(supEdges.length, 1, `应恰有一条 supersedes 边（现有边：${JSON.stringify(g.edges)}）`);
+    const nodeByRecordId = new Map();
+    for (const n of g.nodes) for (const c of n.chain ?? []) nodeByRecordId.set(c.id, n.id);
+    assert.equal(supEdges[0].from, nodeByRecordId.get(w1.record.id), 'from 应是旧记录所在节点');
+    assert.equal(supEdges[0].to, nodeByRecordId.get(sup.record.id), 'to 应是新记录所在节点');
+    assert.notEqual(supEdges[0].from, supEdges[0].to, '两端必须是不同节点');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('supersedes 边：事件流可读时记录字段与审计事件两路去重，仍恰一条（#295）', async () => {
+  const ctx = await setup();
+  try {
+    const w1 = await ctx.service.write({ text: '缓存阈值原来是 0.85', kind: 'fact', source: { agent: 'test' } });
+    const sup = await ctx.service.supersede({ oldId: w1.record.id, value: '0.80', text: '缓存阈值改成 0.80', source: { agent: 'test' } });
+    // 事件流可读：op=supersede 事件（id=旧 id，detail.by=新 id）与记录自身 supersedes 字段指向同一条边，
+    // 共用同一个 seen 去重 → 不能翻倍。
+    const g = await (await fetch(`${ctx.base}api/graph?limit=300&days=90`)).json();
+    assert.equal(g.ok, true);
+    const supEdges = g.edges.filter((e) => e.type === 'supersedes');
+    assert.equal(supEdges.length, 1, `应恰有一条 supersedes 边，不得因两路来源重复（现有边：${JSON.stringify(g.edges)}）`);
+    const nodeByRecordId = new Map();
+    for (const n of g.nodes) for (const c of n.chain ?? []) nodeByRecordId.set(c.id, n.id);
+    assert.equal(supEdges[0].from, nodeByRecordId.get(w1.record.id));
+    assert.equal(supEdges[0].to, nodeByRecordId.get(sup.record.id));
+  } finally {
+    await ctx.close();
+  }
+});

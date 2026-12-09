@@ -64,6 +64,19 @@ function taskDir(memoHome, taskId) {
 }
 
 /**
+ * 任务存在判定：账本目录（meta/segments/index 任一）或 v1.2 之前的登记文件
+ * `sessions/<taskId>.json` 存在即视为存在。空任务（只有 meta、还没有段）也要能打开，
+ * 所以不能只按 segments.jsonl 判断。
+ */
+export function taskExists(memoHome, taskId) {
+  const dir = taskDir(memoHome, taskId);
+  return existsSync(path.join(dir, 'meta.json'))
+    || existsSync(path.join(dir, 'segments.jsonl'))
+    || existsSync(path.join(dir, 'index.json'))
+    || existsSync(path.join(memoHome, 'sessions', `${taskId}.json`));
+}
+
+/**
  * segments.jsonl 绝对路径。
  * @param {string} memoHome
  * @param {string} taskId

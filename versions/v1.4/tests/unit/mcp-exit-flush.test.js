@@ -82,9 +82,9 @@ async function writeSearchThenEnd(endMode) {
   }
 }
 
-for (const mode of ['eof', 'SIGTERM', 'SIGINT']) {
-  test(`MCP server 经 ${mode === 'eof' ? 'stdin EOF' : mode} 退出前把检索累计的 hits 落盘（#292）`,
-    // Windows 上 kill(SIGTERM / SIGINT) 不经信号处理器直接终止进程，只有 EOF 一路可测
+for (const mode of ['eof', 'SIGTERM', 'SIGINT', 'SIGHUP']) {
+  test(`MCP server 经 ${mode === 'eof' ? 'stdin EOF' : mode} 退出前把检索累计的 hits 落盘（#292/#295）`,
+    // Windows 上 kill(SIGTERM / SIGINT / SIGHUP) 不经信号处理器直接终止进程，只有 EOF 一路可测
     { skip: process.platform === 'win32' && mode !== 'eof' }, async () => {
     const r = await writeSearchThenEnd(mode);
     assert.equal(r.ex.timeout, undefined, '进程应在 10 秒内退出（收尾不得卡死）');

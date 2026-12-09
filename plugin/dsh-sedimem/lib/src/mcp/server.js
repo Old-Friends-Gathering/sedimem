@@ -247,6 +247,9 @@ async function main() {
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  // SIGHUP（关终端挂断）与 SIGINT/SIGTERM 同路：不走收尾会让「退出前落盘」（#292）在这条
+  // 退出路径上失效（#295）——挂在同一个 shutdown 上，单飞逻辑保证两路退出只收一次尾。
+  process.on('SIGHUP', shutdown);
   rl.on('close', drainAndExit);
 }
 

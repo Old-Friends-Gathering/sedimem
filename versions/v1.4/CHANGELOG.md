@@ -1,5 +1,39 @@
 # CHANGELOG · v1.4
 
+## 1.4.6
+
+> 三处既有缺陷修正 + 一轮小去重（关闭 issue #295）。三处都是 v1.4.5 合并后的独立审核指出、
+> 当时刻意没动的既有问题，维护者裁决一起修。行为修正：每处先写「修复前必红」的用例，再改代码。
+
+- **修 ①：SIGHUP 不走收尾**（`src/mcp/server.js`）。信号收尾只挂在 `SIGINT` / `SIGTERM` 上，
+  关终端（SIGHUP）杀进程时 `drainAndExit` 不执行——v1.4.5 修好的「退出前落盘」（索引 flush +
+  `flushHits`）在这条退出路径上不生效。修正：`SIGHUP` 挂同一个 `shutdown`（单飞逻辑保证与
+  `rl.close()` 触发的 `'close'` 两路只收一次尾）。用例：`mcp-exit-flush.test.js` 的真实进程
+  三路矩阵加入 SIGHUP（Windows 上 kill 不经信号处理器，照旧只有 EOF 一路可测）；修复前该条红
+  （`{"code":null,"signal":"SIGHUP"}`）。
+- **修 ②：`/api/graph` 的 supersedes「记录自身字段」来源恒取不到**（`src/web/api/read.js`）。
+  来源 a）那路用聚合节点 id（`AGG:*`）去查以记录 id 为键的 `fullById`，恒 miss——supersedes 边
+  一直只来自来源 b）审计事件流；事件流不可读（或 slot 取代不落字段、只落事件的形态反过来）时
+  这条边整条消失。修正：遍历 `picked`（进采样集的记录）取 `full.supersedes`，newId 传记录 id；
+  `addSupersedes` 内部的 nodeId 映射、idSet 限定与 `seen` 去重（与来源 b 共用同一个 seen）不变，
+  同一条边仍只出一次。用例两条（`graph-nodes.test.js`）：事件流不可读时恰一条边（修复前红，0 条）；
+  事件流可读时两路来源去重后仍恰一条。
+- **修 ③：embedder 的 CodeQL 行内抑制注释未被识别**（`src/index/embedder.js`）。行内抑制注释必须
+  紧贴被标记的行，原注释拆成两行、中间隔了一行理由文字，`js/file-access-to-http` 告警在 main 上
+  一直开着。合并成紧贴 `fetch` 的单行、理由文字保留。（本地无 CodeQL，合并后看 PR 告警是否消失。）
+- **去重腾余量**：Q2 上限 22000、v1.4.5 后零余量，先净减 25 行再放修正（21975 → 修正后 21980，
+  最终 21980/22000）。四处：`mcp/session-tools.js` 与 `web/api/task-ledger.js` 的两份「任务存在
+  判定」收敛为 `session/ledger.js` 的 `taskExists`（两处调用方都已先过 id 形状校验，`taskDir` 的
+  requireTaskId 不改变可达行为）；`session/auto-capture.js` 的 `probeCodexTranscript` /
+  `probeClaudeTranscript` 两份同构探测收敛为 `probeHostStat(file, idFromPath, kind)`（导出名不变）；
+  `mcp/session-tools.js` 四处 `await import('../core/scope.js')` 改静态 import（纯叶子模块，无环）；
+  `hygiene/write-gate.js` 的本地 `isUnstructured` 删除、改用 `hygiene/conflict.js` 同名导出
+  （两份实现对可达输入等价：`createRecord` 保证 subject/predicate 恒为字符串、缺省 `'text'`）。
+  行为快照（42 CLI + 17 MCP 工具 + 17 Web 端点 + 任务库流程 + 磁盘布局）与基线逐叶相同。
+- **已知未做**（都不是这次引入，保持既有行为，如实记录）：`withLock` 超时 15 秒 < 陈旧线 30 秒
+  （持有者崩溃后 15 秒内的写入会 `E_LOCK_TIMEOUT`）；`dropService` 产生的孤儿 service 不会被
+  close；退出不等在途 watcher / 派生 tick。
+
 ## 1.4.5
 
 > 两处既有缺陷修正 + main 全量 CodeQL 分析新告警的清理。两处缺陷都是**早就存在**的（不是 v1.4.4

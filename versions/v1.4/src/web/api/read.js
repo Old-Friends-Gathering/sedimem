@@ -166,10 +166,13 @@ async function apiGraph(service, query) {
       edges.push({ from: a, to: b, type: 'supersedes', weight: 1 });
       bump(a); bump(b);
     };
-    for (const n of nodes) {
-      const full = fullById.get(n.id);
-      const oldId = full?.supersedes ?? null;
-      if (oldId) addSupersedes(oldId, n.id);
+    // a) 记录自身 supersedes 字段：遍历 picked（进采样集的记录）取 full.supersedes。#295 修复：
+    //    旧实现用聚合节点 id（AGG:*）去查以记录 id 为键的 fullById，恒 miss——事件流不可读时
+    //    （人工 supersede 只走字段、slot 取代只走事件流）这条边就整条消失。newId 传记录 id，
+    //    addSupersedes 内部再做 nodeId 映射、idSet 限定与 seen 去重（与来源 b 共用同一个 seen）。
+    for (const r of picked) {
+      const full = fullById.get(r.id);
+      if (full?.supersedes) addSupersedes(full.supersedes, r.id);
     }
     try {
       const { events } = await service.events({ limit: 1000000 });
