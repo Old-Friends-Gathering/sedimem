@@ -2,8 +2,9 @@
 
 ## 1.4.6
 
-> 三处既有缺陷修正 + 一轮小去重（关闭 issue #295）。三处都是 v1.4.5 合并后的独立审核指出、
-> 当时刻意没动的既有问题，维护者裁决一起修。行为修正：每处先写「修复前必红」的用例，再改代码。
+> 两处既有行为缺陷修正 + 三条日历依赖用例修正 + 一轮小去重（关闭 issue #295）。行为缺陷是 v1.4.5 合并后的
+> 独立审核指出、当时刻意没动的既有问题，维护者裁决一起修：每处先写「修复前必红」的用例，再改代码。
+> 独立审核 E（v1.4.6 分支）指出 v1.4.4 带进来的日历依赖用例（当时 main 的 CI 已红），一并修并举一反三复扫。
 
 - **修 ①：SIGHUP 不走收尾**（`src/mcp/server.js`）。信号收尾只挂在 `SIGINT` / `SIGTERM` 上，
   关终端（SIGHUP）杀进程时 `drainAndExit` 不执行——v1.4.5 修好的「退出前落盘」（索引 flush +
@@ -13,26 +14,46 @@
   （`{"code":null,"signal":"SIGHUP"}`）。
 - **修 ②：`/api/graph` 的 supersedes「记录自身字段」来源恒取不到**（`src/web/api/read.js`）。
   来源 a）那路用聚合节点 id（`AGG:*`）去查以记录 id 为键的 `fullById`，恒 miss——supersedes 边
-  一直只来自来源 b）审计事件流；事件流不可读（或 slot 取代不落字段、只落事件的形态反过来）时
-  这条边整条消失。修正：遍历 `picked`（进采样集的记录）取 `full.supersedes`，newId 传记录 id；
-  `addSupersedes` 内部的 nodeId 映射、idSet 限定与 `seen` 去重（与来源 b 共用同一个 seen）不变，
-  同一条边仍只出一次。用例两条（`graph-nodes.test.js`）：事件流不可读时恰一条边（修复前红，0 条）；
-  事件流可读时两路来源去重后仍恰一条。
-- **修 ③：embedder 的 CodeQL 行内抑制注释未被识别**（`src/index/embedder.js`）。行内抑制注释必须
-  紧贴被标记的行，原注释拆成两行、中间隔了一行理由文字，`js/file-access-to-http` 告警在 main 上
-  一直开着。合并成紧贴 `fetch` 的单行、理由文字保留。（本地无 CodeQL，合并后看 PR 告警是否消失。）
-- **去重腾余量**：Q2 上限 22000、v1.4.5 后零余量，先净减 25 行再放修正（21975 → 修正后 21980，
-  最终 21980/22000）。四处：`mcp/session-tools.js` 与 `web/api/task-ledger.js` 的两份「任务存在
+  一直只来自来源 b）审计事件流；`service.events()` 读失败被吞掉时这条边整条消失（人工 supersede
+  是字段与 `op=supersede` 事件都写；write-gate 的 slot 取代只写事件）。修正：遍历 `picked`
+  （进采样集的记录）取 `full.supersedes`，newId 传记录 id；`addSupersedes` 内部的 nodeId 映射、
+  idSet 限定与 `seen` 去重（与来源 b 共用同一个 seen）不变，同一条边仍只出一次。用例两条
+  （`graph-nodes.test.js`）：事件流不可读时恰一条边（修复前红，0 条）；事件流可读时两路来源
+  去重后仍恰一条。
+- **用例修正：日历依赖三条**（写死日期的夹具 + 走真实时钟 = 用例随日历自己变红，main 的 CI 跟着红）。
+  ① `session-agy-capture.test.js` 的 `resolveSessionSource` 四级优先级用例（v1.4.4 #291 引入）：
+  夹具 `last_modified_time` 写死 `2026-12-07T12:00:00.000Z`，却没传 `now`——两天回看窗口一过
+  （2026-12-09T12:00Z 起）该会话落在窗外。修正：显式注入与夹具同一时刻的 `now`。
+  ② `session-claude-capture.test.js` 的 `findLatestClaudeTranscript` 用例（同上引入）：夹具 mtime 相对
+  写死的同一时刻，末尾的 `readClaudeSession({ projectsRoot, cwd })` 不接受 `now` → 2026-12-09T11:01Z 起
+  抛 `E_TRANSCRIPT_UNAVAILABLE`。修正：夹具改为相对真实时刻。
+  ③ `graph-nodes.test.js` 的「单条 get 抛错不拖垮请求」用例（v1.4.5 #293 引入）：夹具 `createdAt` 写死
+  `2026-12-08`，`apiGraph` 的 90 天窗口按真实时钟截 → 2027-03-08 起两条记录都不成点。修正：`createdAt`
+  相对真实时刻。
+  另把时钟整体平移到 +2 天 / +35 天 / +400 天 / 2030 年，对 `tests/unit` 与 `tests/injection` 全部
+  169 个测试文件逐个复扫并逐条核对被标记的用例：其余都是同一类误报（夹具文件的 mtime 由真实时钟写、
+  `now` 被拨快，文件相对假时钟「太旧」；或子进程没带假时钟），真实运行里不会触发——即三条之外没有
+  别的日历依赖用例。
+- **CodeQL 告警 #109 / #128 清理（不改代码）**：issue #295 原判断「`src/index/embedder.js` 的行内
+  抑制注释未被识别」不成立。该数据流自 #242 起由 `.github/codeql/codeql-config.yml` 的
+  `query-filters` 对这个文件（含插件副本）定向排除，行内注释从来不是生效机制；两条告警是排除
+  生效前（2026-11-17 / 11-18）产生、之后不再被重新分析所以不会自动关闭的旧告警。处理：带理由
+  dismiss（won't fix，与 v1.3 P0a 的裁决一致），main 上 open 告警归零。
+- **去重腾余量**：Q2 上限 22000、v1.4.5 后零余量，先净减 17 行再放修正（21983 → 修正后 21990，
+  最终 21990/22000）。三处：`mcp/session-tools.js` 与 `web/api/task-ledger.js` 的两份「任务存在
   判定」收敛为 `session/ledger.js` 的 `taskExists`（两处调用方都已先过 id 形状校验，`taskDir` 的
   requireTaskId 不改变可达行为）；`session/auto-capture.js` 的 `probeCodexTranscript` /
   `probeClaudeTranscript` 两份同构探测收敛为 `probeHostStat(file, idFromPath, kind)`（导出名不变）；
-  `mcp/session-tools.js` 四处 `await import('../core/scope.js')` 改静态 import（纯叶子模块，无环）；
-  `hygiene/write-gate.js` 的本地 `isUnstructured` 删除、改用 `hygiene/conflict.js` 同名导出
-  （两份实现对可达输入等价：`createRecord` 保证 subject/predicate 恒为字符串、缺省 `'text'`）。
+  `mcp/session-tools.js` 四处 `await import('../core/scope.js')` 改静态 import（纯叶子模块，无环）。
+  原计划把 `hygiene/write-gate.js` 的本地 `isUnstructured` 一并收敛到 `conflict.js` 的同名导出，
+  审核指出对真相层里缺 subject / predicate 的行（手写 / 外部工具写入）可达、写入结果会从
+  `created` 变成 `noop_same_value(near_duplicate)`——不是「行为不变」，撤回，维持 v1.4.4 时的裁决。
   行为快照（42 CLI + 17 MCP 工具 + 17 Web 端点 + 任务库流程 + 磁盘布局）与基线逐叶相同。
 - **已知未做**（都不是这次引入，保持既有行为，如实记录）：`withLock` 超时 15 秒 < 陈旧线 30 秒
   （持有者崩溃后 15 秒内的写入会 `E_LOCK_TIMEOUT`）；`dropService` 产生的孤儿 service 不会被
-  close；退出不等在途 watcher / 派生 tick。
+  close；退出不等在途 watcher / 派生 tick；`hygiene/write-gate.js` 的 `isUnstructured` 对缺
+  subject / predicate 的记录按 `''` 判、`hygiene/conflict.js` 的同名导出按 `'text'` 判——程序自产
+  记录两者等价，手写 / 外部工具写入的行不等价，留待单独裁决。
 
 ## 1.4.5
 

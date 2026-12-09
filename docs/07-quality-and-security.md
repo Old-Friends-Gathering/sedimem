@@ -157,9 +157,9 @@ Pages 构建是异步的（实测 2–5 分钟），脚本默认重试 20×15s�
 
 | 门禁 | 结果 |
 |---|---|
-| 单元 + 注入式 | **1066 tests**（1065 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-09 v1.4.6 本地分支实跑，中性祖先链与本会话真实链两种环境同数）（`node --test 'tests/**/*.test.js'`） |
+| 单元 + 注入式 | **1066 tests**（1065 pass / 1 skipped——密闭 HOME 下没有 `~/.dsh/sessions` 真实会话数据而跳过的 transcript-real 用例，设计如此：无数据 `t.skip` 不失败；2026-12-09 v1.4.6 本地分支实跑，中性祖先链与本会话真实链两种环境同数。写死日期的夹具必须同时注入时钟，或改为相对真实时刻：v1.4.4 / v1.4.5 带入三条漏注入的用例（引信分别是 2 天、2 天、90 天），到期后在 CI 上自行变红，v1.4.6 修正并把全部测试文件的时钟平移到未来时刻复扫过一遍）（`node --test 'tests/**/*.test.js'`） |
 | 评测 | **eval I1–I56 全 PASS**（`node eval/run.js`；2026-12-08 本地分支实跑 56 / 56；归档值 `eval/results/LATEST.json`（2026-11-18T15:33:59Z，56/56 通过）） |
-| 质量 | **15/15**（Q2：源码总量 21980/22000 行——上限未动，v1.4.6 先净减 25 行去重、再净增 5 行修三处缺陷；其余 Q1–Q16 达标） |
+| 质量 | **15/15**（Q2：源码总量 21990/22000 行——上限未动，v1.4.6 先净减 17 行去重、再净增 7 行修两处行为缺陷；其余 Q1–Q16 达标） |
 | 安全 | 9/9（含 S9：src/web 无写接口、只绑回环） |
 | 覆盖率 | 数值不落盘，跑 `node tools/coverage-gate.mjs` 实时采集（阈值 lines ≥ 85% / branches ≥ 70% / functions ≥ 90%）；eval 基线见 `eval/results/LATEST.json` |
 | Windows | `tools/windows-smoke.mjs` 全 PASS（`windows-latest` job 见 §一.1） |

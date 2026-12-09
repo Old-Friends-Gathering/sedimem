@@ -719,8 +719,11 @@ test('resolveSessionSource：DSH → Codex → Claude → Antigravity；只给 c
   assert.equal(r4.probe.kind, 'agy');
 
   // 只给 cwd：DSH / Codex / Claude 根均为空 → 经 summaries 库落到 agy 最新
+  // 夹具的 last_modified_time 是写死的时刻：必须同时注入 now——走真实时钟的话，
+  // 两天回看窗口一过该会话就落在窗外，用例随日历自己变红。
   const r5 = resolveSessionSource({
     cwd: CWD,
+    now: Date.parse('2026-12-07T12:00:00.000Z'),
     sessionsRoot: path.join(home, 'absent-dsh'),
     codexRoot: path.join(home, 'absent-codex'),
     claudeRoot: path.join(home, 'absent-claude'),

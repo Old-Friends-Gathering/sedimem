@@ -121,13 +121,16 @@ test('apiGraph：单条 get 抛错不拖垮请求，失败的记录走回退分�
   // 修复前：get 的 Promise 不被 await——rejected Promise 进了 fullById 又无人接，
   // unhandledRejection 直接把测试进程打红；修复后：逐条 try/catch，失败等同「取不到」，
   // 该记录不进 fullById（与修复前「恒走回退分支」的容错语义一致），图谱照常返回。
+  // apiGraph 的 days 窗口按真实 Date.now() 截（不可注入）：createdAt 必须相对真实时刻，
+  // 写死日期的话窗口一过（写死日 + 90 天）两条记录就都不成点。
+  const minuteAgo = Date.now() - 60_000;
   const recActive = {
     id: 'rec-active', status: 'active', kind: 'fact', subject: 'text', predicate: 'cache',
-    value: '6', text: 'web tier runs redis six', createdAt: '2026-12-08T00:00:00.000Z', hits: 0, scope: 'repo:stub',
+    value: '6', text: 'web tier runs redis six', createdAt: new Date(minuteAgo).toISOString(), hits: 0, scope: 'repo:stub',
   };
   const recDisputed = {
     id: 'rec-disputed', status: 'disputed', kind: 'fact', subject: 'text', predicate: 'cache',
-    value: '3', text: 'queue bus holds rabbit three', createdAt: '2026-12-08T00:00:01.000Z', hits: 0, scope: 'repo:stub',
+    value: '3', text: 'queue bus holds rabbit three', createdAt: new Date(minuteAgo + 1000).toISOString(), hits: 0, scope: 'repo:stub',
   };
   const stub = {
     scope: 'repo:stub',

@@ -295,7 +295,7 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.3</b> Codex session capture: <code>--codex</code> import + auto-registration by id/cwd</li>
   <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code capture + Antigravity capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client</li>
   <li><b>v1.4.5</b> Two defect fixes: <code>/api/graph</code> awaits <code>service.get</code> (disputed-with edges) + MCP server exit flush never ran due to cached Promise; CodeQL cleanup</li>
-  <li><b>v1.4.6</b> Three defect fixes: MCP server SIGHUP skips exit flush, <code>/api/graph</code> supersedes record-field source never resolved, embedder CodeQL suppression comment not honored; plus 25 lines deduplicated to free Q2 headroom</li>
+  <li><b>v1.4.6</b> Two behavior fixes: MCP server SIGHUP skips exit flush, <code>/api/graph</code> supersedes record-field source never resolved; three calendar-dependent tests fixed; plus 17 lines deduplicated to free Q2 headroom</li>
 </ol>
 <p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.6</b>.</p>
 </section>

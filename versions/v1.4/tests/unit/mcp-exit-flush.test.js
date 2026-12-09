@@ -3,7 +3,7 @@
 //（索引 flush + flushHits 落盘）一次都没执行。补上之后又暴露第二层：收到 SIGTERM / SIGINT 时
 // shutdown() 里的 rl.close() 会同步触发 'close' 回调，两路退出各自进一次收尾——后进来的看到已清空的
 // 缓存立刻 process.exit(0)，把前一次还在写的 flush 截断（stdin EOF 一路正常）。
-// 三条用例分别钉住：EOF / SIGTERM / SIGINT 退出后，检索累计的 hits 必须已经落盘。
+// 四条用例分别钉住：EOF / SIGTERM / SIGINT / SIGHUP 退出后，检索累计的 hits 必须已经落盘。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

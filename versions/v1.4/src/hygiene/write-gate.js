@@ -3,7 +3,7 @@
 
 import { normalizeText } from '../core/hash.js';
 import { invalid } from '../core/errors.js';
-import { decideConflict, isUnstructured, sameSlot, textSimilarity } from './conflict.js';
+import { decideConflict, sameSlot, textSimilarity } from './conflict.js';
 // 策略单一来源（裁决 20）：loadPolicySafe 唯一实现在 policy-loader.js；ctx 仍可覆盖（nearDupThresholdOf）。
 import { loadPolicySafe } from './policy-loader.js';
 
@@ -19,6 +19,14 @@ function nearDupThresholdOf(ctx) {
   const fromPolicy = POLICY?.dedupe?.nearDupThreshold;
   if (typeof fromPolicy === 'number' && Number.isFinite(fromPolicy)) return fromPolicy;
   return 0.85;
+}
+
+/** unstructured：subject/predicate 未显式给出时的默认 slot 'text'/'text'（裁决 14） */
+function isUnstructured(r) {
+  return (
+    normalizeText(String(r?.subject ?? '')) === 'text' &&
+    normalizeText(String(r?.predicate ?? '')) === 'text'
+  );
 }
 
 /**
