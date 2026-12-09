@@ -3,7 +3,7 @@
 > doc-kind: contract
 > doc-version: 1.4
 > verified-at: 2026-12-09
-> verified-against: 本地分支 fix/v1.4.6-exit-graph-hygiene @ 基于 main 6583755（v1.4.6 待评审；§七基线数字为 2026-12-09 在该分支实测）
+> verified-against: main @ 6cc7b16（v1.4.6 已合并；§七基线数字为 2026-12-09 在该提交实测）
 
 本文件是**门禁的权威说明**：每一项指标怎么算、阈值多少、失败时怎么处理、谁能改阈值。
 脚本是实现，本文件是契约——两者不一致时以本文件为准，并提 issue 修脚本。
