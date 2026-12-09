@@ -189,7 +189,7 @@ speaker 机判拒掉的 10 条里，多数是「命题没错、证据引错了�
 **P1b 不放行，且在下面两件事定下来之前，「离放行还有多远」无法回答。**
 
 1. **配对口径 v2（`pairing@v2`）**——04 §2 / 06 §1.1.4 写的是「按 judgement key 配对 + 有记录的模型裁决」，一直没实现；现行逐字配对让真抽取器的 P/R 恒在个位数。建议：归一化逐字 → 判定键（01 的 I1：subject + predicate + value + 时间 / 否定限定）→ 有记录的跨族模型裁决（输入、输出、裁决者、版本全部留档），裁决不了的按 FP + FN 计。同时**把 P / R 的语义写进 09 §11.3**：是「与参考集一致」还是「候选正确」——§3.5 显示两者差 40 个点。
-2. **参考集 v2（`goldset-v2`）**——语料内嵌 gold 是机器单遍草稿：约 20% 的真信息没记（extra-useful）、约 18% 的 gold 把多条原子命题合写（part）、没有 predicate / value / speaker。现有的 `goldset-v1`（778 条，双盲）已经落后于 corpus-r3，同样缺这三个字段。建议：基于 corpus-r3 由两个不同族的模型各标一遍、原子粒度、带 subject / predicate / value / speaker，分歧处人工裁决。
+2. **参考集 v2（`goldset-v2`）**——语料内嵌 gold 是机器单遍草稿：被接纳候选里约 20% 是正确且可记而 gold 没记的（extra-useful）、约 18% 对应的是 gold 合写句的一部分（gold 粒度比原子命题粗），且 gold 没有 predicate / value / speaker。现有的 `goldset-v1`（778 条，双盲）已经落后于 corpus-r3，同样缺这三个字段。建议：基于 corpus-r3 由两个不同族的模型各标一遍、原子粒度、带 subject / predicate / value / speaker，分歧处人工裁决。
 3. **闸门按标签一致性拒掉了一批真命题**（校准运行的裁决里，未覆盖 gold 有 10 条丢在闸门；修完再测，召回上限从约 90% 提到约 97%）：同一次抽取里互相冲突的候选一律按 `value-conflict` 挂起（34 次，占挂起的 87%）；`speechAct-complete` 要求 `type=task-state`，拒掉完成态的 fact / decision（6 条）；更正句被标 `speechAct=retract` 时按 `retract-status-mismatch` 拒掉，现状因此丢失（S023，3 次运行里 2 次）；`negation-drop` 把谓语否定当成命题否定（5 条里至少 3 条）。这些多半是模型标签选择与闸门闭集约定不一致——要么在 prompt 里把约定讲清楚，要么让闸门对可判定的形态做归一而不是拒。
 4. **R1 补 speaker 必填**（§5 的缺口），以及 quote-value-mismatch 的中文数字归一化。
 5. **抽取稳定性**：temperature 0 下跨 run Jaccard 仅约 54%，「3 次固定运行」不足以让单次指标稳定——要么提高运行次数取分布，要么先让输出更确定（如 JSON 约束解码）。
