@@ -304,7 +304,7 @@ Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), iden
 
 ![Five gate layers: quality → security → coverage → docs-drift → pages-verify](docs/shots/diagrams/gates-en.png)
 
-Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 1054 tests and eval I1–I56.
+Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 1063 tests and eval I1–I56.
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -330,7 +330,8 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | **v1.4.1** | Periodic auto-capture: scan open tasks every 60s, capture at 30k context without memory tool calls | ✅ Released |
 | **v1.4.2** | Multi-session task stores: auto-register every developing session, watcher captures each session, no manual bind | ✅ Released |
 | **v1.4.3** | Codex capture: `--codex` import + auto-register by id/cwd, segments marked `source.kind=codex` | ✅ Released |
-| **v1.4.4** | Multi-CLI compatibility — Claude Code session capture + Antigravity session capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client | 🚧 In progress (local branch, under review) |
+| **v1.4.4** | Multi-CLI compatibility — Claude Code session capture + Antigravity session capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client | ✅ Released |
+| **v1.4.5** | Two defect fixes: `/api/graph` awaits `service.get` (disputed-with edges) + MCP server exit flush never ran due to cached Promise; CodeQL cleanup (#292) | 🚧 In progress (local branch, under review) |
 | v1.3.1 | Task-store terminology & entry fix: MCP now says "task store = temporary memory = session:<id>"; `memory_write` accepts a one-shot `scope` | ✅ Shipped |
 | v1.3.0 | P0a foundation: CI follows `versions/CURRENT`, coverage/Windows smoke de-hardcoded, engines 22.15 | ✅ Shipped |
 | v1.2.x | Task context ledger (segments/brief/expand) + task page | ✅ Shipped |

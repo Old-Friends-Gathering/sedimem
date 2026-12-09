@@ -15,8 +15,6 @@ import {
 import { checkMcpToken, createMcpTokenGate } from './token-gate.js';
 import { coded } from '../core/errors.js';
 import { postToolAutoCapture, startAutoCaptureWatcher } from '../session/auto-capture.js';
-// 架构边界基线：mcp → session/cli-support 的边由本文件持有（tests/unit/arch-boundaries.test.js）
-import { PROMOTE_KINDS } from '../session/cli-support.js';
 
 /**
  * 解析 server 参数（B6）：`memo mcp --surface core|all [--session-tools]`。
@@ -230,24 +228,26 @@ async function main() {
       });
   });
 
-  // 排空在途请求后统一退出；SIGINT/SIGTERM 先关 readline，stdin EOF（客户端断开）不重复关。
-  const drainAndExit = async (stopIdle) => {
+  // 排空在途请求后统一退出。单飞：信号一路的 rl.close() 会同步触发下面的 'close'，两路退出只能走同一次收尾
+  // ——否则后进来的看到已被清空的缓存会立刻 process.exit(0)，截断前一次还在写的 flush（实测 SIGTERM 必丢 hits）。
+  let exiting;
+  const drainAndExit = () => (exiting ??= (async () => {
+    idleDeriver.stop();
     while (inFlight > 0) await new Promise((r) => setTimeout(r, 10));
     try {
-      if (stopIdle) idleDeriver.stop();
       autoWatcher.stop();
       await closeAllServices();
     } finally {
       process.exit(0);
     }
-  };
-  const shutdown = async () => {
+  })());
+  const shutdown = () => {
     rl.close();
-    await drainAndExit(true);
+    return drainAndExit();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-  rl.on('close', () => drainAndExit(false));
+  rl.on('close', drainAndExit);
 }
 
 main().catch((err) => {

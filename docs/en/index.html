@@ -113,10 +113,10 @@ footer a:hover{text-decoration:underline}
   <h1>sedimem<span class="dot">.</span></h1>
   <p class="subtitle">Local-first personal AI memory: an append-only truth layer; everything else is rebuildable.</p>
   <div class="pills">
-    <span class="pill"><b>1003</b>tests</span>
+    <span class="pill"><b>1063</b>tests</span>
     <span class="pill"><b>0</b>runtime deps</span>
     <span class="pill"><b>12</b>modules</span>
-    <span class="pill"><b>v1.4.4</b>current</span>
+    <span class="pill"><b>v1.4.5</b>current</span>
   </div>
   <figure>
     <img src="../shots/hero-en.png" alt="sedimem hero banner"
@@ -213,7 +213,7 @@ footer a:hover{text-decoration:underline}
     <img src="../shots/diagrams/gates-en.png" alt="Five-layer quality gates"
          width="3200" height="1120" loading="lazy"
          style="aspect-ratio:3200/1120">
-    <figcaption>Quality 15 + security 9 + coverage + docs-drift + pages-verify; 1003 tests, eval I1–I56.</figcaption>
+    <figcaption>Quality 15 + security 9 + coverage + docs-drift + pages-verify; 1063 tests, eval I1–I56.</figcaption>
   </figure>
 </section>
 
@@ -293,9 +293,10 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.1</b> Periodic auto-capture: 60s scan of open tasks; 30k context segments</li>
   <li><b>v1.4.2</b> Multi-session task stores: auto-register every developing session, per-session capture</li>
   <li><b>v1.4.3</b> Codex session capture: <code>--codex</code> import + auto-registration by id/cwd</li>
-  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code capture + Antigravity capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client (in progress: local branch, under review)</li>
+  <li><b>v1.4.4</b> Multi-CLI compatibility: Claude Code capture + Antigravity capture (tested on agy 1.5.25) + onboarding templates and self-check for any stdio MCP client</li>
+  <li><b>v1.4.5</b> Two defect fixes: <code>/api/graph</code> awaits <code>service.get</code> (disputed-with edges) + MCP server exit flush never ran due to cached Promise; CodeQL cleanup (in progress: local branch, under review)</li>
 </ol>
-<p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.4</b>.</p>
+<p class="cap">Rule: <code>X.Y</code> gets a new directory (currently <code>versions/v1.4</code>), <code>X.Y.Z</code> patches in place; current version <b>v1.4.5</b>.</p>
 </section>
 
 <div class="langfoot"><a href="../index.html">中文</a> · English</div>

@@ -76,11 +76,11 @@ async function apiGraph(service, query) {
   const picked = eligible.slice(0, limit);
   const idSet = new Set(picked.map((r) => r.id));
 
-  // 全量记录（含 disputed，取 slot 关系与 supersedes 链）；get() 为内存读，suspicious 正文已遮蔽
+  // 全量记录（含 disputed，取 slot 关系与 supersedes 链）；get() 为内存读，suspicious 正文已遮蔽。
+  // 逐条 await + try/catch（#292）：单条读失败（库已关等）等同「取不到」→ 不进 fullById 走回退分支，不拖垮图谱请求。
   const fullById = new Map();
   for (const r of all.records) {
-    const got = service.get(r.id);
-    if (got) fullById.set(r.id, got);
+    try { const got = await service.get(r.id); if (got) fullById.set(r.id, got); } catch { /* 单条读失败不拖垮图谱 */ }
   }
 
   // 节点聚合（裁决 60）：同一 subject 的多条记录合并成一个点，用 ×N 表示条数。

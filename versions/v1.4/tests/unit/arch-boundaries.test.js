@@ -57,7 +57,9 @@ test('arch：建图自检（图非空、含已知边、三种引入形式都被�
   assert.ok(graph.size > 10, `src 图节点过少: ${graph.size}`);
   const depsOf = (k) => (graph.get(k) ?? []).map((d) => d.dep);
   assert.ok(depsOf('src/api/service.js').includes('src/api/lifecycle.js'), 'service → lifecycle 缺失');
-  assert.ok(depsOf('src/mcp/server.js').includes('src/session/cli-support.js'), 'mcp → session/cli-support 缺失');
+  // v1.4.5 #292：server.js 不再 import cli-support，换一条真实存在的边当样例（shared.js 对 args.js
+  // 既有静态 import 也有再导出；三种引入形式本身由 arch-parser.test.js 单独守住）
+  assert.ok(depsOf('src/cli/commands/shared.js').includes('src/cli/commands/args.js'), 'shared → args 缺失');
   // web/server.js 用 `import { createMemoryService } from '../api/service.js'`（静态 from 形式）
   assert.ok(depsOf('src/web/server.js').includes('src/api/service.js'), 'web → api/service 缺失');
 });

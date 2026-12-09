@@ -34,16 +34,22 @@ const serviceCache = new Map();
 export async function getService(scope) {
   const cached = serviceCache.get(scope);
   if (cached) return cached;
-  let mod;
-  try {
-    mod = await import('../api/service.js');
-  } catch (err) {
-    throw coded('E_MISSING_SERVICE',
-      `memo MCP server: 无法加载 MemoryService (src/api/service.js)：${err.message}`);
+  // 首次调用就缓存 Promise（#292）：并发首次调用（请求处理与 idle 派生定时器）不会建出两个 service
+  const pending = (async () => {
+    let mod;
+    try {
+      mod = await import('../api/service.js');
+    } catch (err) {
+      throw coded('E_MISSING_SERVICE',
+        `memo MCP server: 无法加载 MemoryService (src/api/service.js)：${err.message}`);
+    }
+    return mod.createMemoryService({ memoHome: MEMO_HOME, cwd: process.cwd(), scope });
+  })();
+  serviceCache.set(scope, pending);
+  try { return await pending; } catch (err) {
+    if (serviceCache.get(scope) === pending) serviceCache.delete(scope); // 建失败不留坏缓存：下次调用重试
+    throw err;
   }
-  const svc = mod.createMemoryService({ memoHome: MEMO_HOME, cwd: process.cwd(), scope });
-  serviceCache.set(scope, svc);
-  return svc;
 }
 
 export function dropService(scope) {
@@ -53,7 +59,13 @@ export function dropService(scope) {
 export async function closeAllServices() {
   const all = [...serviceCache.values()];
   serviceCache.clear();
-  await Promise.all(all.map((s) => s.close().catch(() => {})));
+  // 缓存项是 Promise：逐个 await 成 service 再 close（#292）；单个失败不拖累其它
+  await Promise.all(all.map(async (p) => {
+    try {
+      const svc = await p;
+      await svc.close();
+    } catch (e) { process.stderr.write(`[memo-mcp] service.close 失败（${e?.code ?? e?.message ?? e}）：hits / 索引可能未落盘\n`); } // 单个失败不拖累其它
+  }));
 }
 
 // ===== 会话工具辅助（业务在 TOOL_DEFS 里，工具函数在此） =====
