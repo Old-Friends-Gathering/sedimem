@@ -24,14 +24,14 @@
 | `tools/objection.mjs` | **B7.4 真实现**：§5 R4 异议生成器（`value-conflict`/`quote-value-mismatch`/`scope-alias`/`temporal-drift`），生产入口由管线自行调用，调用方注入默认被忽略；temporal-drift 只查完成类命题的时间矛盾 |
 | `tools/corrections.mjs` | **B7.5 真实现（r3.2 修订目标定位）**：§7 聊天纠正七类 matcher（retraction → cross-scope 守卫 → correction → quote → assistant-claim → tool-failure → disputed）；目标按「剔除数字与虚词后的极大公共子串长度 + 旧值出现」计分，唯一最高分才选；并列最高分 → `tie`，管线判 hold（`correction-target-ambiguous`）；无候选 → 作为新事实 |
 | `tools/reference-run.mjs` | **B7.6 真实现**：参考集重跑（oracle gate 口径）——把语料内嵌的 gold claim（corpus-r3，353 条）当作抽取输出喂真管线，只测闸门；绑定 `source.scope`、行级 `rulesHit`/`violations`、`--timing`；`--only`（别名 `--scenarios`），未知选项报错退出；产物含逐场景行级结果与 contentDigest |
-| `tools/extract-run.mjs` | **B8 真实现**：真抽取器评测——场景事件文本经 LLM 端口（`versions/v1.4/src/llm/port.js`，openai-compatible、密钥 policy→env→文件、temperature 0、可注入 fetchImpl）抽成原子命题候选，经 R1 结构校验（闭集 / granularity@v2 复用 p1a 校验器 / 证据逐字绑定与唯一命中重绑）后进真管线（ingest → decide → accept 才 commit），再用 p1a `score.mjs` 出放行口径（accepted.jsonl 只含 accept，hold 计 FN）与诊断口径（闸门前）两套分数；`--runs/--concurrency/--resume/--only/--limit/--split/--dry-run/--model/--price-*-cny-per-m`，未知选项报错退出；候选 scope 恒等于 `source.scope`、candidateId 只含内容四元组（换模型同 claim 同 id）、prompt 规则只来自 06；产物进 gitignored `out/extract/<runId>/`（raw/candidates/invalid/accepted/errors/meta/score/report） |
+| `tools/extract-run.mjs` | **B8 真实现**：真抽取器评测——场景事件文本经 LLM 端口（`versions/v1.4/src/llm/port.js`，openai-compatible、密钥 policy→env→文件、temperature 0、可注入 fetchImpl）抽成原子命题候选，经 R1 结构校验（闭集 / granularity@v2 复用 p1a 校验器 / 证据逐字绑定与唯一命中重绑）后进真管线（ingest → decide → accept 才 commit），再用 p1a `score.mjs` 出放行口径（accepted.jsonl 只含 accept，hold 计 FN）与诊断口径（闸门前）两套分数；`--runs/--concurrency/--resume/--only/--limit/--split/--dry-run/--model/--price-*-cny-per-m/--rate-limit-retries`（0 = 关闭，缺省 5），未知选项报错退出；**端口不重试 4xx，限速 429 由工具自己退避重试**（`completeWithRateLimitRetry`，2s→30s 指数退避，可注入 sleep；重试参数不进 configHash），**带错误的原始输出（含 429）在 `--resume` 时会重跑**；候选 scope 恒等于 `source.scope`、candidateId 只含内容四元组（换模型同 claim 同 id）、prompt 规则只来自 06；产物进 gitignored `out/extract/<runId>/`（raw/candidates/invalid/accepted/errors/meta/score/report） |
 | `tools/r2-sim.mjs` | r2 自动决策模拟器（`createR2Sim`）：R0/R1 摄取与证据解析、R3 五条机判、自动决策矩阵 9 行、聊天纠正 7 类、R7 提交/CAS/恢复、R8 事件与配额闸门 |
 | `pilot/p1a/tools/protocol-sim.mjs` | 复用的候选状态机与幂等协议模拟器（`createSim`），r2-sim 在其上实现决策与提交 |
 
 常用命令：
 
 ```bash
-# 全部 p1b 测试（370 条：22 条 r2 保护测试 + 333 条真实现测试 + 15 条 B8 抽取器评测测试）
+# 全部 p1b 测试（376 条：22 条 r2 保护测试 + 333 条真实现测试 + 21 条 B8 抽取器评测测试）
 node --test pilot/p1b/tests/*.test.mjs
 
 # 参考集重跑（gate 口径，产物进 gitignored out/）
@@ -43,9 +43,11 @@ node --test pilot/p1b/tests/r2-decisions.test.mjs
 # 真抽取器评测（B8）：先 dry-run 看某场景的 prompt 与 inputHash（不调模型、不联网）
 node pilot/p1b/tools/extract-run.mjs --split dev --limit 4 --dry-run
 
-# 真实运行（唯一允许联网的步骤；密钥由端口按 policy → env → ~/.config/sedimem/llm-key 解析）
+# 真实运行（唯一允许联网的步骤；密钥由端口按 policy → env → ~/.config/sedimem/llm-key 解析）。
+# 端口不重试 4xx；限速 429 由工具自己退避重试（--rate-limit-retries，0 = 关闭，缺省 5 次、2s→30s），
+# 带错误的原始输出（含 429）在 --resume 时会重跑。
 MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<model> \
-  node pilot/p1b/tools/extract-run.mjs --split dev --runs 3 --out pilot/p1b/out/extract
+  node pilot/p1b/tools/extract-run.mjs --split dev --runs 3 --rate-limit-retries 5 --out pilot/p1b/out/extract
 ```
 
 ## 真抽取器评测的口径（B8 边界补充）
@@ -65,7 +67,7 @@ MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<
 | `tests/pipeline.test.mjs`（97 条） | 决策矩阵 9 行真实路径（证据/scope/注入/身份/断言/冲突/配额/纠正）、R7（收据幂等/epoch 重查/CAS 三含 hash/刷新采用新决策/audit-pending 阻塞与重放/对账三分支/supersede 生效/终态守卫）；r3.2 的 T-C46 ~ T-C65、T-C69（关系校验的每个丢弃理由、取代链、决策版本核对、写前复核、深拷贝、测试接口只挂 testHooks） |
 | `tests/assertion-checks.test.mjs`（100 条）、`tests/lexicons.test.mjs`（53 条） | 断言机判（否定三判据 / 疑问 v4 / 完成 / 建议 / 撤回）与词表逐项；含 r3.2 的「变异钉住」用例（问号规则、自指按小句、已发生标记） |
 | `tests/reference-run.test.mjs`（19 条）、`tests/corrections.test.mjs`（16 条）、`tests/objection.test.mjs`（12 条）、`tests/pipeline-events.test.mjs`（21 条）、`tests/evidence.test.mjs`（10 条） | 参考集重跑工具（含 contentDigest 的组成字段）、纠正 matcher、异议生成器、事件与证据层 |
-| `tests/extract-run.test.mjs`（15 条） | B8 真抽取器评测：inputHash 算法钉住与防泄漏、prompt 只含事件行、模型 JSON 解析（围栏/废话/非法）、闭集与 granularity 判废、证据绑定（缺失重绑 / ambiguous / not-found）、candidateId 与模型无关、e2e 评分（tp/fp/fn、hold 计 FN、诊断口径、零输出、用量）、resume、端口失败落账、汇总方向、CLI 参数、keySource 类别；全部注入 fetchImpl（globalThis.fetch 换抛错桩） |
+| `tests/extract-run.test.mjs`（21 条） | B8 真抽取器评测：inputHash 算法钉住与防泄漏、prompt 只含事件行、模型 JSON 解析（围栏/废话/非法）、闭集与 granularity 判废、证据绑定（缺失重绑 / ambiguous / not-found）、candidateId 与模型无关、e2e 评分（tp/fp/fn、hold 计 FN、诊断口径、零输出、用量）、resume、端口失败落账、汇总方向、CLI 参数、keySource 类别、限速 429 退避重试（等待序列 / raw 与 meta 计数 / 非 429 不重试 / 带错误 raw 在 resume 重跑 / 退避越界取末项）；全部注入 fetchImpl（globalThis.fetch 换抛错桩） |
 | `tests/r2-recovery.test.mjs`（7 条） | T-A11 同 runKey 重放 noop / T-A12 CAS 有限刷新后 hold / T-A13 追加失败重试 → recovery-required **且禁止自动重试** / T-A14 成本配额与目的地白名单 / T-A15 结构化字符串注入不改变行为 / T-A16 三事件缺一不出结论 / T-A18 并发 accept 走 CAS 冲突→刷新消解 |
 
 ## 变异自检（09 §10.2）

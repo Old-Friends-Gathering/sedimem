@@ -17,6 +17,7 @@ import {
   buildSystemPrompt, buildUserPrompt, parseModelJson, resolveSpan,
   validateCandidate, candidateRecord, isFlagged, selectScenarios,
   runExtract, aggregateRuns, gateMetrics, keySourceCategory, parseArgs,
+  RATE_LIMIT_BACKOFF_MS, DEFAULT_RATE_LIMIT_RETRIES, isRateLimitError, completeWithRateLimitRetry,
 } from '../tools/extract-run.mjs';
 import { loadCorpus } from '../tools/reference-run.mjs';
 
@@ -328,12 +329,13 @@ test('B8-8 e2e（runs=2）：闸门 accept-only、hold/reject 计 FN、评分 tp
     assert.equal(report.meta.counts.modelCalls, 8);
     assert.deepEqual(report.meta.tokens, { in: 800, out: 160 });
 
-    // meta 计数（每轮：模型输出 8 → 合法 5 / invalid 3 / extract-error 1 / 零输出 1）
+    // meta 计数（每轮：模型输出 8 → 合法 5 / invalid 3 / extract-error 1 / 零输出 1；本夹具无 429 → 重试计数为 0）
     assert.deepEqual(
       { ...report.meta.counts, modelCalls: 0, reusedRaw: 0 },
       {
         scenarios: 4, modelCalls: 0, reusedRaw: 0, modelClaims: 16, valid: 10, schemaInvalid: 6,
         extractErrors: 2, zeroOutputRuns: 2, accept: 6, hold: 4, reject: 0, noop: 0,
+        rateLimitRetries: 0, rateLimitWaitMs: 0,
       },
     );
     assert.equal(report.meta.provenance.promptVersion, EXTRACT_PROMPT_VERSION);
@@ -523,4 +525,220 @@ test('B8-15 selectScenarios：split / only / limit 组合', () => {
   assert.deepEqual(selectScenarios(ss, { split: 'all', only: ['B', 'D'] }).map((s) => s.scenarioId), ['B', 'D']);
   assert.deepEqual(selectScenarios(ss, { split: 'dev', limit: 2 }).map((s) => s.scenarioId), ['A', 'C']);
   assert.deepEqual(selectScenarios(ss, { split: 'all', only: ['C'], limit: 5 }).map((s) => s.scenarioId), ['C']);
+});
+
+// ── B8-FIX：限速（HTTP 429）退避重试 ─────────────────────────────────────
+// 背景：端口（versions/v1.4/src/llm/port.js）把所有 4xx 当不可重试，真跑 dev 集时 429
+// 落成 extract-error 把召回压低（issue #296）。工具层补可注入 sleep 的指数退避重试。
+
+/** 200 响应（X001 的两条合法可接受候选）。 */
+function ok200(overrides = {}) {
+  return async () => ({
+    status: 200,
+    json: async () => ({
+      choices: [{ message: { content: JSON.stringify(x001Items().slice(0, 2)) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20 },
+    }),
+    ...overrides,
+  });
+}
+
+test('B8-16 429 两次后 200：退避重试成功，等待序列恰为 [2000,4000]，raw 与 meta 记 retries', async () => {
+  const ws = tempWorkspace();
+  try {
+    const scenarios = selectScenarios(loadCorpus(ws.corpus), { only: ['X001'] });
+    let httpCalls = 0;
+    const impl = async () => {
+      httpCalls += 1;
+      return httpCalls <= 2 ? { status: 429, json: async () => ({}) } : await ok200()();
+    };
+    const sleeps = [];
+    const report = await runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out,
+      fetchImpl: impl, sleep: async (ms) => { sleeps.push(ms); },
+    });
+    assert.deepEqual(sleeps, [2000, 4000]); // 第 i 次重试前等第 i 项
+    assert.equal(httpCalls, 3); // 两次 429 + 一次成功
+    const raw = JSON.parse(readFileSync(join(ws.out, 'raw', 'X001.r1.json'), 'utf8'));
+    assert.equal(raw.error, null);
+    assert.equal(raw.retries, 2);
+    assert.equal(raw.rateLimitWaitMs, 6000);
+    assert.equal(report.meta.counts.rateLimitRetries, 2);
+    assert.equal(report.meta.counts.rateLimitWaitMs, 6000);
+    assert.equal(report.meta.counts.extractErrors, 0);
+    assert.equal(report.meta.counts.accept, 2); // 重试成功后候选被接纳
+    assert.deepEqual(report.results[0].accepted.map((a) => a.claim).sort(), ['团队决定把网关连接池上限调到 200', '网关的连接池上限是 200']);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-17 一直 429：rateLimitRetries=1 恰重试一次后落 extract-error（gold 成 FN）；retries=0 一次都不等', async () => {
+  const ws = tempWorkspace();
+  try {
+    const scenarios = selectScenarios(loadCorpus(ws.corpus), { only: ['X001'] });
+    const impl429 = async () => ({ status: 429, json: async () => ({}) });
+    const sleeps = [];
+    const report = await runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out,
+      fetchImpl: impl429, sleep: async (ms) => { sleeps.push(ms); }, rateLimitRetries: 1,
+    });
+    assert.deepEqual(sleeps, [2000]); // 恰重试一次
+    assert.equal(report.meta.counts.extractErrors, 1);
+    assert.equal(report.meta.counts.accept, 0);
+    const errors = JSON.parse(readFileSync(join(ws.out, 'errors.json'), 'utf8'));
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'E_LLM_HTTP_ERROR');
+    assert.ok(errors[0].message.includes('429'));
+    assert.equal(errors[0].retries, 1); // 错误条目带重试次数
+    const gate = report.perRun[0].gate;
+    assert.deepEqual({ tp: gate.totals.tp, fp: gate.totals.fp, fn: gate.totals.fn }, { tp: 0, fp: 0, fn: 2 }); // X001 的 2 条 gold 全 FN
+
+    // retries=0（关闭）：不等待、一次调用即失败
+    const sleeps2 = [];
+    const report2 = await runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: join(ws.root, 'out2'),
+      fetchImpl: impl429, sleep: async (ms) => { sleeps2.push(ms); }, rateLimitRetries: 0,
+    });
+    assert.deepEqual(sleeps2, []);
+    assert.equal(report2.meta.counts.extractErrors, 1);
+    const errors2 = JSON.parse(readFileSync(join(ws.root, 'out2', 'errors.json'), 'utf8'));
+    assert.equal(errors2[0].retries, 0);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-18 非 429 失败（401 / 超时 / 网络）：不重试不等待（sleep 序列为空）；isRateLimitError 只认 HTTP 429', async () => {
+  // isRateLimitError 边界：只按 E_LLM_HTTP_ERROR + message 前缀识别（端口错误对象不带 status）
+  assert.equal(isRateLimitError({ code: 'E_LLM_HTTP_ERROR', message: 'HTTP 429 (client error, no retry)' }), true);
+  assert.equal(isRateLimitError({ code: 'E_LLM_HTTP_ERROR', message: 'HTTP 4290 fake' }), false); // 词边界防误匹配
+  assert.equal(isRateLimitError({ code: 'E_LLM_HTTP_ERROR', message: 'HTTP 401 (client error, no retry)' }), false);
+  assert.equal(isRateLimitError({ code: 'E_LLM_HTTP_ERROR', message: 'HTTP 500 (server error, retryable)' }), false);
+  assert.equal(isRateLimitError({ code: 'E_LLM_TIMEOUT', message: 'HTTP 429 in prose' }), false); // code 不对不算
+  assert.equal(isRateLimitError({ code: 'E_LLM_HTTP_ERROR' }), false);
+  assert.equal(isRateLimitError(null), false);
+
+  const ws = tempWorkspace();
+  try {
+    const scenarios = selectScenarios(loadCorpus(ws.corpus), { only: ['X001'] });
+
+    // HTTP 401（走 fetchImpl）：端口对 4xx 不重试，限速层也不等
+    const impl401 = async () => ({ status: 401, json: async () => ({ error: { message: 'bad key' } }) });
+    const sleeps401 = [];
+    const r401 = await runE2E(scenarios, {
+      runs: 1, model: 'm', provider: 'p', baseUrl: 'https://x/v4', outDir: join(ws.out, 'a'),
+      fetchImpl: impl401, sleep: async (ms) => { sleeps401.push(ms); },
+    });
+    assert.deepEqual(sleeps401, []);
+    assert.equal(r401.meta.counts.extractErrors, 1);
+
+    // 超时 / 网络（直接注入端口桩，隔离端口自身的 5xx 重试）：限速层不重试、不等待
+    for (const error of [
+      { code: 'E_LLM_TIMEOUT', message: 'timeout: aborted' },
+      { code: 'E_LLM_NETWORK', message: 'network error: ECONNREFUSED' },
+    ]) {
+      let completeCalls = 0;
+      const stubPort = { keySource: 'policy', complete: async () => { completeCalls += 1; return { ok: false, error }; } };
+      const sleepsStub = [];
+      const r = await runE2E(scenarios, {
+        runs: 1, model: 'm', provider: '', baseUrl: '', outDir: join(ws.out, error.code),
+        port: stubPort, sleep: async (ms) => { sleepsStub.push(ms); },
+      });
+      assert.equal(completeCalls, 1, error.code); // 只调一次，不重试
+      assert.deepEqual(sleepsStub, [], error.code); // 不等待
+      assert.equal(r.meta.counts.extractErrors, 1, error.code);
+      assert.equal(r.meta.counts.rateLimitRetries, 0, error.code);
+    }
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-19 --resume 遇到带错误的 raw（上一轮 429）：重新调模型，场景由 error 变有候选；reusedRaw 不计它', async () => {
+  const ws = tempWorkspace();
+  try {
+    const scenarios = selectScenarios(loadCorpus(ws.corpus), { only: ['X001'] });
+    const impl429 = async () => ({ status: 429, json: async () => ({}) });
+    const first = await runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out,
+      fetchImpl: impl429, rateLimitRetries: 0,
+    });
+    assert.equal(first.meta.counts.extractErrors, 1);
+    const rawBefore = JSON.parse(readFileSync(join(ws.out, 'raw', 'X001.r1.json'), 'utf8'));
+    assert.ok(rawBefore.error != null && rawBefore.error.message.includes('429'));
+
+    // resume：带错误的 raw 不得复用，这次给 200 → 重新调模型并接纳候选
+    const second = await runE2E(scenarios, {
+      runs: 1, model: 'glm-5.2', provider: 'p', baseUrl: 'https://x/v4', outDir: ws.out,
+      fetchImpl: ok200(), resume: true,
+    });
+    assert.equal(second.meta.counts.reusedRaw, 0); // 带错误的 raw 不计复用
+    assert.equal(second.meta.counts.modelCalls, 1); // 重新发了请求
+    assert.equal(second.meta.counts.extractErrors, 0);
+    assert.equal(second.meta.counts.accept, 2); // 场景由 error 变成有候选
+    const rawAfter = JSON.parse(readFileSync(join(ws.out, 'raw', 'X001.r1.json'), 'utf8'));
+    assert.equal(rawAfter.error, null); // raw 被成功结果覆盖
+    assert.equal(rawAfter.retries, 0);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('B8-20 parseArgs：--rate-limit-retries 默认 5、可覆盖、0=关闭，非负整数校验', () => {
+  assert.equal(parseArgs(['node', 'x']).rateLimitRetries, DEFAULT_RATE_LIMIT_RETRIES);
+  assert.equal(DEFAULT_RATE_LIMIT_RETRIES, 5);
+  assert.equal(parseArgs(['node', 'x', '--rate-limit-retries', '3']).rateLimitRetries, 3);
+  assert.equal(parseArgs(['node', 'x', '--rate-limit-retries', '0']).rateLimitRetries, 0); // 0 = 关闭
+  assert.throws(() => parseArgs(['node', 'x', '--rate-limit-retries', '-1']), /rate-limit-retries/);
+  assert.throws(() => parseArgs(['node', 'x', '--rate-limit-retries', '1.5']), /rate-limit-retries/);
+  assert.throws(() => parseArgs(['node', 'x', '--rate-limit-retries', 'abc']), /rate-limit-retries/);
+});
+
+test('B8-21 completeWithRateLimitRetry 单元：退避越界取末项 30000、成功透传字段、非 429 不重试、缺省 retries=5', async () => {
+  const req = { purpose: LLM_PURPOSE, system: 's', user: 'u' };
+  // 429 失败 7 次后成功，retries=7 > 序列长 5 → 第 6/7 次等待取末项 30000
+  let fails = 0;
+  const flaky = { complete: async () => {
+    fails += 1;
+    if (fails <= 7) return { ok: false, error: { code: 'E_LLM_HTTP_ERROR', message: 'HTTP 429 (client error, no retry)' } };
+    return { ok: true, text: '[{"claim":"a"}]', usage: { inTokens: 1, outTokens: 2 }, cached: false };
+  } };
+  const sleeps = [];
+  const res = await completeWithRateLimitRetry(flaky, req, { sleep: async (ms) => { sleeps.push(ms); }, retries: 7 });
+  assert.deepEqual(sleeps, [2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  assert.equal(res.ok, true);
+  assert.equal(res.retries, 7);
+  assert.equal(res.rateLimitWaitMs, 120000);
+  assert.equal(res.text, '[{"claim":"a"}]');
+  assert.deepEqual(res.usage, { inTokens: 1, outTokens: 2 });
+
+  // 一直 429、不给 retries → 缺省 5 次重试（共 6 次调用）后原样返回失败
+  let n = 0;
+  const always = { complete: async () => { n += 1; return { ok: false, error: { code: 'E_LLM_HTTP_ERROR', message: 'HTTP 429 (client error, no retry)' } }; } };
+  const sleepsD = [];
+  const dRes = await completeWithRateLimitRetry(always, req, { sleep: async (ms) => { sleepsD.push(ms); } });
+  assert.equal(n, DEFAULT_RATE_LIMIT_RETRIES + 1);
+  assert.deepEqual(sleepsD, RATE_LIMIT_BACKOFF_MS);
+  assert.equal(dRes.ok, false);
+  assert.equal(dRes.retries, DEFAULT_RATE_LIMIT_RETRIES);
+  assert.equal(dRes.rateLimitWaitMs, 60000);
+  assert.equal(dRes.error.code, 'E_LLM_HTTP_ERROR');
+
+  // 一次成功：retries=0、不等待、原始字段透传
+  const okPort = { complete: async () => ({ ok: true, text: 't', usage: { inTokens: 0, outTokens: 0 }, cached: false }) };
+  const okRes = await completeWithRateLimitRetry(okPort, req, { sleep: async () => { throw new Error('不应等待'); } });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.retries, 0);
+  assert.equal(okRes.rateLimitWaitMs, 0);
+  assert.equal(okRes.text, 't');
+
+  // 非 429 失败（端口已重试过 5xx 之后的最终失败）：不重试、不等待
+  let calls = 0;
+  const failPort = { complete: async () => { calls += 1; return { ok: false, error: { code: 'E_LLM_HTTP_ERROR', message: 'HTTP 500 (server error, retryable)' } }; } };
+  const fRes = await completeWithRateLimitRetry(failPort, req, { sleep: async () => { throw new Error('不应等待'); } });
+  assert.equal(calls, 1);
+  assert.equal(fRes.ok, false);
+  assert.equal(fRes.retries, 0);
+  assert.equal(fRes.rateLimitWaitMs, 0);
 });

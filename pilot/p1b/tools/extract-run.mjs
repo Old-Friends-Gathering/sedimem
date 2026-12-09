@@ -33,7 +33,8 @@ import { createLlmPort } from '../../../versions/v1.4/src/llm/port.js';
 export const TOOL_VERSION = 'extract-run@b8';
 export const EXTRACT_PROMPT_VERSION = 'extract-prompt@v1';
 // 端口用途：capture 的限额（输入 16000 / 输出 4000 token，temperature 0、thinking 关闭、
-// usage 返回、4xx 不重试 / 5xx 退避重试）覆盖单场景抽取的输入输出规模，密钥解析顺序与红线 5 一致。
+// usage 返回、4xx 不重试 / 5xx 退避重试——429 的退避重试由本工具在下面一层补，见 completeWithRateLimitRetry）
+// 覆盖单场景抽取的输入输出规模，密钥解析顺序与红线 5 一致。
 export const LLM_PURPOSE = 'capture';
 
 // 闭集（01 §4 / 06 §1 / 01 §1 speechAct 与 status）
@@ -59,7 +60,9 @@ export function deriveInputHash(scenario) {
   return 'sha256:' + sha256Hex((scenario.events ?? []).map((e) => String(e.text)).join('\n'));
 }
 
-/** configHash：抽取固定配置的 sha256（prompt 版本 / provider / baseUrl / model / 用途 / temperature）。 */
+/** configHash：抽取固定配置的 sha256（prompt 版本 / provider / baseUrl / model / 用途 / temperature）。
+ * 重试参数 --rate-limit-retries 刻意不进 configHash：它不改变抽取语义（同 prompt、temperature 0、
+ * 只改 429 后的重试次数），进 hash 会让 --resume 的原始输出对不上同一个 extractionRunKey。 */
 export function buildConfigHash({ promptVersion, provider, baseUrl, model, purpose = LLM_PURPOSE, temperature = 0, schema = TOOL_VERSION }) {
   return 'sha256:' + sha256Hex(JSON.stringify({ promptVersion, provider, baseUrl, model, purpose, temperature, schema }));
 }
@@ -305,6 +308,46 @@ export function candidateRecord(cand, scenario, { inputHash, model, runId, confi
   };
 }
 
+// ── 限速（HTTP 429）退避重试（工具层）────────────────────────────────
+// 真跑 dev 集（issue #296）时 429 把场景落成 extract-error、gold 全成 FN：端口
+// （versions/v1.4/src/llm/port.js，生产文件不动）把所有 4xx 当不可重试——对鉴权/参数错误
+// 是对的，但 429 是瞬时的。本工具在这层对 429 做指数退避重试，其余失败语义不变。
+
+export const RATE_LIMIT_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
+export const DEFAULT_RATE_LIMIT_RETRIES = 5;
+
+/**
+ * 端口的错误对象只有 {code, message}、不带 HTTP status——port.js 把 4xx 一律记成
+ * E_LLM_HTTP_ERROR，message 形如「HTTP 429 (client error, no retry)」，所以只能按 message
+ * 前缀识别 429；锚 ^HTTP 429\b（词边界）防把「HTTP 4290」之类误判成限速。
+ */
+export function isRateLimitError(error) {
+  return error?.code === 'E_LLM_HTTP_ERROR' && /^HTTP 429\b/u.test(error?.message ?? '');
+}
+
+/**
+ * 带限速退避重试的端口调用：调 port.complete(req)；成功直接返回；失败且 isRateLimitError
+ * 且已重试次数 < retries → await sleep(backoffs[i])（i 超出序列取末项）后重试；否则原样返回失败。
+ * 非 429 的失败（401、超时、网络、解析类）不重试、不等待——端口自己那层 5xx 重试不动。
+ * 返回值 = 原结果 + 两个字段：retries（实际重试次数）与 rateLimitWaitMs（累计等待毫秒）。
+ * sleep 可注入（runExtract 的 sleep 选项同时给端口与这一层），测试不真等；缺省真实 setTimeout。
+ */
+export async function completeWithRateLimitRetry(port, req, { sleep, retries = DEFAULT_RATE_LIMIT_RETRIES, backoffs = RATE_LIMIT_BACKOFF_MS } = {}) {
+  const doSleep = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  let retried = 0;
+  let waitMs = 0;
+  for (;;) {
+    const res = await port.complete(req);
+    if (res.ok || !isRateLimitError(res.error) || retried >= retries) {
+      return { ...res, retries: retried, rateLimitWaitMs: waitMs };
+    }
+    const backoff = backoffs[Math.min(retried, backoffs.length - 1)];
+    waitMs += backoff;
+    retried += 1;
+    await doSleep(backoff);
+  }
+}
+
 // ── 场景级流程：R1 调模型 → 校验 → 真管线（ingest → decide → accept 才 commit）──
 
 async function extractOne(scenario, run, ctx) {
@@ -327,17 +370,24 @@ async function extractOne(scenario, run, ctx) {
   }
   if (!call) {
     const t0 = Date.now();
-    const res = await ctx.port.complete({ purpose: LLM_PURPOSE, system: ctx.systemPrompt, user: buildUserPrompt(scenario) });
-    const durationMs = Date.now() - t0;
+    const res = await completeWithRateLimitRetry(
+      ctx.port,
+      { purpose: LLM_PURPOSE, system: ctx.systemPrompt, user: buildUserPrompt(scenario) },
+      { sleep: ctx.sleep, retries: ctx.rateLimitRetries },
+    );
+    // durationMs 口径 = 模型调用耗时（不含限速退避等待；等待另记 rateLimitWaitMs）：
+    // 从墙钟里扣掉 backoff 的名义等待；注入即时 sleep 时墙钟会小于名义等待，钳到 0
+    const durationMs = Math.max(0, Date.now() - t0 - (res.rateLimitWaitMs ?? 0));
     call = res.ok
-      ? { scenarioId: scenario.scenarioId, run, model: ctx.model, text: res.text, usage: res.usage, durationMs, error: null }
-      : { scenarioId: scenario.scenarioId, run, model: ctx.model, text: null, usage: null, durationMs, error: { code: res.error?.code ?? 'E_LLM_FAILED', message: res.error?.message ?? 'unknown' } };
+      ? { scenarioId: scenario.scenarioId, run, model: ctx.model, text: res.text, usage: res.usage, durationMs, error: null, retries: res.retries, rateLimitWaitMs: res.rateLimitWaitMs }
+      : { scenarioId: scenario.scenarioId, run, model: ctx.model, text: null, usage: null, durationMs, error: { code: res.error?.code ?? 'E_LLM_FAILED', message: res.error?.message ?? 'unknown' }, retries: res.retries, rateLimitWaitMs: res.rateLimitWaitMs };
     writeFileSync(rawPath, `${JSON.stringify(call, null, 2)}\n`);
   }
 
   const tokens = { in: call.usage?.inTokens ?? 0, out: call.usage?.outTokens ?? 0 };
   const fail = (kind, code, message) => ({
     scenarioId: scenario.scenarioId, run, reused, tokens, durationMs: call.durationMs ?? null,
+    retries: call.retries ?? 0, rateLimitWaitMs: call.rateLimitWaitMs ?? 0,
     error: { kind, code, message }, modelClaims: 0, invalid: [], valid: [], accepted: [],
   });
 
@@ -408,6 +458,7 @@ async function extractOne(scenario, run, ctx) {
 
   return {
     scenarioId: scenario.scenarioId, run, reused, tokens, durationMs: call.durationMs ?? null,
+    retries: call.retries ?? 0, rateLimitWaitMs: call.rateLimitWaitMs ?? 0,
     error: null, modelClaims: parsed.value.length, invalid, valid: records, accepted,
     decisions: dec,
     zeroOutput: records.length === 0,
@@ -488,7 +539,8 @@ export function keySourceCategory(keySource) {
  * 全量抽取评测。
  * @param {object[]} scenarios 已筛选的场景
  * @param {object} opts {runs, concurrency, model, provider, baseUrl, port|fetchImpl|sleep, outDir,
- *                       corpusDir, manifest, resume, clock, priceInCnyPerM, priceOutCnyPerM}
+ *                       corpusDir, manifest, resume, clock, priceInCnyPerM, priceOutCnyPerM,
+ *                       rateLimitRetries（429 退避重试上限，0 = 关闭，缺省 DEFAULT_RATE_LIMIT_RETRIES）}
  */
 export async function runExtract(scenarios, opts = {}) {
   const {
@@ -497,6 +549,7 @@ export async function runExtract(scenarios, opts = {}) {
     outDir, corpusDir = null, manifest = null,
     resume = false, clock = () => new Date().toISOString(),
     priceInCnyPerM = null, priceOutCnyPerM = null, runId: runIdIn = null, split = null,
+    rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
   } = opts;
   if (!outDir) throw new Error('runExtract: outDir required');
 
@@ -536,6 +589,8 @@ export async function runExtract(scenarios, opts = {}) {
   const ctx = {
     runId, rawDir, resume, model, configHash, snapshots, extractionRunKeys,
     systemPrompt: buildSystemPrompt(), port: llmPort, clock,
+    // 同一个 sleep 同时给端口（5xx 退避）与限速重试层；缺省在 completeWithRateLimitRetry 里取真实 setTimeout
+    sleep, rateLimitRetries,
   };
 
   // 有界并发：任务 = run × scenario；结果按 (run, scenarioId) 排序保证确定性输出
@@ -564,6 +619,7 @@ export async function runExtract(scenarios, opts = {}) {
     scenarios: scenarios.length, modelCalls: 0, reusedRaw: 0, modelClaims: 0,
     valid: 0, schemaInvalid: 0, extractErrors: 0, zeroOutputRuns: 0,
     accept: 0, hold: 0, reject: 0, noop: 0,
+    rateLimitRetries: 0, rateLimitWaitMs: 0,
   };
   for (const r of results) {
     tokens.in += r.tokens.in;
@@ -575,7 +631,10 @@ export async function runExtract(scenarios, opts = {}) {
     if (!r.reused && r.durationMs != null) counts.modelCalls += 1;
     counts.accept += r.accepted.length;
     for (const k of ['hold', 'reject', 'noop']) counts[k] += r.decisions?.[k] ?? 0;
-    if (r.error) { counts.extractErrors += 1; errors.push({ scenarioId: r.scenarioId, run: r.run, ...r.error, tokens: r.tokens, at: clock() }); }
+    // 限速重试计数按「场景运行的调用记录」求和（与 tokens 同口径：复用的 raw 按其落盘值计）
+    counts.rateLimitRetries += r.retries ?? 0;
+    counts.rateLimitWaitMs += r.rateLimitWaitMs ?? 0;
+    if (r.error) { counts.extractErrors += 1; errors.push({ scenarioId: r.scenarioId, run: r.run, ...r.error, retries: r.retries ?? 0, tokens: r.tokens, at: clock() }); }
     if (r.zeroOutput && !r.error) counts.zeroOutputRuns += 1;
     invalidRows.push(...r.invalid);
     candidateRows.push(...r.valid);
@@ -664,6 +723,7 @@ export function buildReportMd(report) {
   lines.push(`- 场景 ${meta.corpus.scenarioCount}（split 见 meta）；runs ${meta.runs}；并发 ${meta.concurrency}；keySource 类别 \`${meta.provenance.keySource}\`。`);
   lines.push(`- 计数：模型输出 ${meta.counts.modelClaims} 条 → 合法 ${meta.counts.valid} / schema-invalid ${meta.counts.schemaInvalid} / extract-error ${meta.counts.extractErrors} 次场景运行；闸门 accept ${meta.counts.accept} / hold ${meta.counts.hold} / reject ${meta.counts.reject} / noop ${meta.counts.noop}。`);
   lines.push(`- 用量：输入 ${meta.tokens.in} token / 输出 ${meta.tokens.out} token${meta.costCny != null ? `；费用 ¥${meta.costCny}` : ''}。`);
+  lines.push(`- 限速重试 ${meta.counts.rateLimitRetries} 次（累计等待 ${meta.counts.rateLimitWaitMs / 1000} 秒）。`);
   lines.push('');
   lines.push('## 放行口径（闸门后；hold 一律计入 FN）');
   lines.push('');
@@ -700,10 +760,10 @@ export function parseArgs(argv, { env = process.env } = {}) {
   const out = {
     corpus: 'pilot/p1a/corpus', out: 'pilot/p1b/out/extract', split: 'dev', only: null, limit: null,
     runs: 3, concurrency: 4, model: null, resume: false, dryRun: false,
-    priceIn: null, priceOut: null,
+    priceIn: null, priceOut: null, rateLimitRetries: DEFAULT_RATE_LIMIT_RETRIES,
   };
   const boolFlags = new Set(['resume', 'dry-run']);
-  const valueFlags = new Set(['corpus', 'out', 'split', 'only', 'limit', 'runs', 'concurrency', 'model', 'price-in-cny-per-m', 'price-out-cny-per-m']);
+  const valueFlags = new Set(['corpus', 'out', 'split', 'only', 'limit', 'runs', 'concurrency', 'model', 'price-in-cny-per-m', 'price-out-cny-per-m', 'rate-limit-retries']);
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
     const k = arg.replace(/^--/u, '');
@@ -724,11 +784,13 @@ export function parseArgs(argv, { env = process.env } = {}) {
     else if (k === 'model') out.model = String(v);
     else if (k === 'price-in-cny-per-m') out.priceIn = Number(v);
     else if (k === 'price-out-cny-per-m') out.priceOut = Number(v);
+    else if (k === 'rate-limit-retries') out.rateLimitRetries = Number(v);
     else out[k] = v;
   }
   if (!['dev', 'test', 'all'].includes(out.split)) throw new Error(`--split 只接受 dev|test|all，得到 ${out.split}`);
   if (!Number.isInteger(out.runs) || out.runs < 1) throw new Error('--runs 必须是正整数');
   if (!Number.isInteger(out.concurrency) || out.concurrency < 1) throw new Error('--concurrency 必须是正整数');
+  if (!Number.isInteger(out.rateLimitRetries) || out.rateLimitRetries < 0) throw new Error('--rate-limit-retries 必须是非负整数（0 = 关闭限速重试）');
   out.model = out.model ?? (env.MEMO_LLM_MODEL ?? '');
   return out;
 }
@@ -796,11 +858,13 @@ async function main() {
     runs: args.runs, concurrency: args.concurrency, model, provider, baseUrl,
     outDir, corpusDir: args.corpus, manifest: readManifest(), split: args.split,
     resume: args.resume, priceInCnyPerM: args.priceIn, priceOutCnyPerM: args.priceOut, runId,
+    rateLimitRetries: args.rateLimitRetries,
   });
   const { counts, tokens } = report.meta;
   process.stdout.write(`真抽取器评测完成：场景 ${counts.scenarios} × runs ${args.runs}\n`);
   process.stdout.write(`  模型输出 ${counts.modelClaims} → 合法 ${counts.valid} / schema-invalid ${counts.schemaInvalid} / extract-error ${counts.extractErrors}\n`);
   process.stdout.write(`  闸门 accept ${counts.accept} / hold ${counts.hold} / reject ${counts.reject} / noop ${counts.noop}\n`);
+  process.stdout.write(`  限速重试 ${counts.rateLimitRetries} 次（累计等待 ${counts.rateLimitWaitMs / 1000} 秒）\n`);
   const g = report.perRun[0]?.gate;
   if (g) {
     const gp = typeof g.totals.precision === 'number' ? `${(g.totals.precision * 100).toFixed(2)}%` : 'n/a';
