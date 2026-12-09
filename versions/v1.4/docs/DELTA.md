@@ -94,3 +94,31 @@ v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快
    一个 service），close 逐个等解析再关、单个失败不拖累其它，建失败摘掉坏缓存（下次调用重试）。
    补上后暴露退出编排的双重进入（SIGTERM / SIGINT 时 `rl.close()` 同步触发 `'close'`，两路各进一次
    收尾，后者立刻 `process.exit(0)` 截断前者的 flush）→ `drainAndExit` 改成单飞。
+
+## v1.4.6 附记（缺陷修正 + 去重，2026-12）
+
+两处**既有**行为缺陷（v1.4.5 合并后的独立审核指出、当时刻意没动，issue #295）+ 三条日历依赖用例
+（v1.4.4 / v1.4.5 带入）+ 一轮小去重：
+
+1. SIGHUP 不走收尾——信号收尾只挂了 `SIGINT` / `SIGTERM`，关终端杀进程时「退出前落盘」不生效。
+   `SIGHUP` 挂同一个 `shutdown`；真实进程用例矩阵加入 SIGHUP 一路（修复前红：被信号杀死而非正常退出）。
+2. `/api/graph` 的 supersedes 边「记录自身字段」来源恒取不到——用聚合节点 id（`AGG:*`）查以记录 id
+   为键的 `fullById` 恒 miss，边只来自事件流一路。改为遍历 `picked` 取 `full.supersedes`、newId 传
+   记录 id；与事件流一路共用同一个 `seen` 去重。用例：事件流不可读时恰一条（修复前 0 条）；可读时
+   两路去重仍恰一条。
+3. 日历依赖用例修正三条——写死日期的夹具走真实时钟，窗口一过用例自行变红（main 的 CI 跟着红）：
+   `session-agy-capture` 的 `resolveSessionSource` 用例（两天窗口，2026-12-09 起）补注入 `now`；
+   `session-claude-capture` 的 `findLatestClaudeTranscript` 用例（同日起）把夹具改为相对真实时刻（末尾的
+   `readClaudeSession` 不接受 `now`）；`graph-nodes` 的「单条 get 抛错」用例（90 天窗口，2027-03-08 起）把
+   `createdAt` 改为相对真实时刻。另把时钟整体平移到 +2 天 / +35 天 / +400 天 / 2030 年对全部 169 个测试
+   文件复扫并逐条核对：三条之外没有别的日历依赖用例。
+4. embedder 的 CodeQL 告警 #109 / #128（不改代码）——该数据流自 #242 起已由
+   `.github/codeql/codeql-config.yml` 的 `query-filters` 对这个文件定向排除，行内注释从来不是生效
+   机制；两条告警是排除前产生、之后不再被重新分析的旧告警，带理由 dismiss（won't fix）。
+
+去重（Q2 上限 22000 零余量，先净减 17 行再放修正，最终 21990/22000）：两份任务存在判定收敛为
+`session/ledger.js` 的 `taskExists`；两份宿主转录探测收敛为 `probeHostStat`；四处 `core/scope.js`
+动态 import 改静态。行为快照与基线逐叶相同（除版本号与日历日期噪声）。已知未做（保持既有行为）：
+`withLock` 15 秒超时 < 陈旧线 30 秒、`dropService` 孤儿 service、退出不等在途 watcher / 派生 tick、
+`write-gate` 与 `conflict.js` 的 `isUnstructured` 对缺 subject / predicate 的行判定不同（程序自产
+记录等价，手写行不等价）。

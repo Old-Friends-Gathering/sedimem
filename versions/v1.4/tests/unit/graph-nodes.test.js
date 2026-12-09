@@ -121,13 +121,16 @@ test('apiGraph：单条 get 抛错不拖垮请求，失败的记录走回退分�
   // 修复前：get 的 Promise 不被 await——rejected Promise 进了 fullById 又无人接，
   // unhandledRejection 直接把测试进程打红；修复后：逐条 try/catch，失败等同「取不到」，
   // 该记录不进 fullById（与修复前「恒走回退分支」的容错语义一致），图谱照常返回。
+  // apiGraph 的 days 窗口按真实 Date.now() 截（不可注入）：createdAt 必须相对真实时刻，
+  // 写死日期的话窗口一过（写死日 + 90 天）两条记录就都不成点。
+  const minuteAgo = Date.now() - 60_000;
   const recActive = {
     id: 'rec-active', status: 'active', kind: 'fact', subject: 'text', predicate: 'cache',
-    value: '6', text: 'web tier runs redis six', createdAt: '2026-12-08T00:00:00.000Z', hits: 0, scope: 'repo:stub',
+    value: '6', text: 'web tier runs redis six', createdAt: new Date(minuteAgo).toISOString(), hits: 0, scope: 'repo:stub',
   };
   const recDisputed = {
     id: 'rec-disputed', status: 'disputed', kind: 'fact', subject: 'text', predicate: 'cache',
-    value: '3', text: 'queue bus holds rabbit three', createdAt: '2026-12-08T00:00:01.000Z', hits: 0, scope: 'repo:stub',
+    value: '3', text: 'queue bus holds rabbit three', createdAt: new Date(minuteAgo + 1000).toISOString(), hits: 0, scope: 'repo:stub',
   };
   const stub = {
     scope: 'repo:stub',
@@ -143,4 +146,48 @@ test('apiGraph：单条 get 抛错不拖垮请求，失败的记录走回退分�
   assert.ok(Array.isArray(g.nodes) && g.nodes.length === 2, '两条记录都成点，请求不因单条 get 失败而失败');
   assert.equal(g.edges.filter((e) => e.type === 'disputed-with').length, 0, 'disputed 记录取不到 → 不出 disputed-with 边（回退分支）');
   assert.ok(g.nodes.every((n) => (n.predicates ?? []).includes('cache')), '可读记录的 predicate 仍进节点详情');
+});
+
+test('supersedes 边（记录自身字段来源）：事件流不可读时仍恰有一条（#295）', async () => {
+  const ctx = await setup();
+  try {
+    // 用非结构化记录（不传 subject）：supersede 会继承旧记录的 subject，同 subject 的两条记录
+    // 会聚成同一个 AGG 节点（a === b 被跳过），这条边就画不出来了；非结构化各自成点（R:<id>）。
+    const w1 = await ctx.service.write({ text: '部署端口原来是 8080', kind: 'fact', source: { agent: 'test' } });
+    const sup = await ctx.service.supersede({ oldId: w1.record.id, value: '9090', text: '部署端口改成 9090', source: { agent: 'test' } });
+    assert.equal(sup.record.supersedes, w1.record.id, '前提：新记录带 supersedes 字段');
+    // 事件流不可读（#295 场景）：supersedes 边只能靠记录自身的 supersedes 字段画出来
+    ctx.service.events = async () => { throw new Error('simulated events unreadable'); };
+    const g = await (await fetch(`${ctx.base}api/graph?limit=300&days=90`)).json();
+    assert.equal(g.ok, true);
+    const supEdges = g.edges.filter((e) => e.type === 'supersedes');
+    assert.equal(supEdges.length, 1, `应恰有一条 supersedes 边（现有边：${JSON.stringify(g.edges)}）`);
+    const nodeByRecordId = new Map();
+    for (const n of g.nodes) for (const c of n.chain ?? []) nodeByRecordId.set(c.id, n.id);
+    assert.equal(supEdges[0].from, nodeByRecordId.get(w1.record.id), 'from 应是旧记录所在节点');
+    assert.equal(supEdges[0].to, nodeByRecordId.get(sup.record.id), 'to 应是新记录所在节点');
+    assert.notEqual(supEdges[0].from, supEdges[0].to, '两端必须是不同节点');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('supersedes 边：事件流可读时记录字段与审计事件两路去重，仍恰一条（#295）', async () => {
+  const ctx = await setup();
+  try {
+    const w1 = await ctx.service.write({ text: '缓存阈值原来是 0.85', kind: 'fact', source: { agent: 'test' } });
+    const sup = await ctx.service.supersede({ oldId: w1.record.id, value: '0.80', text: '缓存阈值改成 0.80', source: { agent: 'test' } });
+    // 事件流可读：op=supersede 事件（id=旧 id，detail.by=新 id）与记录自身 supersedes 字段指向同一条边，
+    // 共用同一个 seen 去重 → 不能翻倍。
+    const g = await (await fetch(`${ctx.base}api/graph?limit=300&days=90`)).json();
+    assert.equal(g.ok, true);
+    const supEdges = g.edges.filter((e) => e.type === 'supersedes');
+    assert.equal(supEdges.length, 1, `应恰有一条 supersedes 边，不得因两路来源重复（现有边：${JSON.stringify(g.edges)}）`);
+    const nodeByRecordId = new Map();
+    for (const n of g.nodes) for (const c of n.chain ?? []) nodeByRecordId.set(c.id, n.id);
+    assert.equal(supEdges[0].from, nodeByRecordId.get(w1.record.id));
+    assert.equal(supEdges[0].to, nodeByRecordId.get(sup.record.id));
+  } finally {
+    await ctx.close();
+  }
 });

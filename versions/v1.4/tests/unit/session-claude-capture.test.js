@@ -150,7 +150,9 @@ test('findLatestClaudeTranscript：候选必须 <uuid>.jsonl 命名；窗口 [no
     const newF = path.join(slugDir, `${SID_C}.jsonl`);
     writeFileSync(oldF, '{}\n');
     writeFileSync(newF, '{}\n');
-    const now = Date.parse('2026-12-07T12:00:00.000Z');
+    // 末尾的 readClaudeSession 不接受 now（内部走真实时钟）：夹具的 mtime 必须相对真实时刻，
+    // 写死日期的话回看窗口一过用例就随日历变红。
+    const now = Date.now();
     utimesSync(oldF, new Date(now - 3_600_000), new Date(now - 3_600_000));
     utimesSync(newF, new Date(now - 60_000), new Date(now - 60_000));
     assert.equal(findLatestClaudeTranscript({ projectsRoot: home, cwd: CWD, now }), newF, 'mtime 更近者胜');

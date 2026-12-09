@@ -113,10 +113,10 @@ footer a:hover{text-decoration:underline}
   <h1>sedimem<span class="dot">.</span></h1>
   <p class="subtitle">本地优先的个人 AI 记忆系统：真相层只追加，其余全部可重建。</p>
   <div class="pills">
-    <span class="pill"><b>1063</b>tests</span>
+    <span class="pill"><b>1066</b>tests</span>
     <span class="pill"><b>0</b>运行时依赖</span>
     <span class="pill"><b>14</b>模块</span>
-    <span class="pill"><b>v1.4.5</b>当前版本</span>
+    <span class="pill"><b>v1.4.6</b>当前版本</span>
   </div>
   <figure>
     <img src="shots/hero.png" alt="sedimem 首屏横幅"
@@ -213,7 +213,7 @@ footer a:hover{text-decoration:underline}
     <img src="shots/diagrams/gates.png" alt="五层门禁"
          width="3200" height="1120" loading="lazy"
          style="aspect-ratio:3200/1120">
-    <figcaption>质量 15 + 安全 9 + 覆盖率 + docs-drift + pages-verify；1063 tests、eval I1–I56。</figcaption>
+    <figcaption>质量 15 + 安全 9 + 覆盖率 + docs-drift + pages-verify；1066 tests、eval I1–I56。</figcaption>
   </figure>
 </section>
 
@@ -295,8 +295,9 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE=/opt/home
   <li><b>v1.4.3</b> Codex 会话捕获：<code>--codex</code> 导入 + 自动登记 Codex 会话</li>
   <li><b>v1.4.4</b> 多 CLI 兼容：Claude Code 会话捕获 + Antigravity 会话捕获（agy 1.5.25 实测）+ 任意 stdio MCP 客户端接入模板与自检</li>
   <li><b>v1.4.5</b> 两处缺陷修正：<code>/api/graph</code> 补 <code>service.get</code> 的 await（disputed-with 边修复）+ MCP server 退出时 flush 从不执行的缓存缺陷；CodeQL 告警清理</li>
+  <li><b>v1.4.6</b> 两处行为缺陷修正：MCP server SIGHUP 不走收尾、<code>/api/graph</code> 的 supersedes「记录自身字段」来源恒取不到；三条日历依赖用例修正；另净减 17 行去重腾 Q2 余量</li>
 </ol>
-<p class="cap">规则：<code>X.Y</code> 换目录（当前 <code>versions/v1.4</code>），<code>X.Y.Z</code> 同目录补丁；当前版本 <b>v1.4.5</b>。</p>
+<p class="cap">规则：<code>X.Y</code> 换目录（当前 <code>versions/v1.4</code>），<code>X.Y.Z</code> 同目录补丁；当前版本 <b>v1.4.6</b>。</p>
 </section>
 
 <div class="langfoot">中文 · <a href="en/index.html">English</a></div>
