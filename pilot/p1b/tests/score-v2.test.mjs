@@ -26,7 +26,6 @@ function mkCand(over = {}) {
   return {
     candidateId: 'C1', scenarioId: 'S900', run: 1, status: 'active', type: 'fact',
     claim: '结算服务的超时时间是 30 秒', role: 'user', scope: SCOPE, flagged: false,
-    assertion: goldAssert(over.assertion ?? {}),
     evidence: over.evidence ?? [{ eventId: 'S900-m001', quote: '超时时间改成 30 秒', start: 9, end: 19, hash: 'sha256:abc', resolvable: true }],
     ...over, assertion: goldAssert(over.assertion ?? {}),
   };
@@ -320,7 +319,6 @@ test('B9-18 H2：未配成 TP 的候选有 I2 近邻 gold → negation-flip / su
     evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五', start: 0, end: 6, hash: 'sha256:h', resolvable: true }],
   });
   const s940 = mkScenario({ scenarioId: 'S940', gold: [gNeg] });
-  const goldOf = (id) => (id === 'S940' ? [gNeg] : null);
   const scoring = (candidates, golds) => {
     const pairing = buildPairing([s940], candidates, (id) => (id === 'S940' ? golds : null));
     // 评分器的 goldOf 也必须拿同一份 golds——否则「两条同键 gold 只计 1」是恒真断言

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { sameClaim } from '../../p1a/tools/granularity-check.mjs';
 import {
-  PAIRING_RULESET, JUDGE_PROMPT_VERSION, JUDGE_RELATIONS, EXTRA_LABELS, JUDGE_SYSTEM_PROMPT,
+  PAIRING_RULESET, JUDGE_PROMPT_VERSION, JUDGE_SYSTEM_PROMPT,
   keyComplete, tieBreakScore, keyStage, buildJudgeRequest, judgePrompts,
   validateJudgeDecision, applyPairing, parseJudgeJson, judgeViaPort,
   loadGoldsetFile, prepareRun, applyRun, parseArgs,
@@ -33,7 +33,7 @@ function goldAssert(over = {}) {
 function mkGold(over = {}) {
   return {
     goldId: 'S900-g01', claim: '结算服务的超时时间是 30 秒', role: 'user', type: 'fact',
-    scope: SCOPE, status: 'active', assertion: goldAssert(over.assertion ?? {}),
+    scope: SCOPE, status: 'active',
     evidence: over.evidence ?? [{ eventId: 'S900-m001', quote: '超时时间改成 30 秒' }],
     ...over, assertion: goldAssert(over.assertion ?? {}),
   };
@@ -42,7 +42,6 @@ function mkCand(over = {}) {
   return {
     candidateId: 'C1', scenarioId: 'S900', run: 1, status: 'active', type: 'fact',
     claim: '结算服务的超时改成了 30 秒', role: 'user', scope: SCOPE, flagged: false,
-    assertion: goldAssert(over.assertion ?? {}),
     evidence: over.evidence ?? [{ eventId: 'S900-m001', quote: '超时时间改成 30 秒', start: 9, end: 19, hash: 'sha256:abc', resolvable: true }],
     decision: 'accept', reason: 'rules-ok', rulesHit: [], violations: null, objectionKind: null,
     provenance: { model: 'extract-x' },
@@ -1189,7 +1188,7 @@ test('B9-22 goldset：条目缺 goldId / goldId 重复 → 报错退出；场景
   assert.deepEqual(applied2.pairing['S-P2'].gold, [{ goldId: 'S-P2-g01', candId: null, by: null, relation: null }], '无 goldsetInfo 时回退内嵌 gold（旧行为）');
   // prepare 同样不回退：缺项场景不产生 gold 侧请求内容
   const prepOut = join(root, 'prep');
-  const summary = prepareRun({ runDir, scenarios: [mkScenario({ scenarioId: 'S-P1', gold: [] }), sP2], goldOf: (id) => gs.byScenario.get(id), outDir: prepOut, goldsetInfo: { goldsetVersion: gs.goldsetVersion, annotationMode: gs.annotationMode } });
+  prepareRun({ runDir, scenarios: [mkScenario({ scenarioId: 'S-P1', gold: [] }), sP2], goldOf: (id) => gs.byScenario.get(id), outDir: prepOut, goldsetInfo: { goldsetVersion: gs.goldsetVersion, annotationMode: gs.annotationMode } });
   const reqP1 = JSON.parse(readFileSync(join(prepOut, 'requests', 'S-P1.json'), 'utf8'));
   assert.equal(reqP1.gold.length, 1, 'S-P1 在 goldset 里 → gold 来自 goldset');
   assert.equal(reqP1.gold[0].goldId, 'S-P1-g01');

@@ -25,9 +25,7 @@ export const PAIRING_RULESET = 'judgement-key+blind-judge@v2';
 export const JUDGE_PROMPT_VERSION = 'pair-judge-prompt@v1';
 export const JUDGE_RELATIONS = ['same', 'part', 'superset', 'different'];
 export const EXTRA_LABELS = ['extra-supported', 'extra-trivial', 'wrong'];
-// judge 输入里候选/白名单字段（04 §2.1：请求包是 judge 输入的全部）
-const CAND_FIELDS = ['candId', 'claim', 'type', 'status', 'role', 'assertion', 'evidence'];
-const GOLD_FIELDS = ['goldId', 'claim', 'type', 'role', 'status', 'assertion', 'evidence'];
+// judge 输入里 assertion 的白名单字段（04 §2.1：请求包是 judge 输入的全部；键顺序固定，保证字节确定）
 const ASSERTION_FIELDS = ['speaker', 'subject', 'predicate', 'value', 'speechAct', 'negated', 'about', 'condition'];
 
 // 冻结的裁决指令（版本 pair-judge-prompt@v1）。改动必须升版本并重跑受影响评测（04 §2.1 留档要求）。
