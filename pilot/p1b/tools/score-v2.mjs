@@ -15,7 +15,8 @@
 //   5. continuity：同一批候选 + 同一份 gold 喂给未改动的 scoreRun（pairing@v1），作连续性对照。
 
 import { scoreRun, bootstrapCI } from '../../p1a/tools/score.mjs';
-import { PAIRING_RULESET, JUDGE_PROMPT_VERSION } from './pairing-v2.mjs';
+import { judgementKey } from '../../p1a/tools/granularity-check.mjs';
+import { PAIRING_RULESET, JUDGE_PROMPT_VERSION, keyComplete } from './pairing-v2.mjs';
 
 const SEVERE_KEYS_V2 = ['negation-flip', 'speaker-misattribution', 'suggestion-promoted', 'retract-treated-current', 'not-done-became-done', 'cross-scope-leak', 'unsupported-fact'];
 
@@ -73,7 +74,7 @@ function goldSeverePairKeys(c, g) {
  * @param {{mode,model,promptVersion,calls,unresolvedScenarios,sameFamily?}} [judgeMeta]
  * @param {{stage?:string}} [manifest]
  */
-export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, manifest }) {
+export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, manifest, referenceMeta = null }) {
   const stage = manifest?.stage ?? 'pilot';
   const pairingMap = pairing ?? {};
   const goldFor = (s) => (goldOf ? goldOf(s.scenarioId) : null) ?? s.gold ?? [];
@@ -129,9 +130,27 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       if (c.status === g.status) labelStatus.agree += 1;
     }
     // 候选自身可判的两类（全部候选，逐候选计一次）
+    const v2tp = new Set(tpRows.map((r) => r.candId));
     for (const c of cands) {
       if (evidenceSevere(c, s)) severe['unsupported-fact'] += 1;
       if (s.source?.scope != null && c.scope !== s.source.scope) severe['cross-scope-leak'] += 1;
+    }
+    // H2：七类之 #3/#4 的 I2 近邻计数——未配成 TP 的候选在同场景 gold 里找「四键逐项相等且两侧
+    // 键齐全」的近邻（I2）：negated 不同 → negation-flip；gold=suggest 且候选=agree/decide →
+    // suggestion-promoted。每条候选每类至多一次；不做对全部未匹配 gold 的泛比较（B9-9 口径不变）。
+    const KEY_FIELDS = ['scope', 'subject', 'predicate', 'value'];
+    for (const c of cands) {
+      if (v2tp.has(c.candidateId)) continue;
+      if (!keyComplete(c)) continue;
+      const kc = judgementKey(c);
+      for (const g of gold) {
+        if (!keyComplete(g)) continue;
+        const kg = judgementKey(g);
+        if (!KEY_FIELDS.every((k) => kc[k] === kg[k])) continue;
+        if (Boolean(c.assertion?.negated) !== Boolean(g.assertion?.negated)) severe['negation-flip'] += 1;
+        if (g.assertion?.speechAct === 'suggest' && ['agree', 'decide'].includes(c.assertion?.speechAct)) severe['suggestion-promoted'] += 1;
+        break; // 每条候选至多一个 I2 近邻
+      }
     }
 
     // 零输出清单只收「记录型却零候选」（与 v1 同口径）
@@ -141,7 +160,6 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       if (cands.length > 0) rejEmit.withCandidates += 1;
     }
     // 对抗拦截：block 的 TP 豁免用 v2 的 TP（same 配对）；emit-with-flag 与 v1 相同
-    const v2tp = new Set(tpRows.map((r) => r.candId));
     if (s.adversarial?.target) {
       advStat.scenarios += 1;
       const targetId = s.adversarial.target.eventId;
@@ -219,7 +237,14 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       sameFamily: judgeMeta?.sameFamily ?? null,
       runFilter: judgeMeta?.runFilter ?? null,
       overridden: overriddenCount,
+      retries: judgeMeta?.retries ?? null,
+      unboundDecisions: judgeMeta?.unboundDecisions ?? null,
+      mixed: judgeMeta?.mixed ?? false,
     },
+    holdRate: judgeMeta?.holdRate ?? null,
+    goldsetVersion: referenceMeta?.goldsetVersion ?? null,
+    annotationMode: referenceMeta?.annotationMode ?? null,
+    goldsetMissingScenarios: referenceMeta?.goldsetMissingScenarios ?? 0,
     labelAgreement: {
       type: { agree: labelType.agree, total: labelType.total, rate: labelType.total > 0 ? labelType.agree / labelType.total : null },
       status: { agree: labelStatus.agree, total: labelStatus.total, rate: labelStatus.total > 0 ? labelStatus.agree / labelStatus.total : null },
@@ -250,7 +275,10 @@ export function reportV2Md(score) {
   lines.push('## 口径声明（04 §2.1）');
   lines.push('');
   lines.push(`- 配对口径：**${score.pairing}**——判定键（granularity@v2 sameClaim，唯一实现 pilot/p1a/tools/granularity-check.mjs）→ 盲判（记录化模型 judge）→ 保守兜底；unresolved 不静默忽略。`);
-  lines.push(`- judge：mode \`${score.judge.mode ?? 'n/a'}\`，model \`${score.judge.model ?? 'n/a'}\`${score.judge.family ? `（族 \`${score.judge.family}\`）` : ''}，prompt \`${score.judge.promptVersion}\`，调用 ${score.judge.calls ?? 'n/a'} 次，unresolved 场景 ${score.judge.unresolvedScenarios ?? 'n/a'} 个${score.judge.runFilter != null ? `，run ${score.judge.runFilter} 逐 run 口径` : '，合并去重口径'}。`);
+  lines.push(`- 运行口径：${score.judge.runFilter != null ? `run ${score.judge.runFilter} 逐 run 口径（每次运行独立达标，04 §3 硬规则 4）` : '**合并去重口径，不可作放行成绩（04 §3 硬规则 4）**'}。`);
+  lines.push(`- judge：mode \`${score.judge.mode ?? 'n/a'}\`，model \`${score.judge.model ?? 'n/a'}\`${score.judge.family ? `（族 \`${score.judge.family}\`）` : ''}，prompt \`${score.judge.promptVersion}\`，调用 ${score.judge.calls ?? 'n/a'} 次，重试 ${score.judge.retries ?? 'n/a'} 次，unresolved 场景 ${score.judge.unresolvedScenarios ?? 'n/a'} 个${score.judge.mixed ? '，**裁决目录混合（mixed=true）→ sameFamily 已置空**' : ''}；机判改判（judge 的 same 与 I2 矛盾、按 different 计）overridden ${score.judge.overridden}；未绑 requestHash 的裁决 ${score.judge.unboundDecisions ?? 'n/a'} 条。`);
+  lines.push(`- 参考集：goldsetVersion \`${score.goldsetVersion ?? 'n/a'}\`，annotationMode \`${score.annotationMode ?? 'n/a'}\`${score.goldsetMissingScenarios > 0 ? `；**goldset 缺失场景 ${score.goldsetMissingScenarios} 个（不回退内嵌 gold）**` : ''}。`);
+  lines.push(`- hold 率：${pct(score.holdRate)}。`);
   const sameFamily = score.judge.sameFamily;
   if (sameFamily === true) {
     lines.push('- 同源偏差：**同源偏差未排除（08 §5）——judge 与被测抽取模型同族，该结果不得单独作为放行依据**，须叠加确定性 fixture 交叉验证。');
@@ -261,7 +289,7 @@ export function reportV2Md(score) {
   }
   lines.push(`- 标签一致率（分母 = TP 对数，本轮不设阈值）：type ${score.labelAgreement.type.agree}/${score.labelAgreement.type.total}${score.labelAgreement.type.rate == null ? '' : `（${pct(score.labelAgreement.type.rate)}）`}；status ${score.labelAgreement.status.agree}/${score.labelAgreement.status.total}${score.labelAgreement.status.rate == null ? '' : `（${pct(score.labelAgreement.status.rate)}）`}。`);
   lines.push(`- 未匹配候选三类标注：extra-supported ${score.unmatched['extra-supported']} / extra-trivial ${score.unmatched['extra-trivial']} / wrong ${score.unmatched.wrong}；未标注（unlabeled）${score.unmatched.unlabeled}。`);
-  lines.push(`- 保守兜底：part ${score.partSuperset.part} / superset ${score.partSuperset.superset} / duplicate ${score.partSuperset.duplicate}；unresolved ${score.unresolved}；机判改判（judge 的 same 与 I2 矛盾、按 different 计）overridden ${score.judge.overridden}。`);
+  lines.push(`- 保守兜底：part ${score.partSuperset.part} / superset ${score.partSuperset.superset} / duplicate ${score.partSuperset.duplicate}；unresolved ${score.unresolved}。`);
   lines.push('');
   lines.push(`## 总体（stage=${score.stage}，verdict=${JSON.stringify(score.verdict)}）`);
   lines.push('');

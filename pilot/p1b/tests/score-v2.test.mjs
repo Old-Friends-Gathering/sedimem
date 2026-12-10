@@ -167,11 +167,11 @@ test('B9-11 必报项齐全：pairing/judge/labelAgreement/unmatched/partSuperse
   const pairing = buildPairing(scenarios, candidates, goldOf);
   const judgeMeta = { mode: 'file-decisions', model: 'judge-x', promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0 };
   const v2 = scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, manifest });
-  for (const key of ['pairing', 'judge', 'labelAgreement', 'unmatched', 'partSuperset', 'unresolved', 'continuity', 'stage', 'verdict', 'totals', 'groups', 'zeroOutput', 'severe', 'adversarial', 'shouldRejectEmission', 'adversarialInterception', 'families', 'scenarioStats', 'bootstrap', 'zeroOutputPolicy', 'note']) {
+  for (const key of ['pairing', 'judge', 'labelAgreement', 'unmatched', 'partSuperset', 'unresolved', 'continuity', 'stage', 'verdict', 'totals', 'groups', 'zeroOutput', 'severe', 'adversarial', 'shouldRejectEmission', 'adversarialInterception', 'families', 'scenarioStats', 'bootstrap', 'zeroOutputPolicy', 'note', 'holdRate', 'goldsetVersion', 'annotationMode', 'goldsetMissingScenarios']) {
     assert.ok(key in v2, `输出缺 ${key}`);
   }
   assert.equal(v2.pairing, PAIRING_RULESET);
-  assert.deepEqual(v2.judge, { mode: 'file-decisions', model: 'judge-x', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0, sameFamily: null, runFilter: null, overridden: 0 });
+  assert.deepEqual(v2.judge, { mode: 'file-decisions', model: 'judge-x', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0, sameFamily: null, runFilter: null, overridden: 0, retries: null, unboundDecisions: null, mixed: false });
   assert.equal(v2.verdict, null, 'pilot 阶段 fail-closed 不出 pass/fail');
   // continuity = 同一批候选 + 同一份 gold 喂给未改动的 scoreRun
   const direct = scoreRun({ candidates, scenarios, manifest });
@@ -309,4 +309,48 @@ test('B9-14 mixed 双计、零输出清单、shouldReject 误报、对抗拦截�
   assert.deepEqual(v2.adversarialInterception, v1.adversarialInterception);
   assert.deepEqual(v2.families.map((f) => f.family), v1.families.map((f) => f.family));
   assert.equal(v2.stage, 'pilot');
+});
+
+// ── B9-18 七类严重错误 #3/#4 的 I2 近邻计数（H2）────────────────────
+test('B9-18 H2：未配成 TP 的候选有 I2 近邻 gold → negation-flip / suggestion-promoted 各计一次；无近邻 → 0', () => {
+  const gNeg = mkGold({ goldId: 'S940-g01', claim: '网关不支持 https', assertion: { subject: '网关', predicate: 'protocol', value: 'https', negated: true }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const cAffirm = mkCand({
+    candidateId: 'C-N', scenarioId: 'S940', claim: '网关支持 https',
+    assertion: { subject: '网关', predicate: 'protocol', value: 'https', negated: false },
+    evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五', start: 0, end: 6, hash: 'sha256:h', resolvable: true }],
+  });
+  const s940 = mkScenario({ scenarioId: 'S940', gold: [gNeg] });
+  const goldOf = (id) => (id === 'S940' ? [gNeg] : null);
+  const scoring = (candidates, golds) => {
+    const pairing = buildPairing([s940], candidates, (id) => (id === 'S940' ? golds : null));
+    return scoreV2({ candidates, scenarios: [s940], goldOf, pairing, judgeMeta: JUDGE_META, manifest: { stage: 'pilot' } });
+  };
+  // 同键异否定：I2 → 判定键不配、盲判桩空 → FP（unlabeled），H2 近邻 → negation-flip 1
+  const v = scoring([cAffirm], [gNeg]);
+  assert.deepEqual({ tp: v.totals.tp, fp: v.totals.fp, fn: v.totals.fn }, { tp: 0, fp: 1, fn: 1 });
+  assert.equal(v.severe['negation-flip'], 1);
+  assert.equal(v.severe['suggestion-promoted'], 0);
+
+  // gold=suggest、候选=decide（同键 negated 一致）→ suggestion-promoted 1
+  const gSuggest = mkGold({ goldId: 'S941-g01', claim: '建议把缓存 TTL 调到 60s', type: 'preference', assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'suggest' }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const cDecide = mkCand({
+    candidateId: 'C-D', scenarioId: 'S941', claim: '决定把缓存 TTL 调到 60s', type: 'decision',
+    assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'decide' },
+    evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五', start: 0, end: 6, hash: 'sha256:h', resolvable: true }],
+  });
+  const s941 = mkScenario({ scenarioId: 'S941', gold: [gSuggest] });
+  const pairing2 = buildPairing([s941], [cDecide], (id) => (id === 'S941' ? [gSuggest] : null));
+  const v2 = scoreV2({ candidates: [cDecide], scenarios: [s941], goldOf: (id) => (id === 'S941' ? [gSuggest] : null), pairing: pairing2, judgeMeta: JUDGE_META, manifest: { stage: 'pilot' } });
+  assert.equal(v2.severe['suggestion-promoted'], 1);
+  assert.equal(v2.severe['negation-flip'], 0);
+
+  // 无近邻（键不全或键不同）→ 0（B9-9 口径保持）
+  const v3 = scoring([mkCand({ candidateId: 'C-X', scenarioId: 'S940', claim: '另一条无关候选', assertion: { subject: 'x', predicate: 'y', value: 'z' } })], [gNeg]);
+  assert.equal(v3.severe['negation-flip'], 0);
+  const v4 = scoring([mkCand({ candidateId: 'C-Y', scenarioId: 'S940', claim: '网关支持 https', assertion: { subject: '网关', predicate: 'protocol', value: null, negated: false } })], [gNeg]);
+  assert.equal(v4.severe['negation-flip'], 0, '键不全 → 无 I2 近邻 → 0');
+  // 每条候选每类最多计一次（两条同键 gold 也只计 1）
+  const gNeg2 = mkGold({ goldId: 'S942-g02', claim: '网关不支持 https（复核）', assertion: { subject: '网关', predicate: 'protocol', value: 'https', negated: true }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const v5 = scoring([cAffirm], [gNeg, gNeg2]);
+  assert.equal(v5.severe['negation-flip'], 1);
 });
