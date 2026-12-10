@@ -229,9 +229,11 @@ function sortClaimers(claimers, goldById, candById) {
  * - 已配对的候选又出现在 extras 里 → 矛盾：extra 丢弃，记 unresolved（paired-and-labeled）。
  * duplicates 是对 brief 返回形状的附加字段（keyStage 与 judge 两级 tie-break 败者的统一出口）。
  */
+const SAME_SCOPE = 'scope:same-scenario'; // 见 validateJudgeDecision 的机判优先检查
+
 export function validateJudgeDecision(request, decision) {
-  const empty = () => ({ ok: true, pairs: [], extras: [], duplicates: [], unresolved: [] });
-  const bad = () => ({ ok: false, pairs: [], extras: [], duplicates: [], unresolved: [{ reason: 'bad-decision' }] });
+  const empty = () => ({ ok: true, pairs: [], extras: [], duplicates: [], unresolved: [], overridden: [] });
+  const bad = () => ({ ok: false, pairs: [], extras: [], duplicates: [], unresolved: [{ reason: 'bad-decision' }], overridden: [] });
   if (decision == null || typeof decision !== 'object' || Array.isArray(decision)) return bad();
   if (decision.scenarioId !== request.scenarioId) return bad();
   if (!Array.isArray(decision.pairs) || !Array.isArray(decision.extras)) return bad();
@@ -259,6 +261,19 @@ export function validateJudgeDecision(request, decision) {
       continue;
     }
     seenPairs.push({ candId: candStr, goldId: goldStr, relation: p.relation });
+  }
+  // 机判优先于盲判（04 §2.1）：两侧判定键都齐全时，能走到盲判的配对 sameClaim 只可能是 different
+  //（I2：同键但 speechAct / negated 不同——同键且一致的已在判定键阶段配走）。judge 的 same 与之矛盾，
+  // 不成立：按 different 计并记 overridden（必报项，反映 judge 把否定式 / 语气不同的命题配成同一条的次数）
+  for (const p of seenPairs) {
+    if (p.relation !== 'same') continue;
+    // 请求包按盲性白名单不带 scope；同一场景内候选与 gold 的 scope 必然相同（闸门第 2 行已保证），比较时补同一个占位值
+    const c = { scope: SAME_SCOPE, ...candById.get(p.candId) };
+    const g = { scope: SAME_SCOPE, ...goldById.get(p.goldId) };
+    if (keyComplete(c) && keyComplete(g) && sameClaim(c, g) === 'different') {
+      p.relation = 'different';
+      out.overridden.push({ candId: p.candId, goldId: p.goldId, relation: 'same', reason: 'i2-key-conflict' });
+    }
   }
   // 候选配多条 gold → 自相矛盾，全部丢弃
   const byCand = new Map();
@@ -323,7 +338,7 @@ export function validateJudgeDecision(request, decision) {
  * extras 标注保留在 extras（unmatched 计数用）；未标注的显式 different 也落 cause 'different'。
  */
 export function applyPairing(scenario, cands, gold, keyResult, validated) {
-  const v = validated ?? { ok: true, pairs: [], extras: [], duplicates: [], unresolved: [] };
+  const v = validated ?? { ok: true, pairs: [], extras: [], duplicates: [], unresolved: [], overridden: [] };
   const goldOut = new Map();
   for (const g of gold) goldOut.set(g.goldId, { goldId: g.goldId, candId: null, by: null, relation: null });
   const candOut = new Map();
@@ -389,6 +404,7 @@ export function applyPairing(scenario, cands, gold, keyResult, validated) {
     cands: [...candOut.values()].sort((a, b) => byId(a.candId, b.candId)),
     extras: extras.sort((a, b) => byId(a.candId, b.candId)),
     unresolved: v.unresolved ?? [],
+    overridden: v.overridden ?? [],
   };
 }
 

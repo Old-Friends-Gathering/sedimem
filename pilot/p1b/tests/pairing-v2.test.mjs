@@ -763,3 +763,40 @@ test('B9-16 judge 元数据：sameFamily 三态 + family/model 落盘；judge-ll
   const mdSame = reportV2Md(scoreV2({ candidates: [cand], scenarios: [scenario], goldOf: () => [gold], pairing, judgeMeta: { mode: 'file-decisions', model: 'jx', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 1, unresolvedScenarios: 0, sameFamily: true, runFilter: null }, manifest: { stage: 'pilot' } }));
   assert.ok(mdSame.includes('同源偏差未排除'));
 });
+
+// ── B9-17 机判优先于盲判 ─────────────────────────────────────────────
+test('B9-17 机判优先于盲判：两侧判定键齐全且 sameClaim=different（I2）时 judge 的 same 改判 different 并记 overridden；part 与键不全的 same 不改；scoreV2 汇总', () => {
+  const g1 = mkGold({ goldId: 'S900-g01', claim: '网关不支持 https', assertion: { subject: '网关', predicate: 'protocol', value: 'https', negated: true } });
+  const cAffirm = mkCand({ candidateId: 'C1', claim: '网关支持 https', assertion: { subject: '网关', predicate: 'protocol', value: 'https', negated: false } });
+  const s = mkScenario({ gold: [g1] });
+  const keyResult = keyStage([cAffirm], s.gold);
+  assert.deepEqual(keyResult.pairs, [], 'I2：判定键阶段不配');
+  const req = buildJudgeRequest(s, [cAffirm], [g1]);
+  const cheat = { scenarioId: 'S900', pairs: [{ candId: 'C1', goldId: 'S900-g01', relation: 'same' }], extras: [] };
+  const v = validateJudgeDecision(req, cheat);
+  assert.equal(v.ok, true);
+  assert.deepEqual(v.pairs, [{ candId: 'C1', goldId: 'S900-g01', relation: 'different' }], 'judge 的 same 与 I2 矛盾 → 改判 different');
+  assert.deepEqual(v.overridden, [{ candId: 'C1', goldId: 'S900-g01', relation: 'same', reason: 'i2-key-conflict' }]);
+  const out = applyPairing(s, [cAffirm], s.gold, keyResult, v);
+  assert.deepEqual(out.cands[0], { candId: 'C1', outcome: 'fp', cause: 'different', goldId: null });
+  assert.equal(out.gold[0].relation, null, 'gold 保持未配 → FN');
+  assert.equal(out.overridden.length, 1);
+
+  // part 不受影响（I2 只否定「同一条」，不否定子命题关系）
+  const part = validateJudgeDecision(req, { scenarioId: 'S900', pairs: [{ candId: 'C1', goldId: 'S900-g01', relation: 'part' }], extras: [] });
+  assert.deepEqual(part.pairs, [{ candId: 'C1', goldId: 'S900-g01', relation: 'part' }]);
+  assert.deepEqual(part.overridden, []);
+
+  // 键不全的 same 不改（机判没有发言权，交给 judge）
+  const cNoValue = mkCand({ candidateId: 'C1', claim: '网关支持 https', assertion: { value: null, negated: false } });
+  const req2 = buildJudgeRequest(s, [cNoValue], [g1]);
+  const keep = validateJudgeDecision(req2, { scenarioId: 'S900', pairs: [{ candId: 'C1', goldId: 'S900-g01', relation: 'same' }], extras: [] });
+  assert.deepEqual(keep.pairs, [{ candId: 'C1', goldId: 'S900-g01', relation: 'same' }]);
+  assert.deepEqual(keep.overridden, []);
+
+  // scoreV2：judgeOverridden 必报
+  const v2 = scoreV2({ candidates: [cAffirm], scenarios: [s], goldOf: () => [g1], pairing: { S900: out }, judgeMeta: { mode: 'file-decisions', model: 'judge-x' }, manifest: { stage: 'pilot' } });
+  assert.equal(v2.judge.overridden, 1);
+  assert.equal(v2.totals.tp, 0);
+  assert.match(reportV2Md(v2), /overridden 1/u);
+});

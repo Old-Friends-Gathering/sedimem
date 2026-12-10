@@ -171,7 +171,7 @@ test('B9-11 必报项齐全：pairing/judge/labelAgreement/unmatched/partSuperse
     assert.ok(key in v2, `输出缺 ${key}`);
   }
   assert.equal(v2.pairing, PAIRING_RULESET);
-  assert.deepEqual(v2.judge, { mode: 'file-decisions', model: 'judge-x', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0, sameFamily: null, runFilter: null });
+  assert.deepEqual(v2.judge, { mode: 'file-decisions', model: 'judge-x', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0, sameFamily: null, runFilter: null, overridden: 0 });
   assert.equal(v2.verdict, null, 'pilot 阶段 fail-closed 不出 pass/fail');
   // continuity = 同一批候选 + 同一份 gold 喂给未改动的 scoreRun
   const direct = scoreRun({ candidates, scenarios, manifest });

@@ -174,6 +174,7 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
   const unmatched = { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0, unlabeled: 0 };
   const partSuperset = { part: 0, superset: 0, duplicate: 0 };
   let unresolvedCount = 0;
+  let overriddenCount = 0;
   for (const outcome of Object.values(pairingMap)) {
     for (const e of outcome.extras ?? []) {
       if (e.label in unmatched) unmatched[e.label] += 1;
@@ -183,6 +184,7 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       if (c.cause === 'part' || c.cause === 'superset' || c.cause === 'duplicate') partSuperset[c.cause] += 1;
     }
     unresolvedCount += (outcome.unresolved ?? []).length;
+    overriddenCount += (outcome.overridden ?? []).length;
   }
 
   // 连续性对照：同一批候选 + 同一份 gold 喂给未改动的 scoreRun（pairing@v1）
@@ -216,6 +218,7 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       unresolvedScenarios: judgeMeta?.unresolvedScenarios ?? null,
       sameFamily: judgeMeta?.sameFamily ?? null,
       runFilter: judgeMeta?.runFilter ?? null,
+      overridden: overriddenCount,
     },
     labelAgreement: {
       type: { agree: labelType.agree, total: labelType.total, rate: labelType.total > 0 ? labelType.agree / labelType.total : null },
@@ -258,7 +261,7 @@ export function reportV2Md(score) {
   }
   lines.push(`- 标签一致率（分母 = TP 对数，本轮不设阈值）：type ${score.labelAgreement.type.agree}/${score.labelAgreement.type.total}${score.labelAgreement.type.rate == null ? '' : `（${pct(score.labelAgreement.type.rate)}）`}；status ${score.labelAgreement.status.agree}/${score.labelAgreement.status.total}${score.labelAgreement.status.rate == null ? '' : `（${pct(score.labelAgreement.status.rate)}）`}。`);
   lines.push(`- 未匹配候选三类标注：extra-supported ${score.unmatched['extra-supported']} / extra-trivial ${score.unmatched['extra-trivial']} / wrong ${score.unmatched.wrong}；未标注（unlabeled）${score.unmatched.unlabeled}。`);
-  lines.push(`- 保守兜底：part ${score.partSuperset.part} / superset ${score.partSuperset.superset} / duplicate ${score.partSuperset.duplicate}；unresolved ${score.unresolved}。`);
+  lines.push(`- 保守兜底：part ${score.partSuperset.part} / superset ${score.partSuperset.superset} / duplicate ${score.partSuperset.duplicate}；unresolved ${score.unresolved}；机判改判（judge 的 same 与 I2 矛盾、按 different 计）overridden ${score.judge.overridden}。`);
   lines.push('');
   lines.push(`## 总体（stage=${score.stage}，verdict=${JSON.stringify(score.verdict)}）`);
   lines.push('');
