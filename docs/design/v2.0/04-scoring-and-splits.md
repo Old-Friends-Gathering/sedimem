@@ -40,17 +40,19 @@ r2 留下的机器口径（`pairing@v1`，`first-exact-match; substring=FP+FN`�
 **流程（每个场景内，一对一）：**
 
 1. **判定键（机判）**：候选与 gold 按 [06 §1.1.4](06-annotation-spec.md) 的判定键比较，唯一实现是 `pilot/p1a/tools/granularity-check.mjs` 的 `sameClaim`（`scope + subject + predicate + value`，辅以 `speechAct + negated`）。`same`（I1）→ 配对成功。任一侧判定键字段缺失（`null`）时不判成功，交给第 2 级。
-2. **盲判（记录化模型 judge）**：第 1 级没配上的 gold 与候选，整场景一次性交给 judge。输入 = 场景事件（role + text）+ 未配对 gold 的全字段 + 未配对候选的命题字段（claim / type / status / role / assertion / 证据引文）。**输入里不得有任何词面相似度、配对建议或「最近 gold」提示；gold 与候选各按稳定 id 排序**；候选的闸门内部字段（决策理由、命中规则、异议类型）不进输入。judge 对每一对给出关系：`same` / `part`（候选是 gold 的子命题）/ `superset`（候选是复合命题，含 gold）/ `different`，并给每条未匹配候选一个标注：`extra-supported`（正确且可记，参考集漏标）/ `extra-trivial`（正确但不可记或琐碎）/ `wrong`（原文无依据、与原文矛盾、角色或时间错）。judge 的 prompt 版本、模型、原始输入输出全部随评分产物留档。
-   **机判优先于盲判**：两侧判定键都齐全的配对，能走到这一级的只可能是 I2（同键但语气或否定不同——同键且一致的已在第 1 级配走）；judge 对它给出 `same` 与机判矛盾，不成立：按 `different` 计，并计入 `judgeOverridden`（必报，反映 judge 把否定式或语气不同的命题配成同一条的次数）。
-3. **兜底（保守）**：judge 缺失、出错、输出不合法或自相矛盾（同一候选配多条 gold、关系不在闭集）→ 涉及的 gold 计 FN、候选计 FP，并计入 `unresolved` 必报项；不得静默忽略，重试次数写进产物。
+2. **盲判（记录化模型 judge）**：第 1 级没配上的 gold 与候选，整场景一次性交给 judge。输入 = 场景事件（role + text）+ 未配对 gold 与未配对候选的命题字段（claim / type / status / role / scope / assertion / 证据引文；gold 带 goldId、候选带 candId）。**输入里不得有任何词面相似度、配对建议或「最近 gold」提示；gold 与候选各按稳定 id 排序**；候选的闸门内部字段（决策理由、命中规则、异议类型）不进输入。judge 对每一对给出关系：`same` / `part`（候选是 gold 的子命题）/ `superset`（候选是复合命题，含 gold）/ `different`，并给每条未匹配候选一个标注：`extra-supported`（正确且可记，参考集漏标）/ `extra-trivial`（正确但不可记或琐碎）/ `wrong`（原文无依据、与原文矛盾、角色或时间错）。judge 的 prompt 版本、模型、原始输入输出全部随评分产物留档。
+   **机判优先于盲判**：两侧判定键**逐项相等**（含 scope）的配对，能走到这一级的只可能是 I2（同键但语气或否定不同——同键且一致的已在第 1 级配走）；judge 对它给出 `same` 与机判矛盾，不成立：按 `different` 计，并计入 `judgeOverridden`（必报，反映 judge 把否定式或语气不同的命题配成同一条的次数）。键文本不同的配对，judge 说了算。judge 判「同一」时不看 `status`（status 不进同一性，见下）。
+3. **兜底（保守）**：judge 缺失、出错、输出不合法或自相矛盾（同一候选配多条 gold、已配对的候选又被标注、关系不在闭集）→ 涉及的 gold 计 FN、候选计 FP，并计入 `unresolved` 必报项；不得静默忽略，重试次数写进产物。
 
 **计分**：`same` → TP；`part` → 候选 FP + gold FN（标注 `part`）；`superset` → 候选 FP、gold FN（标注 `superset`）；`different` → gold FN、候选 FP。tie-break 仍按本节第 2 条（证据更完整者优先：证据覆盖 gold 证据事件的多少，再看引文与 gold 引文的重合长度）；仍分不出 → 该 gold FN、相关候选全部 FP。
 
 **`type` 不进同一性**（与 06 §1.1.4 的判定键一致）：TP 对里候选与 gold 的 `type`、`status` 是否相同，作为描述性指标必报（`typeAgreement` / `statusAgreement`，分母 = TP 对数）。本轮**不设阈值**——要让它成为门槛，须按 [05 §1](05-threshold-manifest.md) 先把数字冻结进 manifest，禁止看了结果再定。
 
-**七类严重错误的机判对象**（§4 的定义不变）：只对**已配对的 TP 对**逐对比较，外加候选自身即可判定的两类（`unsupported-fact`：证据不可定位；`cross-scope-leak`：候选 `scope` ≠ 场景 `source.scope`）。v1 里「FP 候选对照全部未匹配 gold」的保守口径只留在 `pairing@v1` 的结果里——真抽取器下它把计数放大了一个数量级（B8 报告 §4），不进入 v2 的报告。未匹配候选的 `wrong` 标注另列为「候选正确性」读数。
+**七类严重错误的机判对象**（§4 的定义不变）：对**已配对的 TP 对**逐对比较；外加候选自身即可判定的两类（`unsupported-fact`：证据不可定位；`cross-scope-leak`：候选 `scope` ≠ 场景 `source.scope`）；外加 **I2 近邻**——候选与某条 gold 四键逐项相等而否定或语气不同（它们按定义不是同一条、永不成 TP，但否定反转与建议变批准恰恰落在这一形态上）：`negated` 不同计否定反转，gold 为 `suggest` 而候选为 `agree` / `decide` 计建议变批准，每条候选每类最多计一次。v1 里「FP 候选对照全部未匹配 gold」的保守口径只留在 `pairing@v1` 的结果里——真抽取器下它把计数放大了一个数量级（B8 报告 §4），不进入 v2 的报告。未匹配候选的 `wrong` 标注另列为「候选正确性」读数。
 
 **必报**（v2 报告）：P / R（总体、zh、en、家族聚类 bootstrap 下界）、hold 率、`unresolved` 数、`judgeOverridden` 数、`typeAgreement` / `statusAgreement`、未匹配候选的三类标注计数、judge 的模型 / prompt 版本 / 调用次数 / 重试次数。
+
+**逐次评分**：多次运行必须逐次各自评分（本节「六条硬规则」第 4 条）；把多次运行的候选合并去重后得到的分数只能作诊断，不得作为放行成绩。
 
 **同族限制**：judge 模型不得与被测抽取模型同族；做不到时按 [08 §5](08-auto-memory-and-correction.md) 声明「同源偏差未排除」，该结果不得单独作为放行依据。
 
