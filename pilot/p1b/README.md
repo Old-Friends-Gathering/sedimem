@@ -9,6 +9,7 @@
 2. 模拟器里的 `accept` **不提升 trust**：真相层记录恒 `T2`，`trustWrites()` 恒 `[]`。
 3. 候选状态迁移只走 `protocol-sim` 的闭集；`hold` 不是状态，是 `pending` + `workflow.hold` 注解。
 4. 模拟器绿灯**不等于**质量通过（09 §10.1）：P1b 放行仍需真实现全绿 + 参考集钉死 + 七类严重错误零容忍。
+5. v2 报告必报项与请求包盲性约束见 [04 §2.1](../../docs/design/v2.0/04-scoring-and-splits.md)（`pairing@v2`：判定键 → 盲判 → 保守兜底；judge 输入不得含相似度/闸门内部字段，gold 与候选按稳定 id 排序，同一批输入字节确定）。
 
 ## 工具
 
@@ -26,12 +27,15 @@
 | `tools/reference-run.mjs` | **B7.6 真实现**：参考集重跑（oracle gate 口径）——把语料内嵌的 gold claim（corpus-r3，353 条）当作抽取输出喂真管线，只测闸门；绑定 `source.scope`、行级 `rulesHit`/`violations`、`--timing`；`--only`（别名 `--scenarios`），未知选项报错退出；产物含逐场景行级结果与 contentDigest |
 | `tools/extract-run.mjs` | **B8 真实现**：真抽取器评测——场景事件文本经 LLM 端口（`versions/v1.4/src/llm/port.js`，openai-compatible、密钥 policy→env→文件、temperature 0、可注入 fetchImpl）抽成原子命题候选，经 R1 结构校验（闭集 / granularity@v2 复用 p1a 校验器 / 证据逐字绑定与唯一命中重绑 / **空引文（空串与全空白）判 schema-invalid(empty-quote)**，B8-FIX2）后进真管线（ingest → decide → accept 才 commit，**commit.kind 非 committed 时 fail-closed 抛错**，B8-FIX2），再用 p1a `score.mjs` 出放行口径（accepted.jsonl 只含 accept，hold 计 FN）与诊断口径（闸门前）两套分数；`--runs/--concurrency/--resume/--only/--limit/--split/--dry-run/--model/--price-*-cny-per-m/--rate-limit-retries`（0 = 关闭，缺省 5），未知选项报错退出，`--limit` 必须非负整数、`--only` 的 id 必须都在所选 split 里、筛选后 0 场景报错退出（B8-FIX2，不静默产出空产物）；**端口不重试 4xx，限速 429 由工具自己退避重试**（`completeWithRateLimitRetry`，2s→30s 指数退避，可注入 sleep；重试参数不进 configHash），**带错误或不可解析的原始输出在 `--resume` 时会重跑**（B8-FIX2）；durationMs 只算模型调用耗时（扣除限速名义等待，另记 rateLimitWaitMs）；候选 scope 恒等于 `source.scope`、candidateId 只含内容四元组（换模型同 claim 同 id）、prompt 规则只来自 06；产物按 (run, scenarioId) 升序落盘，meta 只记 keySource 类别（policy/env/file/missing，B8-FIX2 端到端钉住产物无路径无密钥）；产物进 gitignored `out/extract/<runId>/`（raw/candidates/invalid/accepted/errors/meta/score/report） |
 | `tools/r2-sim.mjs` | r2 自动决策模拟器（`createR2Sim`）：R0/R1 摄取与证据解析、R3 五条机判、自动决策矩阵 9 行、聊天纠正 7 类、R7 提交/CAS/恢复、R8 事件与配额闸门 |
+| `tools/pairing-v2.mjs` | **B9 真实现**：配对口径 v2（`pairing@v2`，04 §2.1）——判定键（唯一实现 = p1a granularity-check 的 `sameClaim`，双侧 `keyComplete` 且 I1 才机判）→ 盲判请求包（`buildJudgeRequest` 白名单重建：不含 decision/reason/rulesHit/violations/objectionKind/flagged/provenance 与任何相似度字段，evidence 剥 span，gold/候选按稳定 id 排序，同输入字节确定）→ `validateJudgeDecision` fail-closed 校验（未知 id/非闭集关系与标签丢弃记 unresolved、候选多 gold 全弃、gold 多命中按 same>part>superset + tie-break 取胜、已配对又标 extra 矛盾）→ `applyPairing` 落账（same→TP；part/superset/different→候选 FP+gold FN；duplicate/unlabeled/unresolved→FP）；tie-break：证据覆盖 gold 证据事件数 → 引文最长公共子串求和 → candId 字典序；run 过滤（硬规则 4）：`run=null` 合并去重口径（跨 run 同 claim 同 id 去重）、`run=N` 逐 run 口径（只取该 run、不去重），请求/裁决文件名 `<scenarioId>[.rN].json`，index.json/pairing.json/score-v2.json 记 `runFilter`；文件交接 `prepare`（requests/<scenarioId>[.rN].json + index.json + key-pairs.json，只写有剩余的场景）与 `apply`（缺 decisions 文件的场景记 unresolved；goldset 缺文件/解析失败/缺 scenarios 报错退出不回退；judge 元数据 `--judge-family/--judge-model/--judge-same-family` 显式优先、judge-llm 产物自带 `sameFamily:true`）；LLM 端口 `judgeViaPort`（purpose=capture、容忍代码围栏与前后废话、只收对象，端口失败记 unresolved、不自己解析密钥）；CLI `prepare/judge-llm/apply`（未知选项报错退出 2；`--run-index N` 承载运行号——CLI 的 `--run` 保留为 extract-run 目录） |
+| `tools/score-v2.mjs` | **B9 真实现**：评分 v2（`scoreV2`）——输出形状对齐 p1a `scoreRun`（stage/verdict:null fail-closed/totals+Wilson/groups/zeroOutput/severe/adversarial/families/scenarioStats/bootstrap 直接 import `bootstrapCI`），配对结局全部来自 `applyPairing`；加必报项：`pairing` 规则集、`judge`（mode/model/promptVersion/calls/unresolvedScenarios/sameFamily）、`labelAgreement`（type/status 一致率，分母=TP 对数，不设阈值）、`unmatched`（extra-supported/extra-trivial/wrong/unlabeled）、`partSuperset`（part/superset/duplicate）、`unresolved`、`continuity`（同一批候选+同一份 gold 喂未改动的 `scoreRun` 作 pairing@v1 连续性对照）；七类严重错误只对 TP 对逐对比较（5 类与 score.mjs goldSevereKeys 逐条同口径，差分测试钉住）+ 候选自身两类（unsupported-fact=全部 evidence 不可定位、cross-scope-leak=候选 scope≠场景 source.scope）；**FP 候选不与未匹配 gold 比较**（v1 保守口径只留在 v1 结果）；对抗 block 的 TP 豁免用 v2 的 TP（same 配对），emit-with-flag 口径与 v1 相同；`reportV2Md` 含口径声明段（judge 版本/同族声明位/标签一致率/未匹配三类标注/unresolved） |
 | `pilot/p1a/tools/protocol-sim.mjs` | 复用的候选状态机与幂等协议模拟器（`createSim`），r2-sim 在其上实现决策与提交 |
 
 常用命令：
 
 ```bash
-# 全部 p1b 测试（386 条：22 条 r2 保护测试 + 333 条真实现测试 + 31 条 B8 抽取器评测测试）。
+# 全部 p1b 测试（421 条：22 条 r2 保护测试 + 333 条真实现测试 + 31 条 B8 抽取器评测测试
+# + 24 条 B9 配对 v2 测试 + 11 条 B9 评分 v2 测试）。
 # 必须在密闭环境下也全过（B8-FIX2）：不依赖真实密钥文件 ~/.config/sedimem/llm-key——
 # 测试自带 env 哨兵密钥，下面这条密闭命令与真实 HOME 下结果一致。
 MEMO_HOST_ANCESTRY='[]' HOME=$(mktemp -d) env -u MEMO_LLM_API_KEY node --test pilot/p1b/tests/*.test.mjs
@@ -51,6 +55,34 @@ node pilot/p1b/tools/extract-run.mjs --split dev --limit 4 --dry-run
 # 带错误或不可解析的原始输出在 --resume 时会重跑。
 MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<model> \
   node pilot/p1b/tools/extract-run.mjs --split dev --runs 3 --rate-limit-retries 5 --out pilot/p1b/out/extract
+
+# 配对口径 v2（B9，04 §2.1）：三步走。
+# ① prepare：读 extract-run 目录的 accepted.jsonl → 判定键阶段 → 写请求包（只写有剩余候选或剩余 gold
+#    的场景）+ index.json + key-pairs.json。--goldset 给 goldset-v2 时判定键才会有机判配对；
+#    缺省用语料内嵌 gold（无 subject/predicate/value → 判定键全空、全部走盲判，预期行为）。
+#    --run-index N = 逐 run 口径（硬规则 4：每次运行独立达标）：只取 run===N 的候选、不做跨 run 去重，
+#    请求/裁决文件名带 .rN 后缀（<scenarioId>.r<N>.json），同一 out 目录可容纳多个 run 的请求包；
+#    缺省 = 合并去重口径（跨 run 同 claim 同 id 去重，01 §3.1），文件名不带后缀。
+#    逐 run 建议 out 目录分开跑；index.json/key-pairs.json 记录的是最近一次调用的 runFilter。
+node pilot/p1b/tools/pairing-v2.mjs prepare --run <extract-run 目录> --corpus pilot/p1a/corpus \
+  [--goldset goldset-v2.json] --out <配对产物目录> [--split dev|test|all] [--run-index N]
+
+# ② judge：二选一。同族（自动，非放行口径）走 judge-llm（需要 MEMO_LLM_* 环境变量，
+#    端口不 ready 时只报 keySource 类别并退出 2；固定写 sameFamily:true，裁决文件与请求包同名）；
+#    跨族盲判（如 Claude 子代理按请求包写裁决）走文件交接——把裁决对象
+#    {scenarioId, pairs:[{candId,goldId,relation}], extras:[{candId,label}]}
+#    写成 <decisions>/<scenarioId>[.rN].json（judge-llm 的包装格式 {scenarioId, ..., decision:{...}} 同样可读）。
+MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<judge 模型，不得与被测抽取模型同族> \
+  node pilot/p1b/tools/pairing-v2.mjs judge-llm --requests <配对产物目录> --decisions <裁决目录> [--model <id>]
+
+# ③ apply：校验裁决 → 落 pairing.json → 调 scoreV2 出 score-v2.json 与 report-v2.md。
+#    缺 decisions 文件的场景按 fail-closed 记 unresolved（gold FN、候选 FP）。
+#    --run-index N 与 prepare 配对使用（读 <scenarioId>.rN.json 裁决）；--judge-family/--judge-model/
+#    --judge-same-family 声明 judge 的族/模型/同族关系（文件交接跨族判定的必报元数据，
+#    同族时报告按 08 §5 记「同源偏差未排除」；judge-llm 产物自带 sameFamily:true，显式参数优先）。
+node pilot/p1b/tools/pairing-v2.mjs apply --run <extract-run 目录> --corpus pilot/p1a/corpus \
+  [--goldset goldset-v2.json] --decisions <裁决目录> --out <产物目录> \
+  [--run-index N] [--judge-family <族名>] [--judge-model <模型 id>] [--judge-same-family true|false]
 ```
 
 ## 真抽取器评测的口径（B8 边界补充）
@@ -71,6 +103,7 @@ MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<
 | `tests/assertion-checks.test.mjs`（100 条）、`tests/lexicons.test.mjs`（53 条） | 断言机判（否定三判据 / 疑问 v4 / 完成 / 建议 / 撤回）与词表逐项；含 r3.2 的「变异钉住」用例（问号规则、自指按小句、已发生标记） |
 | `tests/reference-run.test.mjs`（19 条）、`tests/corrections.test.mjs`（16 条）、`tests/objection.test.mjs`（12 条）、`tests/pipeline-events.test.mjs`（21 条）、`tests/evidence.test.mjs`（10 条） | 参考集重跑工具（含 contentDigest 的组成字段）、纠正 matcher、异议生成器、事件与证据层 |
 | `tests/extract-run.test.mjs`（31 条） | B8 真抽取器评测：inputHash 算法钉住与防泄漏、prompt 只含事件行（gold 原文与 goldId 各自独立断言）、**红线 1 哨兵替换**（标注面整体换成哨兵串后 user prompt / inputHash / extractionRunKey 逐字相同；成功路与端口失败路两次运行产物逐字节相同——成功路扩到 meta.json / errors.json / raw/*，失败路 errors.json 逐字节相同（B8-FIX3，extract-error 的 message / errors.json 任何字段不得夹带标注面）——且全部产物无哨兵字样；score.json / report.md 的 P/R 由 gold 决定、两次运行合法地不同，由全产物扫描覆盖）、**红线 5 端到端**（产物里只有 keySource 类别，无路径 / 密钥 / 端口原值（`env:MEMO_LLM_API_KEY` 也禁标，B8-FIX3）；env / missing / file 三分支，file 分支验证密钥文件内容恰为请求凭据且产物无路径无密钥）、**CLI --dry-run**（密闭 env 下打印 scenario/inputHash/configHash/extractionRunKey 与事件行 prompt、不含标注面哨兵、不创建 out 目录（B8-FIX3）；`--limit 0` 退出码 2）、模型 JSON 解析（围栏/废话/非法）、闭集与 granularity 判废、证据绑定三态（零命中 not-found / 多命中 ambiguous / 唯一命中重绑）、**空引文判废（empty-quote）**、candidateId 与模型无关、configHash 算法钉死六元组字面量且与 rateLimitRetries 无关、durationMs 不含限速退避等待（可控时钟）、输出行序按 (run, scenarioId) 升序（与完成 / 传入顺序无关）、e2e 评分（tp/fp/fn、hold 计 FN、诊断口径、零输出、用量、Authorization 恰等于 env 哨兵）、resume（可解析复用 / 带错误重跑 / **不可解析重跑**）、端口失败落账、汇总方向、CLI 参数（含 `--limit` 非负整数、`--only` 未知 id 报错、筛选后 0 场景报错）、keySource 类别、限速 429 退避重试（等待序列 / raw 与 meta 计数 / 非 429 不重试 / 退避越界取末项）；全部注入 fetchImpl 或端口桩（globalThis.fetch 换抛错桩），密钥走 env 哨兵、密闭 HOME 与真实 HOME 下结果一致 |
+| `tests/pairing-v2.test.mjs`（24 条）、`tests/score-v2.test.mjs`（11 条） | B9 配对口径 v2：判定键（四字段齐全 + I1 才机判；任一侧缺失进盲判；I2/I3 不配对；内嵌 gold 无键字段全走盲判）、tie-break（证据覆盖 → 引文最长公共子串 → candId；败者 duplicate 且被占用）、请求包盲性（交换 gold/候选输入顺序字节不变、白名单字段恰为七个、无 decision/reason/rulesHit/violations/objectionKind/flagged/provenance 与相似度字段、evidence 剥 span、prepare 只写有剩余的场景、重复运行字节确定）、裁决校验 fail-closed（未知 id/非闭集关系与标签/候选多 gold 全弃/gold 多命中 tie-break/已配对又标 extra/漏标注/整份不可解析与 scenarioId 不符）、计分结局（same/part/superset/different/没配上）、端口 judge 桩（坏 JSON 记 unresolved、围栏与废话容忍、端口失败不抛、数组拒收）、文件交接端到端（prepare→decisions→apply、缺 decisions 记 unresolved、goldset 三类错误报错、CLI 密闭环境 prepare/apply/未知选项退出 2）、run 过滤（逐 run 只取该 run 候选、.rN 文件名、同目录多 run 请求包共存、apply 按 run 读裁决与记 runFilter、parseArgs 的 --run-index/--judge-* 解析）、judge 元数据（sameFamily 三态 + family/model 落盘、judge-llm 固定 sameFamily:true、裁决文件名跟随 entry.file、scoreV2 透传与 reportV2Md 声明位）、与 v1 差分（逐字全等候选下 tp/fp/fn、Wilson、severe 逐类相同；FP 不与未匹配 gold 比较——v1 计 negation-flip、v2 计 0；候选自身两类 unsupported-fact/cross-scope-leak）、标签一致率（分母=TP 对数）、必报项齐全与 continuity=scoreRun、对抗 TP 豁免用 v2 的 TP（v1 substring 豁免的候选 v2 计违规；TP 触碰 target 两边都豁免）、emit-with-flag 与 v1 相同、mixed 双计/零输出/shouldReject/对抗拦截率与 v1 相同、reportV2Md 口径声明与同族声明位 |
 | `tests/r2-recovery.test.mjs`（7 条） | T-A11 同 runKey 重放 noop / T-A12 CAS 有限刷新后 hold / T-A13 追加失败重试 → recovery-required **且禁止自动重试** / T-A14 成本配额与目的地白名单 / T-A15 结构化字符串注入不改变行为 / T-A16 三事件缺一不出结论 / T-A18 并发 accept 走 CAS 冲突→刷新消解 |
 
 ## 变异自检（09 §10.2）
@@ -87,6 +120,7 @@ MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<
 - B8（extract-run，前六条已验证，副本在 /tmp 跑，仓库文件零修改）：去掉证据存在性校验 → B8-5/6/8/9/10 变红；hold 当 accept 写进 accepted.jsonl → e2e 评分用例变红（具体哪几条取决于变异写法，不断言用例号）；去掉 provenance → B8-7/8/9 变红；extract-error 静默跳过 → B8-8 变红；去掉「eventId 缺失时唯一命中重绑」→ B8-5/6/8 变红；汇总 worst 方向反转 → B8-12 变红。
 - B8-FIX2（extract-run，十条均在副本实测变红后还原）：user prompt 末尾追加 `JSON.stringify(scenario.gold)`（审核 M08）→ B8-3/B8-22 变红；`meta.provenance.keySource` 直接写端口原值（审核 M15）→ B8-23 变红；`rateLimitRetries` 进 configHash（审核 M06）→ B8-24a 变红；durationMs 不扣限速退避等待（审核 M07）→ B8-24b 变红；删掉输出排序（审核 M12）→ B8-25 变红；证据零命中改判 ambiguous（审核 M02b）→ B8-26 变红；空引文放行（审核 M14）→ B8-27 变红；`--resume` 复用不可解析 raw → B8-10/B8-29 变红；`--only` 不校验未知 id → B8-28 变红；筛选后 0 场景不报错 → B8-28 变红。
 - B8-FIX3（extract-run，五条均实测变红后还原）：端口 keySource 原值写进 `meta.counts`（或 errors.json 任何字段）→ B8-23 变红；gold 拼进 extract-error 的 message → B8-22 变红；dry-run 打印 `JSON.stringify(scenario.gold)` → B8-30 变红；dry-run 前先 createLlmPort 并按 `!ready` 退出 → B8-30 变红（密闭 HOME 下端口必不 ready）；空引文 detail 改回 `'empty quote'` → B8-27 变红。
+- B9（pairing-v2/score-v2，十四条均在 /tmp 副本树实测变红后还原，仓库文件零修改）：`keyComplete` 恒 true → B9-1b/B9-1d 红；请求包候选按 claim 长度（相似度代理）排序 → B9-3b 红；请求包带上 `decision` 字段 → B9-3b 红；校验放过未知 id → B9-4a 红；候选多 gold 不记 unresolved（只取第一条）→ B9-4b 红；`tieBreakScore` 恒零（不看证据）→ B9-2a/B9-2b/B9-4c 红；part 计 TP → B9-5 红；v2 混入「FP 候选对照未匹配 gold」的严重错误口径 → B9-9 红；continuity 恒零 → B9-11 红；FP 触碰对抗 target 被豁免（`badTouch=false`）→ B9-12 红；gold 多命中不 tie-break、全部记 unresolved → B9-4c/B9-4d/B9-6a 红；keyStage 败者不占用（仍进盲判）→ B9-2a 红；去掉 run 过滤（恒合并口径）→ B9-15 红；judge 元数据不落盘（sameFamily/family 恒 null）→ B9-16 红。
 
 改动模拟器后请重跑这四条，确认对应测试仍然失败，再还原。
 
