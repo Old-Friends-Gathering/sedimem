@@ -202,25 +202,30 @@ test('B9-3a 请求包字节确定：交换 gold/候选输入顺序（含对象�
 });
 
 test('B9-3b 请求包盲性：白名单字段、无闸门内部字段、无相似度字段、evidence 剥离 span', () => {
-  const s = mkScenario({ gold: [mkGold(), mkGold({ goldId: 'S900-g02', claim: '结算服务的重试上限是 5 次', assertion: { predicate: 'retry_limit', value: '5次' }, evidence: [{ eventId: 'S900-m002', quote: '重试上限从 3 次提高到 5 次' }] })] });
-  // 三条候选：让 id 序（C1、C2、C3）与命题长度的升 / 降序、证据事件顺序、命题字典序、type / role 顺序、
-  // 引文长度、与 gold 的对齐顺序（C1 对 g01、C3 对 g02、C2 不对任何 gold）、与首条 gold 的 bigram dice 都不一致——
+  // 三条候选 × 两条 gold：让候选 id 序（C1、C2、C3）与 gold id 序（g01、g02）都不同于任何内容序——
+  // 候选按命题长度升 / 降序、证据事件顺序、命题字典序、type 顺序、引文长度、与 gold 的对齐顺序（C1 对 g02、
+  // C3 对 g01、C2 不对任何 gold）、与首条 / 末条 gold 的 bigram dice 升 / 降序；gold 按最像的候选对齐、按 dice 排序。
   // 排序若不是按稳定 id（按长度、按相似度、按证据顺序、按对齐……），下面的顺序断言就会红
-  //（c1 的 type 取 task-state 而不是 decision：盲性断言按子串搜 "decision"，闭集取值会误中）
+  //（type 里不出现 decision：盲性断言按子串搜 "decision"，闭集取值会误中）
+  const s = mkScenario({
+    gold: [
+      mkGold({ goldId: 'S900-g01', claim: '结算服务的重试上限是 5 次', assertion: { predicate: 'retry_limit', value: '5次' }, evidence: [{ eventId: 'S900-m002', quote: '重试上限从 3 次提高到 5 次' }] }),
+      mkGold({ goldId: 'S900-g02' }),
+    ],
+  });
   const c1 = mkCand({
     claim: '结算服务的超时时间已经从十秒调整为三十秒并会随本周五的版本一起上线',
-    evidence: [{ eventId: 'S900-m001', quote: '超时时间改成 30 秒', start: 9, end: 19, hash: 'sha256:x', resolvable: true }],
+    evidence: [{ eventId: 'S900-m002', quote: '结算服务的重试上限从 3 次提高到 5 次。', start: 0, end: 18, hash: 'sha256:x', resolvable: true }],
   });
   const c2 = mkCand({
-    candidateId: 'C2', claim: '安全组开放了 443 端口',
-    assertion: { subject: '安全组', predicate: 'port', value: '443' },
-    evidence: [{ eventId: 'S900-m003', quote: '重试上限确认为 5 次，已同步。', start: 0, end: 15, hash: 'sha256:x', resolvable: true }],
+    type: 'task-state', candidateId: 'C2', claim: '批量导入任务的失败重试间隔定为了 10 秒',
+    assertion: { subject: '批量导入任务', predicate: 'retry_interval', value: '10 秒' },
+    evidence: [{ eventId: 'S900-m003', quote: '已同步', start: 6, end: 9, hash: 'sha256:x', resolvable: true }],
   });
   const c3 = mkCand({
-    type: 'task-state',
     candidateId: 'C3', claim: '结算服务的重试上限提高到 5 次并且把批量导入的分片大小也一并压缩到原先的一半左右',
     assertion: { predicate: 'retry_limit', value: '5次' },
-    evidence: [{ eventId: 'S900-m002', quote: '重试上限从 3 次提高到 5 次', start: 5, end: 18, hash: 'sha256:x', resolvable: true }],
+    evidence: [{ eventId: 'S900-m001', quote: '重试上限从 3 次提高到 5 次', start: 0, end: 14, hash: 'sha256:x', resolvable: true }],
   });
   const req = buildJudgeRequest(s, [c3, c2, c1], s.gold);
   const json = JSON.stringify(req);
@@ -1274,4 +1279,16 @@ test('B9-3d index.json 同时记语料场景数与实际使用的场景数（两
   assert.equal(index.corpusScenarios, 2);
   assert.equal(index.scenarios, 1);
   assert.equal(r.scenarios, 1);
+});
+
+test('B9-24 逐 run 口径下同一 run 出现重复 candidateId 直接报错（否则会静默少计 FP、请求包里出现两个同 id 条目）；合并口径照旧去重', () => {
+  const root = mkdtempSync(join(tmpdir(), 'b9-dup-'));
+  const gold = mkGold({ goldId: 'S-D1-g01' });
+  const a = mkCand({ candidateId: 'C-DUP', scenarioId: 'S-D1', run: 1, assertion: { value: null } });
+  const runDir = writeRunDir(root, [a, { ...a }, mkCand({ candidateId: 'C-OK', scenarioId: 'S-D1', run: 2, assertion: { value: null } })]);
+  assert.throws(() => readAcceptedCandidates(runDir, { run: 1 }), /重复 candidateId/);
+  assert.equal(readAcceptedCandidates(runDir, { run: 2 }).length, 1);
+  assert.equal(readAcceptedCandidates(runDir, { run: null }).length, 2, '合并口径：C-DUP 两行去重成一条、C-OK 保留（既有行为）');
+  mkdirSync(join(root, 'dec'), { recursive: true });
+  assert.throws(() => applyRun({ runDir, scenarios: [mkScenario({ scenarioId: 'S-D1', gold: [gold] })], goldOf: null, decisionsDir: join(root, 'dec'), outDir: join(root, 'out'), run: 1 }), /重复 candidateId/);
 });

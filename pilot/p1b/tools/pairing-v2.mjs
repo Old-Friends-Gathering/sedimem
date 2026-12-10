@@ -573,8 +573,9 @@ export async function judgeViaPort({ request, port, model }) {
  * 读 extract-run 目录的 accepted.jsonl（只取 decision === 'accept'；accepted.jsonl 行本身无
  * decision 字段，视为 accept）。
  * run = null（合并口径）：跨 run 按 candidateId 去重（01 §3.1 内容幂等：同 claim 同 id）。
- * run = N（逐 run 口径，硬规则 4「每次运行独立达标」）：只取 run === N 的行、不去重——
- * 同 run 内的重复 claim 是真实存在的重复候选，按 1:1 纪律落 duplicate，不合并。
+ * run = N（逐 run 口径，硬规则 4「每次运行独立达标」）：只取 run === N 的行、不跨 run 去重。
+ * 同一 run 内出现重复 candidateId 直接报错：candidateId 是内容幂等键（01 §3.1，同 claim 同 id），
+ * 同 run 两个同 id 条目只可能是同一候选被写了两遍——落账时会折叠成一条、静默少计 FP，请求包里还会出现两个同 id。
  */
 export function readAcceptedCandidates(runDir, { run = null } = {}) {
   const file = join(runDir, 'accepted.jsonl');
@@ -598,7 +599,15 @@ export function readAcceptedCandidates(runDir, { run = null } = {}) {
     if (!row.candidateId || !row.scenarioId) continue;
     rows.push(row);
   }
-  if (run != null) return rows.filter((row) => row.run === run);
+  if (run != null) {
+    const ofRun = rows.filter((row) => row.run === run);
+    const ids = new Set();
+    for (const row of ofRun) {
+      if (ids.has(row.candidateId)) throw new Error(`run ${run} 出现重复 candidateId ${row.candidateId}（${file}）：同一候选被写了两遍`);
+      ids.add(row.candidateId);
+    }
+    return ofRun;
+  }
   const seen = new Set();
   const deduped = [];
   for (const row of rows) {
