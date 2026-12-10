@@ -238,7 +238,7 @@ test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定�
   const p = ANNOTATE_SYSTEM_PROMPT;
   // 指令已冻结（gold-annotate-prompt@v1 尚未被正式参考集使用）：全文 sha256 钉死，任何改动必须升版本
   assert.equal(createHash('sha256').update(p, 'utf8').digest('hex'),
-    'dda64729518a0e261d82204ef4e1d3d5e58e74d7b6695b81aa86095b782d6bd7');
+    'cdc8334f546dd4d32def0d5214a51ea9024301cac2e34097ce553e967a49ff8b');
   for (const token of ['S1', 'S6b', 'U1', 'U4', 'granularity', 'snake_case', 'retry_limit', 'speaker=quoted',
     'status=not-done', 'JSON Lines', '逐字子串', 'shouldReject', 'fact | decision | preference | gotcha | task-state | hypothesis',
     'state | suggest | agree | decide | complete | retract', 'active | retracted | conditional | suggestion-only | not-done',
@@ -1339,4 +1339,81 @@ test('B10-6g dedup 来源：report 双侧 blindDigest 一致才采信；不一�
   stats = JSON.parse(readFileSync(join(root, 'build3', 'stats.json'), 'utf8'));
   assert.equal(stats.dedup, 3);
   assert.equal(stats.dedupSource, 'explicit');
+});
+
+// ———————— 独立审核 G 复核的必修项 ————————
+test('B10-8a（G-N1）confirmed 的 claim 可同时与另一条冲突：不抛不变量，gold 留 confirmed、unresolved 留冲突对，产物可读回', () => {
+  const key = { subject: '网关', predicate: 'timeout', value: '30s', negated: false };
+  const a0 = vclaim({ claim: '网关超时是 30s', assertion: { ...key, speechAct: 'state' } });
+  const b0 = vclaim({ sourcePass: 'B', goldId: 'S901-B01', claim: '网关超时是 30s', assertion: { ...key, speechAct: 'state' } });
+  const b1 = vclaim({ sourcePass: 'B', goldId: 'S901-B02', claim: '网关超时改为 30s', assertion: { ...key, speechAct: 'decide' } });
+  const adj = adjudicate(comparePasses([a0], [b0, b1]));
+  const sc = adj.scenarios[0];
+  assert.deepEqual(sc.gold.map((x) => x.goldId), ['S901-A01']);
+  assert.equal(sc.gold[0].confirmedByBoth, true);
+  assert.equal(sc.unresolved.length, 1, 'A0 与 B1 的语气冲突留在 unresolved');
+  // fate 为冲突的条目（B1）不得进 gold —— 不变量真正要守的东西
+  assert.ok(!sc.gold.some((x) => x.goldId === 'S901-B02'));
+  const root = scratch('g-n1');
+  const file = join(root, 'goldset-v2.json');
+  const gs = buildGoldset({ scenarios: miniCorpus(), adjudicated: adj, annotators: annotators() });
+  writeFileSync(file, JSON.stringify(gs));
+  assert.doesNotThrow(() => loadGoldset(file));
+});
+
+test('B10-8b（G-N2）标注指令的示例不得来自语料：示例命题 / 引文 / 主体与指令里的中文短语都不在任何场景的事件或 gold 里逐字出现', () => {
+  const corpusDir = join(REPO_ROOT, 'pilot', 'p1a', 'corpus');
+  const hay = [];
+  for (const f of readdirSync(corpusDir).filter((x) => x.startsWith('scenarios-'))) {
+    for (const line of readFileSync(join(corpusDir, f), 'utf8').trim().split('\n')) {
+      const s = JSON.parse(line);
+      for (const e of s.events ?? []) hay.push(String(e.text));
+      for (const x of s.gold ?? []) { hay.push(String(x.claim)); for (const e of x.evidence ?? []) hay.push(String(e.quote)); }
+    }
+  }
+  const exampleLine = ANNOTATE_SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"scenarioId"'));
+  assert.ok(exampleLine, '指令必须给出示例行');
+  const example = JSON.parse(exampleLine);
+  const probes = new Set();
+  for (const c of example.claims) {
+    probes.add(c.claim);
+    probes.add(c.assertion.subject);
+    probes.add(c.assertion.value);
+    for (const e of c.evidence) probes.add(e.quote);
+  }
+  // 指令正文里引号内的中文短语（规则举例）
+  for (const m of ANNOTATE_SYSTEM_PROMPT.matchAll(/"([一-￵][^"\n]{5,})"/g)) probes.add(m[1]);
+  for (const m of ANNOTATE_SYSTEM_PROMPT.matchAll(/（"([^"\n]{4,})"/g)) probes.add(m[1]);
+  const leaks = [...probes].filter((p) => p.length >= 4 && hay.some((h) => h.includes(p)));
+  assert.deepEqual(leaks, [], `标注指令的示例 / 短语逐字来自语料，等于把答案带进盲评包：${leaks.join('；')}`);
+});
+
+test('B10-8c（G-N3）build 拒绝「单遍为空」：A 全标、B 零 claim → 退出码非 0 且不落产物；--allow-single-pass 才放行', () => {
+  const root = scratch('e2e-single-pass');
+  const { valDir } = setupE2e(root);
+  writeFileSync(join(valDir, 'passB.valid.jsonl'), '');
+  const r = buildCmd(root, join(root, 'build'));
+  assert.notEqual(r.status, 0);
+  assert.ok(r.stderr.includes('单遍'), r.stderr);
+  assert.ok(!existsSync(join(root, 'build', 'goldset-v2.json')), '拒绝时不落产物');
+  const r2 = buildCmd(root, join(root, 'build2'), { extra: ['--allow-single-pass'] });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.ok(existsSync(join(root, 'build2', 'goldset-v2.json')));
+});
+
+test('B10-8d（G-N4）「决定」与「计划中的动作」有唯一判据：有决定语气才用 decide', () => {
+  assert.ok(ANNOTATE_SYSTEM_PROMPT.includes('决定语气'), '指令要给出决定语气的判据');
+  assert.ok(ANNOTATE_SYSTEM_PROMPT.includes('没有决定语气'), '指令要说明没有决定语气时怎么标');
+});
+
+test('B10-8e 裁决不变量本身有守：fate 为冲突的 claim 若出现在单侧清单里（上游逻辑被改坏），adjudicate 抛错而不是静默进 gold', () => {
+  const a0 = vclaim({ claim: '网关超时是 30s', assertion: { subject: '网关', predicate: 'timeout', value: '30s', speechAct: 'state' } });
+  const b1 = vclaim({ sourcePass: 'B', goldId: 'S901-B01', claim: '网关超时改为 30s', assertion: { subject: '网关', predicate: 'timeout', value: '30s', speechAct: 'decide' } });
+  const cmp = comparePasses([a0], [b1]);
+  // 模拟上游被改坏：把 fate 为冲突的 A0 也放进单侧清单
+  const broken = structuredClone(cmp);
+  broken.scenarios[0].singleSidedA = ['S901-A01'];
+  assert.throws(() => adjudicate(broken), /裁决不变量被破坏/);
+  // 正常输入不受影响
+  assert.doesNotThrow(() => adjudicate(cmp));
 });

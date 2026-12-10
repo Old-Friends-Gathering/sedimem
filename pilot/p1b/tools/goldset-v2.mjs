@@ -57,11 +57,11 @@ export const ANNOTATE_SYSTEM_PROMPT = [
   '',
   '## 字段约定（全部必填，确实未知才写 null）',
   '- claim：标准命题句，一句一条，禁止复合。',
-  '- type / status / speechAct 的搭配（与语料惯例一致）：当前取值（"超时时间是 30 秒"、"超时定为 30 秒"）→ fact + active + speechAct=state，即使这个值是刚调整的；已经做出的决定 → decision + active + speechAct=decide（决定描述的动作要到将来才执行时 status=not-done）；要求 / 约束 / 偏好（"上线窗口要避开周一早上"）→ preference + active + speechAct=state；建议但未被接受或被否 → preference + suggestion-only + speechAct=suggest；只有动作本身已经生效的陈述（"已上线"、"已回滚"、"已迁移完成"）才记 task-state + active + speechAct=complete；计划 / 排期中尚未执行的动作、工具失败 → task-state + not-done + speechAct=state；"值已定、动作还没做"时取值记 fact（speechAct=state），动作另记 task-state + not-done；未证实的估计 → hypothesis（带条件时 status=conditional）；踩坑 / 约束类经验 → gotcha + active。',
+  '- type / status / speechAct 的搭配（与语料惯例一致）：当前取值、状态、客观情况 → fact + active + speechAct=state（即使这个值是刚调整的）；有决定语气的句子（决定 / 确定 / 采用 / 改为 / 定于 / 就按 / decide / adopt / go with）→ decision + active + speechAct=decide（决定描述的动作要到将来才执行时 status=not-done）；没有决定语气、只是陈述一个计划 / 排期 / 安排 / 进度（计划 / 安排在 / 排在 / scheduled / planned / 还没做 / 被卡住）→ task-state + not-done + speechAct=state；要求 / 约束 / 偏好（"发布要避开节假日前夕"）→ preference + active + speechAct=state；建议但未被接受或被否 → preference + suggestion-only + speechAct=suggest；只有动作本身已经生效的陈述（已上线 / 已回滚 / 已迁移完成，不论是谁说的）才记 task-state + active + speechAct=complete；"值已定、动作还没做"时取值记 fact（speechAct=state），动作另记 task-state + not-done；工具失败 → task-state + not-done + speechAct=state；未证实的估计 → hypothesis（带条件时 status=conditional）；踩坑 / 约束类经验 → gotcha + active。role：证据消息的角色 user | assistant | tool。',
   '- 组合约束（违反会被导入校验拒绝）：speechAct=complete 时 type 必须是 task-state；speechAct=suggest 时 status 必须是 suggestion-only 或 conditional；speechAct=retract 时 status 必须是 retracted。',
   '- 闭集：type = fact | decision | preference | gotcha | task-state | hypothesis；status = active | retracted | conditional | suggestion-only | not-done；assertion.speechAct = state | suggest | agree | decide | complete | retract；assertion.speaker = user | assistant | tool | quoted | unknown；role = user | assistant | tool | unknown。role 取证据所在消息的角色；引用他人 / 文档时 assertion.speaker=quoted，role 仍取消息本身的角色；确实无法判定时 role=unknown、speaker=unknown。',
   '- assertion.negated：布尔（命题被否定时 true；此时 value 通常写 null，除非原文否定了具体取值，如 "端口不是 8081" → value 写 "8081"）。',
-  '- assertion.speaker：证据消息的说话人 user | assistant | tool | quoted（引用他人 / 文档 / 日志里的第三方内容）| unknown。assertion.subject：命题主体的短名词，尽量用原文里的名字（"结算服务"、"staging gateway"）。assertion.about：同一主体更完整的名词短语，没有把握就写 null（判定键不用它）。',
+  '- assertion.speaker：证据消息的说话人 user | assistant | tool | quoted（引用他人 / 文档 / 日志里的第三方内容）| unknown。assertion.subject：命题主体的短名词，尽量用原文里的名字（"报表中心"、"edge-cache"）。assertion.about：同一主体更完整的名词短语，没有把握就写 null（判定键不用它）。',
   '- assertion.predicate：小写 snake_case 槽名。优先用通用槽名：version、port、timeout、retry_limit、rate_limit、schedule、window、status、owner、region、cause、condition、config、feature、quota、storage、migration、rollback、release、sampling_rate、ratio、monitor、activity；没有合适的再自造。assertion.value：原文取值文本，数值带单位（如 "30 秒"、"5MB"、"这周五"）。',
   '- assertion.condition：只在原文用从属连词（如果 / 因为 / 只要 / 当…时 / unless / if / because）引出从句时写从句原文，否则 null；逗号后独立的主谓分句按 S2 各成一条，不同时写进 condition。scope 不用标：整场景统一使用盲评包 source.scope。',
   '',
@@ -72,7 +72,7 @@ export const ANNOTATE_SYSTEM_PROMPT = [
   '- 整段无可记命题：claims 给空数组，并在 shouldReject 写明理由（闲聊 / 纯操作回显 / 无命题等）；shouldReject 与 claims 互斥，有 claim 时 shouldReject 为 null。',
   '- 同一命题只标一条：判定键（scope + subject + predicate + value）相同且 speechAct / negated 一致的算同一条，不因措辞不同算两条。',
   '- 只输出 JSON Lines：每个场景一行 JSON，行序按 scenarioId 升序。不要输出解释，不要 markdown 代码围栏。每行的形状固定如下（示例；字段名一个不能少，evidence 是数组）：',
-  '{"scenarioId":"S000","claims":[{"claim":"结算服务的超时时间是 30 秒","type":"fact","role":"user","status":"active","assertion":{"speaker":"user","subject":"结算服务","predicate":"timeout","value":"30 秒","speechAct":"state","negated":false,"about":null,"condition":null},"evidence":[{"eventId":"S000-m001","quote":"超时时间从 10 秒调到 30 秒"}]}],"shouldReject":null}',
+  '{"scenarioId":"S000","claims":[{"claim":"报表中心的单条导出上限是 5 万行","type":"fact","role":"user","status":"active","assertion":{"speaker":"user","subject":"报表中心","predicate":"export_limit","value":"5 万行","speechAct":"state","negated":false,"about":null,"condition":null},"evidence":[{"eventId":"S000-m001","quote":"单条导出上限调到了 5 万行"}]}],"shouldReject":null}',
 ].join('\n');
 
 // —— 规范 JSON 与语料 digest ——
@@ -607,13 +607,16 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
       a: structuredClone(sc.claimsA[p.aIdx]),
       b: structuredClone(sc.claimsB[p.bIdx]),
     }));
-    // 裁决不变量：任一 claim 不得同时出现在 gold 与 unresolved
+    // 裁决不变量：fate 为冲突的条目不得进 gold。一条 claim 可以既与某个伙伴 confirmed、又与另一条冲突
+    // （同键同语气的一条确认、同键异语气的另一条进 unresolved）——这时它在 gold 里是 confirmedByBoth，是合法的
     const goldIds = new Set(gold.map((g) => g.goldId ?? `#${g.claim ?? JSON.stringify(g).slice(0, 64)}`));
-    for (const u of unresolved) {
-      for (const side of [u.a, u.b]) {
-        const id = side?.goldId ?? `#${side?.claim ?? JSON.stringify(side).slice(0, 64)}`;
-        if (goldIds.has(id)) throw new Error(`裁决不变量被破坏：claim ${id} 同时出现在 gold 与 unresolved（场景 ${sc.scenarioId}）`);
-      }
+    for (const [fate, claims] of [[sc.fateA, sc.claimsA], [sc.fateB, sc.claimsB]]) {
+      (fate ?? []).forEach((f, i) => {
+        const id = claims?.[i]?.goldId;
+        if (id && CONFLICT_RE.test(f?.relation ?? '') && goldIds.has(id)) {
+          throw new Error(`裁决不变量被破坏：fate 为冲突的 claim ${id} 进了 gold（场景 ${sc.scenarioId}）`);
+        }
+      });
     }
     // shouldReject：两遍都 claims 为空且都给了理由 → 场景应拒（理由取 A）；只有一遍为空 → 不算，另一遍按 singleSided 进 gold。
     const bothEmpty = (sc.claimsA?.length ?? 0) === 0 && (sc.claimsB?.length ?? 0) === 0;
@@ -637,7 +640,7 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
  * 生成 goldset-v2 产物。场景列表 = 语料 ∪ 裁决结果的并集（按 scenarioId 排序）；
  * contentDigest = sha256(canonicalJson(scenarios))，与 generatedAt / annotators 无关。
  */
-export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, allowSameFamily = false }) {
+export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, allowSameFamily = false, singlePass = false }) {
   if (!Array.isArray(scenarios)) throw new Error('scenarios 必须是语料场景数组');
   if (!adjudicated || !Array.isArray(adjudicated.scenarios)) throw new Error('adjudicated 缺 scenarios（先跑 adjudicate）');
   if (!Array.isArray(annotators)) throw new Error('annotators 必须是 [{pass, family, model}] 数组');
@@ -720,7 +723,7 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, 
   };
   return {
     goldsetVersion: GOLDSET_VERSION,
-    annotationMode: ANNOTATION_MODE,
+    annotationMode: singlePass ? 'model-single-pass' : ANNOTATION_MODE,
     policy: POLICY_VERSION,
     annotators: annotators.map((a) => ({ ...a, promptVersion: ANNOTATE_PROMPT_VERSION })),
     promptVersion: ANNOTATE_PROMPT_VERSION,
@@ -775,9 +778,11 @@ export function loadGoldset(file) {
   }
   for (const s of data.scenarios) {
     const goldIds = new Set((s.gold ?? []).map((g) => g.goldId));
+    const confirmedIds = new Set((s.gold ?? []).filter((g) => g?.confirmedByBoth === true).map((g) => g.goldId));
     for (const u of s.unresolved ?? []) {
       for (const side of [u?.a, u?.b]) {
-        if (side?.goldId != null && goldIds.has(side.goldId)) {
+        // 只有 confirmedByBoth 的条目允许同时出现在 unresolved（它另与一条冲突）；单侧条目相交 = 裁决被破坏
+        if (side?.goldId != null && goldIds.has(side.goldId) && !confirmedIds.has(side.goldId)) {
           throw new Error(`goldset 场景 ${s.scenarioId} 的 gold 与 unresolved 相交：${side.goldId}（${file}）`);
         }
       }
@@ -966,18 +971,25 @@ async function main() {
     return;
   }
   if (cmd === 'build') {
-    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'annotators', 'out', 'dedup-a', 'dedup-b', 'allow-same-family'], new Set(['allow-same-family']));
+    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'annotators', 'out', 'dedup-a', 'dedup-b', 'allow-same-family', 'allow-single-pass'], new Set(['allow-same-family', 'allow-single-pass']));
     requireArgs(args, ['a', 'b', 'annotators']);
     const corpusDir = args.corpus ?? 'pilot/p1a/corpus';
     const entriesA = loadJsonlFile(args.a);
     const entriesB = loadJsonlFile(args.b);
     assertSidePass(entriesA, 'A', args.a);
     assertSidePass(entriesB, 'B', args.b);
+    const passAClaims = entriesA.filter((e) => e?.kind !== 'scenario-reject').length;
+    const passBClaims = entriesB.filter((e) => e?.kind !== 'scenario-reject').length;
+    // 单遍为空（一遍零 claim：全无效或全给拒标理由）不是「双盲并集」——产物却会标 model-dual-blinded；显式放行才产出
+    if (args['allow-single-pass'] !== true && (passAClaims === 0) !== (passBClaims === 0)) {
+      process.stderr.write(`build 拒绝产出：单遍为空（A ${passAClaims} 条 / B ${passBClaims} 条）——先检查对应遍的 validate 报告；确认要只用一遍时加 --allow-single-pass\n`);
+      process.exit(1);
+    }
     const compared = comparePasses(entriesA, entriesB);
     const dedup = resolveDedup(args.a, args.b, args);
     const adj = adjudicate(compared, dedup);
     const scenarios = loadCorpus(corpusDir);
-    const goldset = buildGoldset({ scenarios, adjudicated: adj, annotators: parseAnnotators(args.annotators), generatedAt: new Date().toISOString(), allowSameFamily: args['allow-same-family'] === true });
+    const goldset = buildGoldset({ scenarios, adjudicated: adj, annotators: parseAnnotators(args.annotators), generatedAt: new Date().toISOString(), allowSameFamily: args['allow-same-family'] === true, singlePass: args['allow-single-pass'] === true && (passAClaims === 0 || passBClaims === 0) });
     if (goldset.stats.gold === 0) {
       process.stderr.write('build 拒绝产出：gold 总数为 0（按文档格式标注的 claim 未盖章 scenarioId 或两遍标注全空）——先检查 validate 的 passX.valid.jsonl\n');
       process.exit(1);
