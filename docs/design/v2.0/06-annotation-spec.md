@@ -135,17 +135,19 @@ A3 的边界（最容易分歧的三处，按此执行）：
 
 `goldset-v1`（778 条，两遍盲评并集，`confirmedByBoth` 5.6%）是在粒度规范之前标的：两遍各说各的，且没有 `subject / predicate / value / speaker`，判定键配不上。语料内嵌 gold 也接不住真抽取器的输出：约 20% 的被接纳候选是 gold 没记的正确命题、约 18% 对应的是 gold 合写句的一部分（[B8 报告](../../reviews/v2.0-p1b-b8-extraction-2026-12-09/EXTRACTION.md) §3.5）。r4 按下面的口径重标一版；旧版与依它出的成绩只读保留。
 
-**来源与盲性**：语料 `corpus-r3-2026-12-07`（218 场景，dev / test 切分不变）。两遍标注由**不同模型族**各自完成（记作 A / B，模型与 prompt 版本写进 goldset）；每遍只看盲评包（场景事件 + `source.scope`，由 `annotation-pass.mjs` 的 `buildBlindPackage` 剥离 gold 侧字段），看不到内嵌 gold、另一遍、被测抽取器的输出。标注 prompt（`gold-annotate-prompt@v1`，冻结）的内容就是本 §1 与 §1.1：原子命题、闭集、`speaker=quoted`、`status=not-done` 的用法。
+**来源与盲性**：语料 `corpus-r3-2026-12-07`（218 场景，dev / test 切分不变）。两遍标注由**不同模型族**各自完成（记作 A / B，模型与 prompt 版本写进 goldset）；每遍只看盲评包（由 `pilot/p1b/tools/goldset-v2.mjs` 的 `exportBlindPackages` / `projectBlindRows` 按白名单投影：只留 scenarioId / language / `source.scope` / events，gold 侧字段一概不进），看不到内嵌 gold、另一遍、被测抽取器的输出。盲性只保证到包的内容：标注者是不带仓库上下文的子代理，只用这一份包。标注 prompt（`gold-annotate-prompt@v1`，冻结）的内容就是本 §1 与 §1.1：原子命题、闭集、`speaker=quoted`、`status=not-done` 的用法。
 
-**字段**：§1 全表；`subject / predicate / value / speaker` **必填**（未知才写 `null`）。约定：`predicate` 用小写 snake_case 槽名（`version`、`retry_limit`、`schedule`），`value` 用原文取值文本（数值带单位），`subject` 用命题主体的短名词——判定键靠它们对齐，抽取器 prompt 用同一套约定。
+**字段**：§1 的 claim / type / role / status / assertion（speaker / subject / predicate / value / speechAct / negated / about / condition）/ evidence / language；`subject / predicate / value / speaker` **必填**（未知才写 `null`）。`time`（双时间）与 `family` 不在标注输出里（判定键与评分不用它们，需要时从语料回读）。约定：`predicate` 用小写 snake_case 槽名（`version`、`retry_limit`、`schedule`），`value` 用原文取值文本（数值带单位），`subject` 用命题主体的短名词——判定键靠它们对齐，抽取器 prompt 用同一套约定。
 
-**导入校验**（逐条，fail-closed）：证据 `eventId + quote` 逐字定位且唯一；`type / role / status / speechAct / speaker` 在闭集内；原子性过 `granularity@v2` 的 `isAtomic`；同一遍内判定键不重复（I1 视为同一条，只留一条并记 `dedup`）。
+**导入校验**（逐条，fail-closed）：证据 `eventId + quote` 逐字定位且唯一；`type / role / status / speechAct / speaker` 在闭集内；原子性过 `granularity@v2` 的 `isAtomic`；组合约束与 manifest `candidateComboRules` 同口径（`complete ⇒ task-state`、`suggest ⇒ suggestion-only / conditional`、`retract ⇒ retracted`）；同一遍内判定键不重复（I1 视为同一条，只留一条并记 `dedup`）。按本节约定格式（`scenarioId` 只在行级）产出的标注必须能走通导出 → 校验 → 裁决 → 产物的全流程；产物为空时工具报错退出，不静默成功。
 
-**比对与裁决**（记录化策略 `union-policy@v2`）：两遍按判定键（`sameClaim`）比对——
+**比对与裁决**（记录化策略 `union-policy@v2`）：两遍先按判定键（`sameClaim`）与归一化文本比对，对不上的再做一次**两遍之间的语义配对（盲判）**——两个模型族对同一命题的槽名与措辞经常不同（4 场景试标：A 遍 10 条里判定键能对上的只有 4 条、文本 0 条），不配对的话同一命题会以两条单侧条目进参考集，召回率被人为压低。请求包与 [04 §2.1](04-scoring-and-splits.md) 的盲判同一格式、同一盲性约束（场景事件 + 一侧条目 + 另一侧未确认条目，按稳定 id 排序，不带词面提示），裁决经同一套校验（一对一、关系闭集、机判优先）。judge 的 `same` → `confirmedByBoth`（`basis=judge`，取 A 遍的值并记字段分歧）；`part` / `superset` → 按粒度分歧处理；judge 缺失或不合法 → 保持单侧，并计入 `judgeUnresolved` 必报。judge 的族别写进产物，与其中一遍同族时在报告里如实声明。机判部分——
 
-- 同键且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
+
+- 同键（四个键字段逐项相等，且两侧 subject 与 predicate 都非空）且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`（`basis=key`）；**归一化命题文本相等**且 `speechAct / negated` 一致、两侧 subject 兼容（任一侧为空或两侧相等；两侧都非空且不同 = 主体不同，不按文本确认）→ 也算 `confirmedByBoth`（`basis=text`，键字段的分歧照记）——两个模型族对同一命题常给不同的槽名，只靠判定键会把同一条记成两条；一条 claim 既有键伙伴又有文本伙伴时键优先，同一 basis 下一个伙伴只被一条 claim 确认（竞争者落单并记 `textContest`）；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
 - 只在一遍出现 → 保留，标 `singleSided`（记哪一遍）；
-- 同键但 `speechAct / negated` 不同（I2）→ `unresolved`：留在裁决表，不进评分分母，报告未决量；
+- 同键（口径同上）但 `speechAct / negated` 不同（I2）→ `unresolved`：留在裁决表，不进评分分母，报告未决量；fate 为冲突的条目不得经别的分支进 gold；
+- 判定键对不上、文本也不同 → 交给上面的语义配对；judge 判 `different` 或没有裁决 → 两侧各记 `singleSided`；
 - `scope + subject + predicate` 相同而 `value` 不同（两边取值都非空）→ `unresolved`：互相矛盾的事实不能同时当参考；
 - `subsumed`（一侧字段缺失）→ 粒度分歧：原子的一侧保留，复合的一侧按 §1.1.2 判违规并记录。
 
