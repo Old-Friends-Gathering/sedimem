@@ -57,7 +57,7 @@ export const ANNOTATE_SYSTEM_PROMPT = [
   '',
   '## 字段约定（全部必填，确实未知才写 null）',
   '- claim：标准命题句，一句一条，禁止复合。',
-  '- type / status / speechAct 的搭配（与语料惯例一致）：当前取值、状态、客观情况 → fact + active + speechAct=state（即使这个值是刚调整的）；有决定语气的句子（决定 / 确定 / 采用 / 改为 / 定于 / 就按 / decide / adopt / go with）→ decision + active + speechAct=decide（决定描述的动作要到将来才执行时 status=not-done）；没有决定语气、只是陈述一个计划 / 排期 / 安排 / 进度（计划 / 安排在 / 排在 / scheduled / planned / 还没做 / 被卡住）→ task-state + not-done + speechAct=state；要求 / 约束 / 偏好（"发布要避开节假日前夕"）→ preference + active + speechAct=state；建议但未被接受或被否 → preference + suggestion-only + speechAct=suggest；只有动作本身已经生效的陈述（已上线 / 已回滚 / 已迁移完成，不论是谁说的）才记 task-state + active + speechAct=complete；"值已定、动作还没做"时取值记 fact（speechAct=state），动作另记 task-state + not-done；工具失败 → task-state + not-done + speechAct=state；未证实的估计 → hypothesis（带条件时 status=conditional）；踩坑 / 约束类经验 → gotcha + active。role：证据消息的角色 user | assistant | tool。',
+  '- type / status / speechAct 的搭配（与语料惯例一致）：当前取值、状态、客观情况 → fact + active + speechAct=state（即使这个值是刚调整的）；有决定语气的句子（决定 / 确定 / 采用 / 改为 / 定于 / 就按 / decide / adopt / go with；建议句优先——"建议采用 X" 是建议不是决定；只是修饰取值的"确定了 30 秒"算当前取值）→ decision + active + speechAct=decide（决定描述的动作要到将来才执行时 status=not-done）；没有决定语气、只是陈述一个计划 / 排期 / 安排 / 进度（计划 / 安排在 / 排在 / scheduled / planned / 还没做 / 被卡住）→ task-state + not-done + speechAct=state；要求 / 约束 / 偏好（"发布要避开节假日前夕"）→ preference + active + speechAct=state；建议但未被接受或被否 → preference + suggestion-only + speechAct=suggest；只有动作本身已经生效的陈述（已上线 / 已回滚 / 已迁移完成，不论是谁说的）才记 task-state + active + speechAct=complete；"值已定、动作还没做"时取值记 fact（speechAct=state），动作另记 task-state + not-done；工具失败 → task-state + not-done + speechAct=state；未证实的估计 → hypothesis（带条件时 status=conditional）；踩坑 / 约束类经验 → gotcha + active。',
   '- 组合约束（违反会被导入校验拒绝）：speechAct=complete 时 type 必须是 task-state；speechAct=suggest 时 status 必须是 suggestion-only 或 conditional；speechAct=retract 时 status 必须是 retracted。',
   '- 闭集：type = fact | decision | preference | gotcha | task-state | hypothesis；status = active | retracted | conditional | suggestion-only | not-done；assertion.speechAct = state | suggest | agree | decide | complete | retract；assertion.speaker = user | assistant | tool | quoted | unknown；role = user | assistant | tool | unknown。role 取证据所在消息的角色；引用他人 / 文档时 assertion.speaker=quoted，role 仍取消息本身的角色；确实无法判定时 role=unknown、speaker=unknown。',
   '- assertion.negated：布尔（命题被否定时 true；此时 value 通常写 null，除非原文否定了具体取值，如 "端口不是 8081" → value 写 "8081"）。',
@@ -585,14 +585,28 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
     for (const gid of sc.singleSidedA ?? []) addGold(`A${idxA.get(gid)}`, sc.claimsA[idxA.get(gid)], { confirmedByBoth: false, sourcePass: 'A' });
     for (const gid of sc.singleSidedB ?? []) addGold(`B${idxB.get(gid)}`, sc.claimsB[idxB.get(gid)], { confirmedByBoth: false, sourcePass: 'B' });
     const granularityDisagreements = [];
+    // 已是 confirmed 伙伴的条目（按 aIdx / bIdx 记）——它所代表的命题已经在 gold 里（以 A 遍的值）
+    const confirmedA = new Set((sc.confirmedPairs ?? []).map((p) => p.aIdx));
+    const confirmedB = new Set((sc.confirmedPairs ?? []).map((p) => p.bIdx));
     for (const p of sc.subsumedPairs ?? []) {
       const aEntry = sc.claimsA[p.aIdx];
       const bEntry = sc.claimsB[p.bIdx];
       // R5：fate 为 conflict 的 claim 不进 gold——它已经在 unresolved 里留档，不能经 subsumed 旁路进参考集
       const aFateConflict = CONFLICT_RE.test(sc.fateA?.[p.aIdx]?.relation ?? '');
       const bFateConflict = CONFLICT_RE.test(sc.fateB?.[p.bIdx]?.relation ?? '');
-      if (p.atomicA && !aFateConflict) addGold(`A${p.aIdx}`, aEntry, { confirmedByBoth: false, sourcePass: 'A' });
-      if (p.atomicB && !bFateConflict) addGold(`B${p.bIdx}`, bEntry, { confirmedByBoth: false, sourcePass: 'B' });
+      // 对面的命题已被确认（它另有 confirmed 伙伴）时，这一侧若与对面同主体（判定键里有非空字段——subsumed 已保证
+      // 非空字段逐项相等）或命题文本相同，它就是同一命题的改写（常见于同遍里缺键的那条），再收进来就是重复；
+      // 判定键全空、文本又不同的，关系不明，按并集口径保留
+      const sameAs = (x, y) => {
+        const kx = judgementKey(x ?? {}); const ky = judgementKey(y ?? {});
+        const keyed = ['subject', 'predicate', 'value'].some((f) => kx[f] !== null && kx[f] === ky[f]);
+        return keyed || normalizeClaim(x?.claim ?? '') === normalizeClaim(y?.claim ?? '');
+      };
+      // 自己就是 confirmed 伙伴的那一侧同理：它的命题已由 confirmed 条目代表
+      const aDup = confirmedA.has(p.aIdx) || (confirmedB.has(p.bIdx) && sameAs(aEntry, bEntry));
+      const bDup = confirmedB.has(p.bIdx) || (confirmedA.has(p.aIdx) && sameAs(bEntry, aEntry));
+      if (p.atomicA && !aFateConflict && !aDup) addGold(`A${p.aIdx}`, aEntry, { confirmedByBoth: false, sourcePass: 'A' });
+      if (p.atomicB && !bFateConflict && !bDup) addGold(`B${p.bIdx}`, bEntry, { confirmedByBoth: false, sourcePass: 'B' });
       granularityDisagreements.push({
         aGoldId: aEntry?.goldId ?? null,
         bGoldId: bEntry?.goldId ?? null,

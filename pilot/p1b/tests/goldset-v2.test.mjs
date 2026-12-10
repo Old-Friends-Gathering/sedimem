@@ -238,7 +238,7 @@ test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定�
   const p = ANNOTATE_SYSTEM_PROMPT;
   // 指令已冻结（gold-annotate-prompt@v1 尚未被正式参考集使用）：全文 sha256 钉死，任何改动必须升版本
   assert.equal(createHash('sha256').update(p, 'utf8').digest('hex'),
-    'cdc8334f546dd4d32def0d5214a51ea9024301cac2e34097ce553e967a49ff8b');
+    'a0ff3c09f4866d2091ba70a692a3395ca8981c12b7ac58cca86e7fb882efd8f1');
   for (const token of ['S1', 'S6b', 'U1', 'U4', 'granularity', 'snake_case', 'retry_limit', 'speaker=quoted',
     'status=not-done', 'JSON Lines', '逐字子串', 'shouldReject', 'fact | decision | preference | gotcha | task-state | hypothesis',
     'state | suggest | agree | decide | complete | retract', 'active | retracted | conditional | suggestion-only | not-done',
@@ -1416,4 +1416,25 @@ test('B10-8e 裁决不变量本身有守：fate 为冲突的 claim 若出现在�
   assert.throws(() => adjudicate(broken), /裁决不变量被破坏/);
   // 正常输入不受影响
   assert.doesNotThrow(() => adjudicate(cmp));
+});
+
+test('B10-8f（G 第三轮 R1）subsumed 的一侧已是 confirmed 伙伴时，另一侧（缺键的同遍改写）不得再进 gold；产物必能读回', () => {
+  const key = { subject: '网关', predicate: 'timeout', value: '30s', speechAct: 'state', negated: false };
+  const a1 = vclaim({ goldId: 'S901-A01', claim: '网关超时是 30s', assertion: key });
+  // A 遍对同一命题的缺键改写（value 为 null、措辞不同）——与 B1 是 subsumed
+  const a2 = vclaim({ goldId: 'S901-A02', claim: '网关的超时时间设置成三十秒', assertion: { ...key, value: null } });
+  // A 遍同键异语气的另一条——与 B1 是 conflict
+  const a3 = vclaim({ goldId: 'S901-A03', claim: '网关超时改为 30s', assertion: { ...key, speechAct: 'decide' } });
+  const b1 = vclaim({ sourcePass: 'B', goldId: 'S901-B01', claim: '网关超时为 30s', assertion: key });
+  const adj = adjudicate(comparePasses([a1, a2, a3], [b1]));
+  const sc = adj.scenarios[0];
+  assert.deepEqual(sc.gold.map((g) => g.goldId), ['S901-A01'], '同一命题只在 gold 里出现一次（confirmed 的那条）');
+  assert.equal(sc.gold[0].confirmedByBoth, true);
+  assert.ok(sc.granularityDisagreements.length >= 1, '缺键改写留档在粒度分歧里');
+  assert.equal(sc.unresolved.length, 1, 'A3 与 B1 的语气冲突留在 unresolved');
+  const root = scratch('g-r1');
+  const file = join(root, 'goldset-v2.json');
+  const gs = buildGoldset({ scenarios: miniCorpus(), adjudicated: adj, annotators: annotators() });
+  writeFileSync(file, JSON.stringify(gs));
+  assert.doesNotThrow(() => loadGoldset(file), 'build 的产物必须能读回');
 });
