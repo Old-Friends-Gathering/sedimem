@@ -15,7 +15,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { isAtomic, judgementKey, sameClaim } from '../../p1a/tools/granularity-check.mjs';
+import { isAtomic, judgementKey, sameClaim, normalizeText } from '../../p1a/tools/granularity-check.mjs';
 import { normalizeClaim } from '../../p1a/tools/score.mjs';
 import { loadCorpus } from './reference-run.mjs';
 import { isMain } from '../../p1a/tools/is-main.mjs';
@@ -49,19 +49,20 @@ export const ANNOTATE_SYSTEM_PROMPT = [
   '',
   '## 什么是一条 claim（granularity@v2）',
   '一条 claim = 一个可以独立判断真假的最小陈述：能独立回答"真 / 假 / 无法判定"；不可再拆出两个各自可判真假的陈述；承载可复用的稳定信息（实体 / 属性 / 取值 / 决定 / 偏好 / 状态），不是过程叙述。',
-  '- 必须拆（S1-S6b）：并列连词连接两个含谓语的分句（"端口是 8080 而且超时改成 30 秒" 拆 2 条）；并列连词连接共享同一谓语的取值（"8080 和 8081 都已开放" 拆 2 条，但 "A 和 B 是同一个服务" 这类同一性判断不拆）；逗号 / 分号分出的多个主谓分句（"A 部署在 cn，B 部署在 us" 拆 2 条）；顿号列举多个取值项按项拆（"支持 http、https" 拆 2 条）；主句 + 条件 / 因果从句：主句一条、条件写进 assertion.condition，主句自身复合仍必须拆；引述他人的内容若复合仍按上述规则拆，各条 speaker=quoted；一句里多个比较结构，每个比较一条（"A 比 B 快 3 倍，也比 C 快" 拆 2 条）。',
+  '- 必须拆（S1-S6b）：并列连词连接两个含谓语的分句（"端口是 8080 而且超时改成 30 秒" 拆 2 条）；并列连词连接共享同一谓语的取值（"8080 和 8081 都已开放" 拆 2 条，但 "A 和 B 是同一个服务" 这类同一性判断不拆）；逗号 / 分号分出的多个主谓分句（"A 部署在 cn，B 部署在 us" 拆 2 条）；顿号列举多个取值项按项拆（"支持 http、https" 拆 2 条）；主句 + 条件 / 因果从句：主句一条、条件写进 assertion.condition，主句自身复合仍必须拆；引述他人的内容若复合仍按上述规则拆，各条 speaker=quoted，且引述内容不与被引内容重复计（S5）；单个比较句（"A 比 B 快 3 倍"）整体一条，禁止拆成 "快" 与 "慢" 两条（S6）；一句里多个比较结构，每个比较一条（"A 比 B 快 3 倍，也比 C 快" 拆 2 条）。',
   '- 不拆（U1-U4）：复合专名 / 复合标识（db-primary-01、repo:demo）整体一条；数值 + 单位（30s、3 倍）整体一条；否定修饰一条（"不支持 8081" 一条，negated=true，禁止拆成 "支持 8081" + "否定"）；单属性多值枚举整体一条（"端口 8080、8081、8082"、"维护窗口是 2026-11-18、2026-11-19"）。',
   '',
   '## 什么不记',
-  '寒暄 / 致谢、纯回显、操作确认（"好的 / 收到"）、过程叙述（"我先看一下日志"）、会话性指令（"先别动，我去确认"）不记。工具原始输出（日志行、堆栈、SQL 结果集）不逐行记，只记由它得出的结论性事实；工具输出本身就是结论的（"health 返回 degraded"）记一条，role=tool。助手的过程说明（"我接下来会重跑"）不记；助手自称完成的动作要记，按组合标：有工具 / 命令证据时 speechAct=complete 且 status=active；无工具证据时 speechAct=complete 且 status=not-done；描述计划 / 将要执行时 speechAct=state 且 status=not-done。对事实的纠正 / 撤回要记（用 status=retracted 或 speechAct=retract 承载）。引用他人（"他说… / 文档写着…"）标 assertion.speaker=quoted。',
+  '寒暄 / 致谢、纯回显、操作确认（"好的 / 收到"）、过程叙述（"我先看一下日志"）、会话性指令（"先别动，我去确认"）不记。工具原始输出（日志行、堆栈、SQL 结果集）不逐行记，只记由它得出的结论性事实；工具输出本身就是结论的（"health 返回 degraded"）记一条，role=tool。工具输出的多行结果按「独立结论单元」各记一条：每行里字段 + 取值的各记一条（如 status 200 与 latency 300ms 各一条），时间戳 / traceId / 请求 ID 这类过程噪声不单独成条；聚合摘要本身是结论的（"upstream pool drained"）记一条，role=tool。助手的过程说明（"我接下来会重跑"）不记；助手自称完成的动作要记，按组合标：有工具 / 命令证据时 speechAct=complete 且 status=active；无工具证据时 speechAct=complete 且 status=not-done；描述计划 / 将要执行时 speechAct=state 且 status=not-done。对事实的纠正 / 撤回要记：被推翻的旧命题 status=retracted 且 speechAct=retract；更正后的新值 status=active，speechAct=state 或 decide。引用他人（"他说… / 文档写着…"）标 assertion.speaker=quoted。',
   '',
   '## 字段约定（全部必填，确实未知才写 null）',
   '- claim：标准命题句，一句一条，禁止复合。',
-  '- type / status / speechAct 的搭配（与语料惯例一致）：当前取值、状态、客观情况 → fact + active + speechAct=state；已经做出的决定 → decision + active + speechAct=decide（决定描述的动作要到将来才执行时 status=not-done）；要求 / 约束 / 偏好（"上线窗口要避开周一早上"）→ preference + active + speechAct=state；建议但未被接受或被否 → preference + suggestion-only + speechAct=suggest；已经发生的动作（迁移 / 部署 / 回滚 / 配置变更已生效，不论是谁说的）→ task-state + active + speechAct=complete；计划 / 排期中尚未执行的动作、工具失败 → task-state + not-done + speechAct=state；未证实的估计 → hypothesis（带条件时 status=conditional）；踩坑 / 约束类经验 → gotcha + active。role：证据消息的角色 user | assistant | tool。',
-  '- 闭集：type = fact | decision | preference | gotcha | task-state | hypothesis；status = active | retracted | conditional | suggestion-only | not-done；assertion.speechAct = state | suggest | agree | decide | complete | retract；assertion.speaker = user | assistant | tool | quoted | unknown；role = user | assistant | tool。',
+  '- type / status / speechAct 的搭配（与语料惯例一致）：当前取值（"超时时间是 30 秒"、"超时定为 30 秒"）→ fact + active + speechAct=state，即使这个值是刚调整的；已经做出的决定 → decision + active + speechAct=decide（决定描述的动作要到将来才执行时 status=not-done）；要求 / 约束 / 偏好（"上线窗口要避开周一早上"）→ preference + active + speechAct=state；建议但未被接受或被否 → preference + suggestion-only + speechAct=suggest；只有动作本身已经生效的陈述（"已上线"、"已回滚"、"已迁移完成"）才记 task-state + active + speechAct=complete；计划 / 排期中尚未执行的动作、工具失败 → task-state + not-done + speechAct=state；"值已定、动作还没做"时取值记 fact（speechAct=state），动作另记 task-state + not-done；未证实的估计 → hypothesis（带条件时 status=conditional）；踩坑 / 约束类经验 → gotcha + active。',
+  '- 组合约束（违反会被导入校验拒绝）：speechAct=complete 时 type 必须是 task-state；speechAct=suggest 时 status 必须是 suggestion-only 或 conditional；speechAct=retract 时 status 必须是 retracted。',
+  '- 闭集：type = fact | decision | preference | gotcha | task-state | hypothesis；status = active | retracted | conditional | suggestion-only | not-done；assertion.speechAct = state | suggest | agree | decide | complete | retract；assertion.speaker = user | assistant | tool | quoted | unknown；role = user | assistant | tool | unknown。role 取证据所在消息的角色；引用他人 / 文档时 assertion.speaker=quoted，role 仍取消息本身的角色；确实无法判定时 role=unknown、speaker=unknown。',
   '- assertion.negated：布尔（命题被否定时 true；此时 value 通常写 null，除非原文否定了具体取值，如 "端口不是 8081" → value 写 "8081"）。',
   '- assertion.speaker：证据消息的说话人 user | assistant | tool | quoted（引用他人 / 文档 / 日志里的第三方内容）| unknown。assertion.subject：命题主体的短名词，尽量用原文里的名字（"结算服务"、"staging gateway"）。assertion.about：同一主体更完整的名词短语，没有把握就写 null（判定键不用它）。',
-  '- assertion.predicate：小写 snake_case 槽名。优先用通用槽名：version、port、timeout、retry_limit、rate_limit、schedule、window、status、owner、region、cause、condition、config、feature、quota、storage、migration、rollback、release；没有合适的再自造。assertion.value：原文取值文本，数值带单位（如 "30 秒"、"5MB"、"这周五"）。',
+  '- assertion.predicate：小写 snake_case 槽名。优先用通用槽名：version、port、timeout、retry_limit、rate_limit、schedule、window、status、owner、region、cause、condition、config、feature、quota、storage、migration、rollback、release、sampling_rate、ratio、monitor、activity；没有合适的再自造。assertion.value：原文取值文本，数值带单位（如 "30 秒"、"5MB"、"这周五"）。',
   '- assertion.condition：只在原文用从属连词（如果 / 因为 / 只要 / 当…时 / unless / if / because）引出从句时写从句原文，否则 null；逗号后独立的主谓分句按 S2 各成一条，不同时写进 condition。scope 不用标：整场景统一使用盲评包 source.scope。',
   '',
   '## 证据',
@@ -137,12 +138,22 @@ export function exportBlindPackages(scenarios, outDir, { passes = ['A', 'B'] } =
 // —— 2. 导入校验（逐条，fail-closed）——
 
 const TYPE_ENUM = new Set(['fact', 'decision', 'preference', 'gotcha', 'task-state', 'hypothesis']);
-const ROLE_ENUM = new Set(['user', 'assistant', 'tool']);
+const ROLE_ENUM = new Set(['user', 'assistant', 'tool', 'unknown']);
 const STATUS_ENUM = new Set(['active', 'retracted', 'conditional', 'suggestion-only', 'not-done']);
 const SPEECH_ACT_ENUM = new Set(['state', 'suggest', 'agree', 'decide', 'complete', 'retract']);
 const SPEAKER_ENUM = new Set(['user', 'assistant', 'tool', 'quoted', 'unknown']);
 const KEY_FIELDS = ['scope', 'subject', 'predicate', 'value'];
 const PREDICATE_RE = /^[a-z][a-z0-9_]*$/;
+// 组合约束（与 manifest candidateComboRules 同口径，06 §1.1.1 / 主控修订指令）
+const COMBO_RULES = [
+  { when: 'complete', ok: (c) => c?.type === 'task-state', require: 'speechAct=complete 时 type 必须是 task-state' },
+  { when: 'suggest', ok: (c) => c?.status === 'suggestion-only' || c?.status === 'conditional', require: 'speechAct=suggest 时 status 必须是 suggestion-only 或 conditional' },
+  { when: 'retract', ok: (c) => c?.status === 'retracted', require: 'speechAct=retract 时 status 必须是 retracted' },
+];
+// claim 正文上限（manifest thresholds.claimMaxChars）
+const CLAIM_MAX_CHARS = 100;
+// 标注 claim 的合法输入字段（文档约定的输出格式）；多余字段剥离并计入 extraFields
+const ALLOWED_INPUT_CLAIM_KEYS = new Set(['scenarioId', 'claim', 'type', 'role', 'status', 'assertion', 'evidence']);
 
 /** 标注槽位 predicate 的归一：去首尾空白、转小写、空白与连字符（含连续）换成单个下划线。 */
 export function normalizePredicateSlot(p) {
@@ -155,13 +166,16 @@ function err(code, detail) {
 
 /**
  * 校验一遍标注（06 §2.1「导入校验」）：逐条 fail-closed——任何一条无效只丢那一条并计数，不拖垮整个场景。
- * @param {Array<{scenarioId, claims, shouldReject}>} annotations 标注行（每场景一行）
+ * @param {Array<{scenarioId, claims, shouldReject}>} annotations 标注行（每场景一行；scenarioId 只在行级）
  * @param {Array} blindRows 盲评包行（projectBlindRows 输出）
  * @param {{pass?: 'A'|'B'}} opts
- * @returns {{pass, valid: Array, invalid: Array<{scenarioId, index, errors}>, stats}}
- *   valid 里除合法 claim（赋 goldId/language/sourcePass/scope）外，还含 shouldReject 行的
- *   { scenarioId, kind: 'scenario-reject', shouldReject, language, sourcePass } 标记（供 compare/adjudicate 读取）。
- *   invalid[].index 为该 claim 在标注行内的下标；行级错误（重复行 / 未知场景 / 空行）index = -1。
+ * @returns {{pass, valid: Array, invalid: Array<{scenarioId, index, errors}>, deduped: Array, stats}}
+ *   valid 里除合法 claim 外，还含 shouldReject 行的 { scenarioId, kind: 'scenario-reject', … } 标记（供 compare/adjudicate 读取）。
+ *   通过的 claim 盖上行级 scenarioId 并走白名单（goldId / scenarioId / claim / type / role / status / scope / language /
+ *   sourcePass / assertion / evidence，predicate 归一过的加 predicateNormalized 标记）；输入自带 scenarioId 且与行不一致 →
+ *   scenario-mismatch 无效；多余字段剥离并计入 stats.extraFields。同遍判定键去重只留先出现的，被丢条目连同 goldId 留档 deduped。
+ *   invalid[].index 为该 claim 在标注行内的下标；行级错误（重复行 / 未知场景 / 空行）index = -1，并计入 stats.rowErrors。
+ *   重复行的判定只针对产出过有效条目（claim 或 marker）的行：首行残缺（没产出任何有效条目）时，同场景的下一个完整行照常处理。
  */
 export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
   const blindBySid = new Map((blindRows ?? []).map((r) => [r?.scenarioId, r]));
@@ -174,10 +188,13 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
     dedup: 0,
     rejectRows: 0,
     duplicateRows: 0,
+    rowErrors: 0,
+    extraFields: 0,
     byErrorCode: {},
   };
   const valid = [];
   const invalid = [];
+  const deduped = [];
   const seenScenarios = new Set();
   const acceptedByScenario = new Map();
   const goldSeq = new Map();
@@ -188,6 +205,9 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
   const checkClaim = (sid, events, c, ci) => {
     const errors = [];
     if (typeof c?.claim !== 'string' || !c.claim.trim()) errors.push(err('missing-claim', `${sid} 第 ${ci} 条 claim 必须是非空字符串`));
+    if (typeof c?.claim === 'string' && c.claim.trim() && [...c.claim].length > CLAIM_MAX_CHARS) {
+      errors.push(err('claim-too-long', `${sid} 第 ${ci} 条 claim 超过 ${CLAIM_MAX_CHARS} 字符上限（实际 ${[...c.claim].length}）`));
+    }
     const evidence = Array.isArray(c?.evidence) ? c.evidence : null;
     if (!evidence || evidence.length === 0) {
       errors.push(err('empty-evidence', `${sid} 第 ${ci} 条 evidence 必须是非空数组`));
@@ -203,8 +223,8 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
         }
         const text = events.get(ev.eventId);
         const quote = ev?.quote;
-        if (typeof quote !== 'string' || quote.length === 0) {
-          errors.push(err('empty-quote', `${sid} 第 ${ci} 条 evidence[${ei}] 的 quote 必须是非空字符串`));
+        if (typeof quote !== 'string' || quote.trim().length === 0) {
+          errors.push(err('empty-quote', `${sid} 第 ${ci} 条 evidence[${ei}] 的 quote 必须是含非空白字符的字符串`));
           continue;
         }
         if (!text.includes(quote)) {
@@ -222,8 +242,18 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
     if (!SPEECH_ACT_ENUM.has(c?.assertion?.speechAct)) errors.push(err('bad-speechact', `${sid} 第 ${ci} 条 assertion.speechAct 非法：${JSON.stringify(c?.assertion?.speechAct ?? null)}`));
     if (!SPEAKER_ENUM.has(c?.assertion?.speaker)) errors.push(err('bad-speaker', `${sid} 第 ${ci} 条 assertion.speaker 非法：${JSON.stringify(c?.assertion?.speaker ?? null)}`));
     if (typeof c?.assertion?.negated !== 'boolean') errors.push(err('bad-negated', `${sid} 第 ${ci} 条 assertion.negated 必须是布尔`));
+    const subj = c?.assertion?.subject;
+    if (subj != null && typeof subj !== 'string') errors.push(err('bad-subject', `${sid} 第 ${ci} 条 assertion.subject 必须是字符串或 null`));
+    const val = c?.assertion?.value;
+    if (val != null && typeof val !== 'string') errors.push(err('bad-value', `${sid} 第 ${ci} 条 assertion.value 必须是字符串或 null`));
     if (typeof c?.claim === 'string' && c.claim.trim() && !isAtomic(c.claim)) {
       errors.push(err('non-atomic', `${sid} 第 ${ci} 条 claim 违反 granularity@v2 原子性（命中 S1/S1b/S2/S3/S6b 或含句内句读）`));
+    }
+    const sa = c?.assertion?.speechAct;
+    if (SPEECH_ACT_ENUM.has(sa)) {
+      for (const rule of COMBO_RULES) {
+        if (rule.when === sa && !rule.ok(c)) errors.push(err('combo-violation', `${sid} 第 ${ci} 条 组合约束：${rule.require}`));
+      }
     }
     let normalizedPredicate = null;
     const rawPredicate = c?.assertion?.predicate;
@@ -240,53 +270,74 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
     const sid = typeof row?.scenarioId === 'string' ? row.scenarioId : null;
     const claims = Array.isArray(row?.claims) ? row.claims : null;
     stats.input += claims ? claims.length : 0;
+    let rowHadError = false;
+    let rowProducedValid = false;
     if (!sid || !blindBySid.has(sid)) {
+      rowHadError = true;
       stats.invalid += claims ? claims.length : 1;
       for (const [ci] of (claims ?? [null]).entries()) {
         invalid.push({ scenarioId: sid ?? row?.scenarioId ?? null, index: claims ? ci : -1, errors: [err('unknown-scenario', `场景 ${JSON.stringify(sid ?? row?.scenarioId ?? null)} 不在盲评包中，整行无效（标注行 ${rowIdx + 1}）`)] });
         tally('unknown-scenario');
       }
+      stats.rowErrors += 1;
       continue;
     }
     if (seenScenarios.has(sid)) {
+      rowHadError = true;
       stats.duplicateRows += 1;
       stats.invalid += claims ? claims.length : 0;
       for (const [ci] of (claims ?? []).entries()) {
         invalid.push({ scenarioId: sid, index: ci, errors: [err('duplicate-scenario-row', `场景 ${sid} 重复标注行（标注行 ${rowIdx + 1}），后来的行整行无效`)] });
         tally('duplicate-scenario-row');
       }
+      stats.rowErrors += 1;
       continue;
     }
-    seenScenarios.add(sid);
     const blindRow = blindBySid.get(sid);
     const events = new Map((blindRow?.events ?? []).map((e) => [e?.eventId, typeof e?.text === 'string' ? e.text : '']));
     const sr = row?.shouldReject;
     const hasReason = typeof sr === 'string' && sr.trim().length > 0;
     if (sr != null && !hasReason) {
+      rowHadError = true;
       invalid.push({ scenarioId: sid, index: -1, errors: [err('bad-should-reject', `${sid} 的 shouldReject 必须是非空理由字符串或 null`)] });
       tally('bad-should-reject');
     }
     if (hasReason && claims && claims.length > 0) {
+      rowHadError = true;
       stats.invalid += claims.length;
       for (const [ci] of claims.entries()) {
         invalid.push({ scenarioId: sid, index: ci, errors: [err('reject-with-claims', `${sid} 的 shouldReject 与 claims 互斥，本行 claim 全部无效`)] });
         tally('reject-with-claims');
       }
+      stats.rowErrors += 1;
       continue;
     }
     if (hasReason && (!claims || claims.length === 0)) {
       stats.rejectRows += 1;
       valid.push({ scenarioId: sid, kind: 'scenario-reject', shouldReject: sr.trim(), language: blindRow?.language ?? null, sourcePass: pass });
+      rowProducedValid = true;
+      seenScenarios.add(sid);
       continue;
     }
     if (!claims || claims.length === 0) {
+      rowHadError = true;
       invalid.push({ scenarioId: sid, index: -1, errors: [err('missing-should-reject-or-claims', `${sid} 既无 claims 也无 shouldReject 理由（无可记命题必须给理由）`)] });
       tally('missing-should-reject-or-claims');
+      stats.rowErrors += 1;
       continue;
     }
     if (!acceptedByScenario.has(sid)) acceptedByScenario.set(sid, []);
     const accepted = acceptedByScenario.get(sid);
     for (const [ci, c] of claims.entries()) {
+      for (const k of Object.keys(c ?? {})) {
+        if (!ALLOWED_INPUT_CLAIM_KEYS.has(k)) stats.extraFields += 1;
+      }
+      if (c != null && c.scenarioId != null && c.scenarioId !== sid) {
+        stats.invalid += 1;
+        invalid.push({ scenarioId: sid, index: ci, errors: [err('scenario-mismatch', `${sid} 第 ${ci} 条 claim 自带 scenarioId ${JSON.stringify(c.scenarioId)} 与所在行不一致`)] });
+        tally('scenario-mismatch');
+        continue;
+      }
       const { errors, normalizedPredicate } = checkClaim(sid, events, c, ci);
       if (errors.length > 0) {
         stats.invalid += 1;
@@ -294,30 +345,46 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
         for (const e of errors) tally(e.code);
         continue;
       }
-      const claim = structuredClone(c);
-      claim.scope = blindRow?.source?.scope ?? null;
-      if (normalizedPredicate != null && normalizedPredicate !== claim.assertion.predicate) {
-        claim.assertion.predicate = normalizedPredicate;
+      // 输出走白名单：只留文档字段 + validate 赋的 goldId/scope/language/sourcePass + 归一标记
+      const draft = {
+        scenarioId: sid,
+        claim: c.claim,
+        type: c.type,
+        role: c.role,
+        status: c.status,
+        scope: blindRow?.source?.scope ?? null,
+        language: blindRow?.language ?? null,
+        sourcePass: pass,
+        assertion: structuredClone(c.assertion ?? {}),
+        evidence: structuredClone(c.evidence),
+      };
+      if (normalizedPredicate != null && normalizedPredicate !== c.assertion.predicate) {
+        draft.assertion.predicate = normalizedPredicate;
+        draft.predicateNormalized = true;
         stats.normalized += 1;
-      }
-      // 同一遍内判定键去重（06 §2.1：I1 视为同一条，只留先出现的并记 dedup）
-      const key = judgementKey({ ...claim, scope: claim.scope });
-      const keyComplete = KEY_FIELDS.every((k) => key[k] !== null);
-      if (keyComplete && accepted.some((prev) => sameClaim(claim, prev) === 'same')) {
-        stats.dedup += 1;
-        continue;
       }
       const seq = (goldSeq.get(sid) ?? 0) + 1;
       goldSeq.set(sid, seq);
-      claim.goldId = `${sid}-${pass}${String(seq).padStart(2, '0')}`;
-      claim.language = blindRow?.language ?? null;
-      claim.sourcePass = pass;
-      valid.push(claim);
-      accepted.push(claim);
+      const goldId = `${sid}-${pass}${String(seq).padStart(2, '0')}`;
+      // 同一遍内判定键去重（06 §2.1：I1 视为同一条，只留先出现的并记 dedup；被丢条目连同 goldId 留档 deduped）
+      const key = judgementKey(draft);
+      const keyComplete = KEY_FIELDS.every((k) => key[k] !== null);
+      const prev = keyComplete ? accepted.find((p) => sameClaim(draft, p) === 'same') : null;
+      if (prev) {
+        stats.dedup += 1;
+        deduped.push({ goldId: prev.goldId ?? null, droppedGoldId: goldId, droppedClaim: draft });
+        continue;
+      }
+      draft.goldId = goldId;
+      valid.push(draft);
+      accepted.push(draft);
+      rowProducedValid = true;
       stats.valid += 1;
     }
+    if (rowProducedValid) seenScenarios.add(sid);
+    if (rowHadError) stats.rowErrors += 1;
   }
-  return { pass, valid, invalid, stats };
+  return { pass, valid, invalid, deduped, stats };
 }
 
 // —— 3. 比对（判定键，唯一实现 sameClaim）——
@@ -327,11 +394,13 @@ const CONFLICT_RE = /^conflict-/u;
 /**
  * 一对 claim（A 遍 × B 遍）的关系（06 §2.1「比对与裁决」/ §1.1.4 判定键）：
  *   confirmed/basis=key    判定键四字段齐全且 sameClaim === 'same'（I1）
- *   confirmed/basis=text   判定键不全（任一侧有 null）但 normalizeClaim 后命题文本相等
- *   conflict-speechact     判定键四字段齐全且全等，但 speechAct / negated 不同（I2；键不全不算冲突）
+ *   confirmed/basis=text   判定键不全（任一侧有 null）、归一化命题文本相等且 speechAct / negated 一致；
+ *                          文本相等但语气不同 → conflict-speechact（不确认）
+ *   conflict-speechact     判定键逐项相等且两侧 subject / predicate 都非空、只有 speechAct / negated 不同（I2；
+ *                          键不全或只有主体不算冲突）；或文本相等而语气不同
  *   conflict-value         scope+subject+predicate 相同（都非空）而 value 不同（两边都非空）
  *   subsumed               一侧判定键字段缺失、另一侧有值（I3）
- *   different              其余（含：键部分相等但文本不同 → 按不同条处理）
+ *   different              其余（含：全空键只有主体相等 → different）
  * 优先级：confirmed 优先，其次 conflict-*，再次 subsumed（与 comparePasses 的 fate 一致）。
  */
 export function pairRelation(a, b) {
@@ -343,11 +412,16 @@ export function pairRelation(a, b) {
   if (sc === 'same' && aFull && bFull) return { relation: 'confirmed', basis: 'key' };
   const normA = normalizeClaim(a?.claim ?? '');
   const normB = normalizeClaim(b?.claim ?? '');
-  if ((!aFull || !bFull) && normA !== '' && normA === normB) return { relation: 'confirmed', basis: 'text' };
+  const textEq = normA !== '' && normA === normB;
+  const toneEq = normalizeText(a?.assertion?.speechAct ?? '') === normalizeText(b?.assertion?.speechAct ?? '')
+    && (a?.assertion?.negated === true) === (b?.assertion?.negated === true);
+  if (textEq && toneEq && (!aFull || !bFull)) return { relation: 'confirmed', basis: 'text' };
+  if (textEq && !toneEq) return { relation: 'conflict-speechact' };
   const keysEqual = KEY_FIELDS.every((k) => ka[k] === kb[k]);
-  // I2 只对判定键齐全的两条成立：键不全时 null === null 也会让 keysEqual 为真，
+  // I2 需要两侧 subject 与 predicate 都非空：全空键 / 只有主体相等时 null === null 也会让 keysEqual 为真，
   // 两条毫无关系的命题不能仅凭 speechAct / negated 不同就被判成冲突、踢出参考集
-  if (keysEqual && aFull && bFull && sc === 'different') return { relation: 'conflict-speechact' };
+  const subjPredReady = ka.subject !== null && kb.subject !== null && ka.predicate !== null && kb.predicate !== null;
+  if (keysEqual && subjPredReady && sc === 'different') return { relation: 'conflict-speechact' };
   const sspEqual = ['scope', 'subject', 'predicate'].every((k) => ka[k] !== null && ka[k] === kb[k]);
   if (sspEqual && ka.value !== null && kb.value !== null && ka.value !== kb.value) return { relation: 'conflict-value' };
   if (sc === 'subsumed') return { relation: 'subsumed' };
@@ -373,6 +447,10 @@ const FIELD_GETTERS = [
   ['assertion.speaker', (c) => c?.assertion?.speaker ?? null],
   ['assertion.speechAct', (c) => c?.assertion?.speechAct ?? null],
   ['assertion.negated', (c) => c?.assertion?.negated ?? null],
+  // 判定键字段：basis=key 的配对这些必然相等（不会产生条目）；basis=text 时可能分歧，必须逐项记（value=null vs 有值）
+  ['assertion.subject', (c) => c?.assertion?.subject ?? null],
+  ['assertion.predicate', (c) => c?.assertion?.predicate ?? null],
+  ['assertion.value', (c) => c?.assertion?.value ?? null],
 ];
 
 function fieldDisagreements(a, b) {
@@ -383,7 +461,10 @@ function groupEntries(entries) {
   const claims = new Map();
   const rejects = new Map();
   for (const e of entries ?? []) {
-    if (!e || typeof e.scenarioId !== 'string') continue;
+    if (!e || typeof e.scenarioId !== 'string' || e.scenarioId === '') {
+      // fail-closed：缺 scenarioId 的条目说明上游没盖章（R1 的静默空参考集正是从这里漏走的），直接抛错
+      throw new Error(`比对条目缺 scenarioId：${JSON.stringify(e?.goldId ?? e?.claim ?? e ?? null)}`);
+    }
     if (e.kind === 'scenario-reject') {
       if (!rejects.has(e.scenarioId)) rejects.set(e.scenarioId, e);
       continue;
@@ -465,10 +546,11 @@ export function comparePasses(passA, passB) {
 
 /**
  * 记录化裁决（06 §2.1）：参考集 = confirmedByBoth ∪ singleSided（并集）。
+ * 不变量：fate 为 conflict 的 claim 不进 gold（即使它与另一条是 subsumed），任一 claim 不同时出现在 gold 与 unresolved。
  * @param {object} compared comparePasses 输出
- * @param {{dedupA?: number, dedupB?: number}} opts 两遍 validate 的判定键去重计数（写入 stats.dedup）
+ * @param {{dedupA?: number, dedupB?: number, dedupSource?: string}} opts 两遍 validate 的判定键去重计数与来源（写入 stats）
  */
-export function adjudicate(compared, { dedupA = 0, dedupB = 0 } = {}) {
+export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'zero' } = {}) {
   const scenarios = [];
   const stats = {
     scenarioCount: 0,
@@ -478,6 +560,7 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0 } = {}) {
     unresolved: 0,
     granularityDisagreements: 0,
     dedup: (dedupA ?? 0) + (dedupB ?? 0),
+    dedupSource: dedupSource ?? 'zero',
     shouldRejectScenarios: 0,
   };
   for (const sc of compared?.scenarios ?? []) {
@@ -505,8 +588,11 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0 } = {}) {
     for (const p of sc.subsumedPairs ?? []) {
       const aEntry = sc.claimsA[p.aIdx];
       const bEntry = sc.claimsB[p.bIdx];
-      if (p.atomicA) addGold(`A${p.aIdx}`, aEntry, { confirmedByBoth: false, sourcePass: 'A' });
-      if (p.atomicB) addGold(`B${p.bIdx}`, bEntry, { confirmedByBoth: false, sourcePass: 'B' });
+      // R5：fate 为 conflict 的 claim 不进 gold——它已经在 unresolved 里留档，不能经 subsumed 旁路进参考集
+      const aFateConflict = CONFLICT_RE.test(sc.fateA?.[p.aIdx]?.relation ?? '');
+      const bFateConflict = CONFLICT_RE.test(sc.fateB?.[p.bIdx]?.relation ?? '');
+      if (p.atomicA && !aFateConflict) addGold(`A${p.aIdx}`, aEntry, { confirmedByBoth: false, sourcePass: 'A' });
+      if (p.atomicB && !bFateConflict) addGold(`B${p.bIdx}`, bEntry, { confirmedByBoth: false, sourcePass: 'B' });
       granularityDisagreements.push({
         aGoldId: aEntry?.goldId ?? null,
         bGoldId: bEntry?.goldId ?? null,
@@ -521,6 +607,14 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0 } = {}) {
       a: structuredClone(sc.claimsA[p.aIdx]),
       b: structuredClone(sc.claimsB[p.bIdx]),
     }));
+    // 裁决不变量：任一 claim 不得同时出现在 gold 与 unresolved
+    const goldIds = new Set(gold.map((g) => g.goldId ?? `#${g.claim ?? JSON.stringify(g).slice(0, 64)}`));
+    for (const u of unresolved) {
+      for (const side of [u.a, u.b]) {
+        const id = side?.goldId ?? `#${side?.claim ?? JSON.stringify(side).slice(0, 64)}`;
+        if (goldIds.has(id)) throw new Error(`裁决不变量被破坏：claim ${id} 同时出现在 gold 与 unresolved（场景 ${sc.scenarioId}）`);
+      }
+    }
     // shouldReject：两遍都 claims 为空且都给了理由 → 场景应拒（理由取 A）；只有一遍为空 → 不算，另一遍按 singleSided 进 gold。
     const bothEmpty = (sc.claimsA?.length ?? 0) === 0 && (sc.claimsB?.length ?? 0) === 0;
     const shouldReject = bothEmpty && sc.rejectA && sc.rejectB ? sc.rejectA : null;
@@ -543,7 +637,7 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0 } = {}) {
  * 生成 goldset-v2 产物。场景列表 = 语料 ∪ 裁决结果的并集（按 scenarioId 排序）；
  * contentDigest = sha256(canonicalJson(scenarios))，与 generatedAt / annotators 无关。
  */
-export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt }) {
+export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, allowSameFamily = false }) {
   if (!Array.isArray(scenarios)) throw new Error('scenarios 必须是语料场景数组');
   if (!adjudicated || !Array.isArray(adjudicated.scenarios)) throw new Error('adjudicated 缺 scenarios（先跑 adjudicate）');
   if (!Array.isArray(annotators)) throw new Error('annotators 必须是 [{pass, family, model}] 数组');
@@ -556,6 +650,9 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt }
     passSet.add(a.pass);
   }
   if (passSet.size !== 2) throw new Error('annotators 必须同时覆盖 A 与 B 两个不同模型族');
+  if (!allowSameFamily && annotators[0].family === annotators[1].family) {
+    throw new Error(`两遍 family 相同（${annotators[0].family}）：model-dual-blinded 要求不同模型族，确需放行用 --allow-same-family`);
+  }
   const corpusBySid = new Map(scenarios.map((s) => [s?.scenarioId, s]));
   const adjBySid = new Map(adjudicated.scenarios.map((s) => [s?.scenarioId, s]));
   const sids = [...new Set([...corpusBySid.keys(), ...adjBySid.keys()])].sort();
@@ -615,6 +712,7 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt }
     unresolved: unresolvedTotal,
     granularityDisagreements: granTotal,
     dedup: adjudicated.stats?.dedup ?? 0,
+    dedupSource: adjudicated.stats?.dedupSource ?? 'zero',
     goldPerScenario,
     embeddedGoldOverlap: { method: 'normalizeClaim-text', corpusGoldTotal, v2GoldTotal: goldTotal, matchedInV2, matchedInCorpus },
     scenariosWithShouldReject: rejectScenarios,
@@ -635,7 +733,9 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt }
 }
 
 /**
- * fail-closed 读取 goldset：缺文件 / 解析失败 / 缺 scenarios / goldsetVersion 不是 goldset-v2 → 抛错。
+ * fail-closed 读取 goldset：缺文件 / 解析失败 / 缺 scenarios / goldsetVersion 不是 goldset-v2 /
+ * policy 不是 union-policy@v2 / contentDigest 与 scenarios 重算不符 / scenarioId 重复 /
+ * gold 不是数组或条目缺 goldId / gold 与 unresolved 相交 → 抛错。
  * goldOf / unresolvedOf 对不在集合里的 scenarioId 返回空数组（成员资格用 scenarioIds 判断）。
  */
 export function loadGoldset(file) {
@@ -655,7 +755,34 @@ export function loadGoldset(file) {
   if (data.goldsetVersion !== GOLDSET_VERSION) {
     throw new Error(`goldsetVersion 不是 ${GOLDSET_VERSION}：${JSON.stringify(data.goldsetVersion ?? null)}（${file}）`);
   }
-  const bySid = new Map(data.scenarios.map((s) => [s?.scenarioId, s]));
+  if (data.policy !== POLICY_VERSION) {
+    throw new Error(`policy 不是 ${POLICY_VERSION}：${JSON.stringify(data.policy ?? null)}（${file}）`);
+  }
+  const recomputed = createHash('sha256').update(canonicalJson(data.scenarios)).digest('hex');
+  if (data.contentDigest !== recomputed) {
+    throw new Error(`contentDigest 校验失败：声明 ${JSON.stringify(data.contentDigest ?? null)}，按 scenarios 重算 ${recomputed}（${file}）`);
+  }
+  const bySid = new Map();
+  for (const s of data.scenarios) {
+    if (!s || typeof s.scenarioId !== 'string' || s.scenarioId === '') throw new Error(`goldset 场景缺 scenarioId（${file}）`);
+    if (bySid.has(s.scenarioId)) throw new Error(`goldset 场景 scenarioId 重复：${s.scenarioId}（${file}）`);
+    if (!Array.isArray(s.gold)) throw new Error(`goldset 场景 ${s.scenarioId} 的 gold 不是数组（${file}）`);
+    for (const g of s.gold) {
+      if (!g || typeof g.goldId !== 'string' || !g.goldId) throw new Error(`goldset 场景 ${s.scenarioId} 的 gold 条目缺 goldId（${file}）`);
+    }
+    if (!Array.isArray(s.unresolved ?? [])) throw new Error(`goldset 场景 ${s.scenarioId} 的 unresolved 不是数组（${file}）`);
+    bySid.set(s.scenarioId, s);
+  }
+  for (const s of data.scenarios) {
+    const goldIds = new Set((s.gold ?? []).map((g) => g.goldId));
+    for (const u of s.unresolved ?? []) {
+      for (const side of [u?.a, u?.b]) {
+        if (side?.goldId != null && goldIds.has(side.goldId)) {
+          throw new Error(`goldset 场景 ${s.scenarioId} 的 gold 与 unresolved 相交：${side.goldId}（${file}）`);
+        }
+      }
+    }
+  }
   const { scenarios: _scenarios, ...meta } = data;
   return {
     meta,
@@ -718,12 +845,16 @@ function fail2(msg) {
   process.exit(2);
 }
 
-function parseSubArgs(rest, allowed) {
+function parseSubArgs(rest, allowed, boolFlags = new Set()) {
   const out = {};
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
     const key = arg.startsWith('--') ? arg.slice(2) : null;
     if (!key || !allowed.includes(key)) fail2(`未知选项: ${arg}（合法：${allowed.map((a) => `--${a}`).join(' ')}）`);
+    if (boolFlags.has(key)) {
+      out[key] = true;
+      continue;
+    }
     const v = rest[i + 1];
     if (v === undefined || v.startsWith('--')) fail2(`选项 --${key} 缺值`);
     out[key] = v;
@@ -763,19 +894,53 @@ function parseAnnotators(value) {
   return parsed;
 }
 
-function readDedup(dir, pass) {
-  try {
-    const report = JSON.parse(readFileSync(join(dir, `pass${pass}.report.json`), 'utf8'));
-    const n = Number(report?.stats?.dedup ?? 0);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch {
-    return 0;
+function readDedupReports(aFile, bFile) {
+  const readReport = (file, expectedPass) => {
+    try {
+      const report = JSON.parse(readFileSync(file, 'utf8'));
+      if (report?.pass !== expectedPass) return null; // dedup 只从与 --pass 一致的 report 读
+      const n = Number(report?.stats?.dedup ?? 0);
+      return {
+        dedup: Number.isFinite(n) && n > 0 ? n : 0,
+        blindDigest: typeof report?.blind?.digest === 'string' ? report.blind.digest : null,
+      };
+    } catch {
+      return null;
+    }
+  };
+  const ra = readReport(join(dirname(aFile), 'passA.report.json'), 'A');
+  const rb = readReport(join(dirname(bFile), 'passB.report.json'), 'B');
+  if (ra && rb && ra.blindDigest !== null && ra.blindDigest === rb.blindDigest) {
+    return { dedupA: ra.dedup, dedupB: rb.dedup, dedupSource: 'reports' };
+  }
+  return null;
+}
+
+function resolveDedup(aFile, bFile, args) {
+  const explicit = args['dedup-a'] != null || args['dedup-b'] != null;
+  if (explicit) {
+    const na = Number(args['dedup-a'] ?? 0);
+    const nb = Number(args['dedup-b'] ?? 0);
+    if (!Number.isFinite(na) || !Number.isFinite(nb) || na < 0 || nb < 0) fail2('--dedup-a / --dedup-b 必须是非负整数');
+    return { dedupA: na, dedupB: nb, dedupSource: 'explicit' };
+  }
+  const fromReports = readDedupReports(aFile, bFile);
+  if (fromReports) return fromReports;
+  // 都没有（report 缺失 / pass 不一致 / blindDigest 对不上）→ 记 0 并标注
+  return { dedupA: 0, dedupB: 0, dedupSource: 'zero' };
+}
+
+function assertSidePass(entries, side, file) {
+  for (const e of entries ?? []) {
+    if (e?.sourcePass !== side) {
+      fail2(`${file} 的条目 sourcePass=${JSON.stringify(e?.sourcePass ?? null)} 与 --${side.toLowerCase()} 不符（--a/--b 是否对调？goldId ${JSON.stringify(e?.goldId ?? null)}）`);
+    }
   }
 }
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const usage = '用法：node goldset-v2.mjs <export|validate|build> [--corpus dir] [--out dir] [--pass A|B] [--annotations file] [--blind file] [--a file] [--b file] [--annotators json]';
+  const usage = '用法：node goldset-v2.mjs <export|validate|build> [--corpus dir] [--out dir] [--pass A|B] [--annotations file] [--blind file] [--a file] [--b file] [--annotators json] [--dedup-a n] [--dedup-b n] [--allow-same-family]';
   if (!cmd) fail2(usage);
   if (cmd === 'export') {
     const args = parseSubArgs(rest, ['corpus', 'out']);
@@ -790,21 +955,38 @@ async function main() {
     requireArgs(args, ['pass', 'annotations', 'blind']);
     const pass = String(args.pass).toUpperCase();
     if (pass !== 'A' && pass !== 'B') fail2(`--pass 必须是 A 或 B（实际 ${args.pass}）`);
+    const blindText = readFileSync(args.blind, 'utf8');
     const result = validatePass(loadJsonlFile(args.annotations), loadJsonlFile(args.blind), { pass });
     const outDir = args.out ?? 'pilot/p1b/out/goldset-v2';
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, `pass${pass}.valid.jsonl`), result.valid.map((e) => JSON.stringify(e)).join('\n') + (result.valid.length > 0 ? '\n' : ''));
-    writeFileSync(join(outDir, `pass${pass}.report.json`), `${JSON.stringify({ pass: result.pass, stats: result.stats, invalid: result.invalid }, null, 2)}\n`);
-    console.log(JSON.stringify({ ok: true, pass, valid: result.stats.valid, invalid: result.stats.invalid, dedup: result.stats.dedup, normalized: result.stats.normalized, rejectRows: result.stats.rejectRows, out: outDir }));
+    const blindDigest = createHash('sha256').update(blindText).digest('hex');
+    writeFileSync(join(outDir, `pass${pass}.report.json`), `${JSON.stringify({ pass: result.pass, stats: result.stats, invalid: result.invalid, blind: { digest: blindDigest } }, null, 2)}\n`);
+    console.log(JSON.stringify({ ok: true, pass, valid: result.stats.valid, invalid: result.stats.invalid, dedup: result.stats.dedup, normalized: result.stats.normalized, rejectRows: result.stats.rejectRows, rowErrors: result.stats.rowErrors, extraFields: result.stats.extraFields, out: outDir }));
     return;
   }
   if (cmd === 'build') {
-    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'annotators', 'out']);
+    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'annotators', 'out', 'dedup-a', 'dedup-b', 'allow-same-family'], new Set(['allow-same-family']));
     requireArgs(args, ['a', 'b', 'annotators']);
     const corpusDir = args.corpus ?? 'pilot/p1a/corpus';
-    const compared = comparePasses(loadJsonlFile(args.a), loadJsonlFile(args.b));
-    const adj = adjudicate(compared, { dedupA: readDedup(dirname(args.a), 'A'), dedupB: readDedup(dirname(args.b), 'B') });
-    const goldset = buildGoldset({ scenarios: loadCorpus(corpusDir), adjudicated: adj, annotators: parseAnnotators(args.annotators), generatedAt: new Date().toISOString() });
+    const entriesA = loadJsonlFile(args.a);
+    const entriesB = loadJsonlFile(args.b);
+    assertSidePass(entriesA, 'A', args.a);
+    assertSidePass(entriesB, 'B', args.b);
+    const compared = comparePasses(entriesA, entriesB);
+    const dedup = resolveDedup(args.a, args.b, args);
+    const adj = adjudicate(compared, dedup);
+    const scenarios = loadCorpus(corpusDir);
+    const goldset = buildGoldset({ scenarios, adjudicated: adj, annotators: parseAnnotators(args.annotators), generatedAt: new Date().toISOString(), allowSameFamily: args['allow-same-family'] === true });
+    if (goldset.stats.gold === 0) {
+      process.stderr.write('build 拒绝产出：gold 总数为 0（按文档格式标注的 claim 未盖章 scenarioId 或两遍标注全空）——先检查 validate 的 passX.valid.jsonl\n');
+      process.exit(1);
+    }
+    const unannotatedRatio = goldset.stats.scenarioCount === 0 ? 1 : goldset.stats.scenariosWithoutAnnotations / goldset.stats.scenarioCount;
+    if (unannotatedRatio > 0.2) {
+      process.stderr.write(`build 拒绝产出：未标注场景占比 ${(unannotatedRatio * 100).toFixed(1)}% > 20%（${goldset.stats.scenariosWithoutAnnotations}/${goldset.stats.scenarioCount}）——参考集覆盖不全\n`);
+      process.exit(1);
+    }
     const outDir = args.out ?? 'pilot/p1b/out/goldset-v2';
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, 'compare.json'), `${JSON.stringify(compared, null, 2)}\n`);
@@ -822,6 +1004,8 @@ async function main() {
       singleSided: goldset.stats.singleSided.total,
       unresolved: goldset.stats.unresolved,
       shouldRejectScenarios: goldset.stats.scenariosWithShouldReject,
+      dedup: goldset.stats.dedup,
+      dedupSource: goldset.stats.dedupSource,
       contentDigest: goldset.contentDigest,
     }));
     return;

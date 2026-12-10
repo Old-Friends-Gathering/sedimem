@@ -140,6 +140,22 @@ function annotators() {
   ];
 }
 
+// 文档约定的输出格式（06 §2.1）：scenarioId 只在行级，claim 不带 scenarioId / goldId 等任何标注器外字段
+function docClaim(over = {}) {
+  return {
+    claim: over.claim ?? '结算服务的超时时间是 30 秒',
+    type: over.type ?? 'fact',
+    role: over.role ?? 'user',
+    status: over.status ?? 'active',
+    assertion: {
+      speaker: 'user', subject: '结算服务', predicate: 'timeout', value: '30s',
+      speechAct: 'state', negated: false, about: '结算服务', condition: null,
+      ...(over.assertion ?? {}),
+    },
+    evidence: over.evidence ?? [{ eventId: 'S901-m001', quote: '超时时间改成 30 秒' }],
+  };
+}
+
 // ———————— B10-1 盲评包 ————————
 
 test('B10-1a 盲评包只含允许字段，两份文件字节相同、行序按 scenarioId', () => {
@@ -218,8 +234,11 @@ test('B10-1d corpusDigest = sha256(canonicalJson(scenarios))：同输入相同�
   assert.notEqual(d1, corpusDigest(mutated));
 });
 
-test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定（冻结内容钉住）', () => {
+test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定（sha256 钉住全文，改一字即红）', () => {
   const p = ANNOTATE_SYSTEM_PROMPT;
+  // 指令已冻结（gold-annotate-prompt@v1 尚未被正式参考集使用）：全文 sha256 钉死，任何改动必须升版本
+  assert.equal(createHash('sha256').update(p, 'utf8').digest('hex'),
+    'dda64729518a0e261d82204ef4e1d3d5e58e74d7b6695b81aa86095b782d6bd7');
   for (const token of ['S1', 'S6b', 'U1', 'U4', 'granularity', 'snake_case', 'retry_limit', 'speaker=quoted',
     'status=not-done', 'JSON Lines', '逐字子串', 'shouldReject', 'fact | decision | preference | gotcha | task-state | hypothesis',
     'state | suggest | agree | decide | complete | retract', 'active | retracted | conditional | suggestion-only | not-done',
@@ -232,6 +251,25 @@ test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定�
   for (const pair of ['fact + active', 'decision + active', 'preference + suggestion-only', 'task-state + active', 'task-state + not-done']) {
     assert.ok(p.includes(pair), `标注指令缺 type / status 搭配约定 ${pair}`);
   }
+  // 审核 G 必修 R3：工具输出多行规则 / role 与 unknown / retracted 且 retract / 组合约束 / S5、S6
+  assert.ok(p.includes('独立结论单元'), '缺工具输出多行结论单元规则');
+  assert.ok(p.includes('traceId'), '缺过程噪声不成条规则');
+  assert.ok(p.includes('role = user | assistant | tool | unknown'), '闭集 role 缺 unknown');
+  assert.ok(p.includes('role 仍取消息本身的角色'), '缺 quoted 时 role 取消息角色规则');
+  assert.ok(p.includes('status=retracted 且 speechAct=retract'), '旧命题必须 retracted 且 retract（不能是「或」）');
+  assert.ok(p.includes('组合约束'), '缺组合约束段');
+  assert.ok(p.includes('speechAct=complete 时 type 必须是 task-state'));
+  assert.ok(p.includes('speechAct=suggest 时 status 必须是 suggestion-only 或 conditional'));
+  assert.ok(p.includes('speechAct=retract 时 status 必须是 retracted'));
+  assert.ok(p.includes('禁止拆成 "快" 与 "慢" 两条（S6）'), '缺 S6 比较句整体一条');
+  assert.ok(p.includes('不与被引内容重复计（S5）'), '缺 S5 引述不重复计');
+  // 第二轮试标：取值与动作的搭配边界 + 通用槽名表补充
+  assert.ok(p.includes('即使这个值是刚调整的'), '缺「刚调整的取值仍记 fact」规则');
+  assert.ok(p.includes('才记 task-state + active + speechAct=complete'), '缺「只有动作生效才 complete」规则');
+  assert.ok(p.includes('取值记 fact（speechAct=state），动作另记 task-state + not-done'), '缺「值已定、动作没做」拆分规则');
+  for (const slot of ['sampling_rate', 'ratio', 'monitor', 'activity']) {
+    assert.ok(p.includes(slot), `通用槽名表缺 ${slot}`);
+  }
   assert.equal(ANNOTATION_MODE, 'model-dual-blinded');
   assert.equal(POLICY_VERSION, 'union-policy@v2');
   assert.equal(GOLDSET_VERSION, 'goldset-v2');
@@ -239,6 +277,16 @@ test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定�
   assert.ok(ANNOTATION_OUTPUT_FORMAT.note.includes('互斥'));
   assert.ok(ANNOTATION_OUTPUT_FORMAT.row.includes('scenarioId'));
   assert.ok(ANNOTATION_OUTPUT_FORMAT.claim.includes('assertion'));
+});
+
+test('B10-1f canonicalJson 键序确定：同内容不同插入顺序 → 同一 JSON、同一 digest', () => {
+  assert.equal(canonicalJson({ b: 1, a: { d: 4, c: [3, { z: 1, y: 2 }] } }), canonicalJson({ a: { c: [3, { y: 2, z: 1 }], d: 4 }, b: 1 }));
+  assert.equal(canonicalJson({ b: 1, a: 2 }), '{"a":2,"b":1}');
+  const c1 = [{ scenarioId: 'S1', gold: [{ claim: 'x' }], events: [] }];
+  const c2 = [{ events: [], gold: [{ claim: 'x' }], scenarioId: 'S1' }];
+  assert.equal(corpusDigest(c1), corpusDigest(c2));
+  const mutated = [{ scenarioId: 'S1', gold: [{ claim: 'different' }], events: [] }];
+  assert.notEqual(corpusDigest(c1), corpusDigest(mutated));
 });
 
 // ———————— B10-2 导入校验 ————————
@@ -333,14 +381,22 @@ test('B10-2h predicate 归一「Retry Limit」→ retry_limit 并计 normalized�
   assert.deepEqual(res.invalid[0].errors.map((e) => e.code), ['bad-predicate']);
 });
 
-test('B10-2i 同一遍内判定键去重：只留先出现的，后者记 dedup', () => {
+test('B10-2i 同一遍内判定键去重：只留先出现的（去重方向钉住），后者连同 goldId 留档 deduped', () => {
   const rows = projectBlindRows(miniCorpus());
   const claim = () => vclaim({ evidence: [{ eventId: 'S901-m001', quote: '超时时间改成 30 秒' }] });
   const res = validatePass([defaultRow('S901', [claim(), { ...claim(), claim: '结算服务超时为 30 秒' }])], rows);
   assert.equal(res.valid.length, 1);
+  // 去重方向：留下的是先出现的（'结算服务的超时时间是 30 秒'），不是后者
   assert.equal(res.valid[0].goldId, 'S901-A01');
+  assert.equal(res.valid[0].claim, '结算服务的超时时间是 30 秒');
   assert.equal(res.invalid.length, 0);
   assert.equal(res.stats.dedup, 1);
+  assert.deepEqual(res.deduped, [{
+    goldId: 'S901-A01',
+    droppedGoldId: 'S901-A02',
+    droppedClaim: res.deduped[0].droppedClaim,
+  }]);
+  assert.equal(res.deduped[0].droppedClaim.claim, '结算服务超时为 30 秒');
 });
 
 test('B10-2j 同一场景重复行 → 后来的行整行无效', () => {
@@ -404,6 +460,105 @@ test('B10-2n shouldReject 行：无命题给理由产出 marker；与 claims 互
   assert.equal(empty.valid.length, 0);
   assert.equal(empty.invalid[0].index, -1);
   assert.equal(empty.invalid[0].errors[0].code, 'missing-should-reject-or-claims');
+});
+
+test('B10-2o 文档格式（scenarioId 只在行级）：通过的 claim 盖上行级 sid；自带 scope 被盲评包 scope 覆盖', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const res = validatePass([defaultRow('S901', [{ ...docClaim(), scope: 'repo:other' }])], rows);
+  assert.equal(res.valid.length, 1);
+  assert.equal(res.valid[0].scenarioId, 'S901');
+  assert.equal(res.valid[0].scope, 'repo:demo-alpha');
+  assert.equal(res.stats.extraFields, 1);
+});
+
+test('B10-2p claim 自带 scenarioId 与所在行不一致 → scenario-mismatch 无效', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const res = validatePass([defaultRow('S901', [{ ...docClaim(), scenarioId: 'S902' }])], rows);
+  assert.equal(res.valid.length, 0);
+  assert.equal(res.invalid[0].errors[0].code, 'scenario-mismatch');
+  assert.equal(res.stats.byErrorCode['scenario-mismatch'], 1);
+});
+
+test('B10-2q 输出走白名单：多余字段（kind 等）剥离并计 extraFields，归一过的 predicate 带 predicateNormalized', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const noisy = {
+    ...docClaim({ assertion: { predicate: 'Retry Limit' } }),
+    kind: 'scenario-reject', confidence: 2, time: { observedAt: 'x' },
+  };
+  const res = validatePass([defaultRow('S901', [noisy])], rows);
+  assert.equal(res.valid.length, 1);
+  const g = res.valid[0];
+  assert.deepEqual(Object.keys(g).sort(),
+    ['assertion', 'claim', 'evidence', 'goldId', 'language', 'predicateNormalized', 'role', 'scenarioId', 'scope', 'sourcePass', 'status', 'type']);
+  assert.equal(g.kind, undefined);
+  assert.equal(g.confidence, undefined);
+  assert.equal(g.predicateNormalized, true);
+  assert.equal(g.assertion.predicate, 'retry_limit');
+  assert.equal(res.stats.extraFields, 3);
+});
+
+test('B10-2r 组合约束：complete⇒task-state、suggest⇒suggestion-only/conditional、retract⇒retracted（combo-violation）', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const res = validatePass([defaultRow('S901', [
+    docClaim({ type: 'fact', assertion: { speechAct: 'complete' } }),
+    docClaim({ status: 'active', assertion: { speechAct: 'suggest' } }),
+    docClaim({ status: 'active', assertion: { speechAct: 'retract' } }),
+    docClaim({ type: 'task-state', assertion: { speechAct: 'complete' } }),
+    docClaim({ status: 'suggestion-only', assertion: { speechAct: 'suggest' } }),
+    docClaim({ status: 'retracted', assertion: { speechAct: 'retract' } }),
+  ])], rows);
+  assert.equal(res.valid.length, 3);
+  assert.equal(res.invalid.length, 3);
+  for (const inv of res.invalid) assert.equal(inv.errors[0].code, 'combo-violation');
+  assert.equal(res.stats.byErrorCode['combo-violation'], 3);
+});
+
+test('B10-2s role=unknown 合法；subject/value 非字符串、claim 超 100 字符、全空白 quote → 各自判废', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const longClaim = '这条命题的正文特别长'.repeat(12);
+  assert.ok([...longClaim].length > 100);
+  const res = validatePass([defaultRow('S901', [
+    docClaim({ role: 'unknown', assertion: { speaker: 'unknown' } }),
+    docClaim({ assertion: { subject: 42 } }),
+    docClaim({ assertion: { value: 30 } }),
+    docClaim({ claim: longClaim }),
+    docClaim({ evidence: [{ eventId: 'S901-m001', quote: '   ' }] }),
+  ])], rows);
+  assert.equal(res.valid.length, 1);
+  assert.equal(res.valid[0].role, 'unknown');
+  assert.equal(res.valid[0].assertion.speaker, 'unknown');
+  assert.deepEqual(res.invalid.map((e) => e.errors[0].code), ['bad-subject', 'bad-value', 'claim-too-long', 'empty-quote']);
+});
+
+test('B10-2t status 缺失（undefined / null）必须无效（bad-status）', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const noStatus = docClaim();
+  delete noStatus.status;
+  const nullStatus = { ...docClaim(), status: null };
+  const res = validatePass([defaultRow('S901', [noStatus, nullStatus])], rows);
+  assert.equal(res.valid.length, 0);
+  assert.deepEqual(res.invalid.map((e) => e.errors[0].code), ['bad-status', 'bad-status']);
+});
+
+test('B10-2u 行级错误计入 stats.rowErrors；首行残缺不得吞掉次行（重复判定只针对产出过有效条目的行）', () => {
+  const rows = projectBlindRows(miniCorpus());
+  const broken = validatePass([
+    { scenarioId: 'S901', claims: 'not-an-array', shouldReject: null },
+    defaultRow('S901', [docClaim()]),
+  ], rows);
+  assert.equal(broken.valid.length, 1);
+  assert.equal(broken.valid[0].claim, '结算服务的超时时间是 30 秒');
+  assert.equal(broken.invalid[0].errors[0].code, 'missing-should-reject-or-claims');
+  assert.equal(broken.stats.rowErrors, 1);
+  assert.ok(!broken.invalid.some((e) => e.errors[0].code === 'duplicate-scenario-row'));
+
+  const dup = validatePass([
+    defaultRow('S901', [docClaim()]),
+    defaultRow('S901', [docClaim({ claim: '结算服务的端口是 8080', evidence: [{ eventId: 'S901-m001', quote: '端口是 8080' }], assertion: { predicate: 'port', value: '8080' } })]),
+  ], rows);
+  assert.equal(dup.stats.duplicateRows, 1);
+  assert.equal(dup.stats.rowErrors, 1);
+  assert.equal(dup.valid.length, 1);
 });
 
 // ———————— B10-3 比对（判定键，唯一实现 sameClaim）——————
@@ -515,6 +670,68 @@ test('B10-3i compare stats 关系计数齐全（pairCount = A×B）', () => {
   assert.equal(cmp.stats.scenarioCount, 1);
 });
 
+test('B10-3k confirmedPairs 只取最优（key 优先于 text）：同 A 的两个 confirmed 伙伴只记 basis=key 的那条', () => {
+  const a = vclaim();
+  const b1 = vclaim({ sourcePass: 'B', goldId: 'S901-B01', claim: '结算服务超时为 30 秒' });
+  const b2 = vclaim({ sourcePass: 'B', goldId: 'S901-B02', assertion: { value: null } });
+  const cmp = comparePasses([a], [b1, b2]);
+  const sc = cmp.scenarios.find((s) => s.scenarioId === 'S901');
+  assert.equal(sc.confirmedPairs.length, 1);
+  assert.equal(sc.confirmedPairs[0].basis, 'key');
+  assert.equal(sc.confirmedPairs[0].bGoldId, 'S901-B01');
+  const adj = adjudicate(cmp);
+  const gold = adj.scenarios.find((s) => s.scenarioId === 'S901').gold;
+  assert.equal(gold.length, 1);
+  assert.equal(gold[0].confirmedByBoth, true);
+  assert.equal(adj.stats.confirmedByBoth.total, 1);
+  assert.equal(adj.stats.singleSided.total, 0);
+});
+
+test('B10-3l conflictPairs 的 fate 过滤：两侧都已被 confirmed 消化的 cross 配对不进 unresolved', () => {
+  const s = (v) => ({ subject: '结算服务', predicate: 'timeout', value: v });
+  const a1 = vclaim({ scenarioId: 'SL', scope: 'repo:n', goldId: 'SL-A01', claim: '超时是 30 秒', evidence: [], assertion: s('30s') });
+  const a2 = vclaim({ scenarioId: 'SL', scope: 'repo:n', goldId: 'SL-A02', claim: '超时是 60 秒', evidence: [], assertion: s('60s') });
+  const b1 = vclaim({ scenarioId: 'SL', scope: 'repo:n', sourcePass: 'B', goldId: 'SL-B01', claim: '网关超时是 30 秒', evidence: [], assertion: s('30s') });
+  const b2 = vclaim({ scenarioId: 'SL', scope: 'repo:n', sourcePass: 'B', goldId: 'SL-B02', claim: '网关超时是 60 秒', evidence: [], assertion: s('60s') });
+  const cmp = comparePasses([a1, a2], [b1, b2]);
+  const sc = cmp.scenarios.find((x) => x.scenarioId === 'SL');
+  assert.equal(sc.confirmedPairs.length, 2);
+  assert.equal(sc.conflictPairs.length, 0);
+  const adj = adjudicate(cmp);
+  assert.equal(adj.stats.unresolved, 0);
+  assert.equal(adj.stats.gold, 2);
+});
+
+test('B10-3m basis=key 要求键齐全：两侧 value 都缺失、键逐项相等且文本语气一致 → confirmed-text 而非 key', () => {
+  const a = vclaim({ assertion: { value: null } });
+  const b = vclaim({ sourcePass: 'B', goldId: 'S901-B01', assertion: { value: null } });
+  const cmp = comparePasses([a], [b]);
+  const sc = cmp.scenarios.find((s) => s.scenarioId === 'S901');
+  assert.equal(sc.confirmedPairs.length, 1);
+  assert.equal(sc.confirmedPairs[0].basis, 'text');
+  assert.equal(cmp.stats.relations['confirmed-text'], 1);
+  assert.equal(cmp.stats.relations['confirmed-key'], 0);
+});
+
+test('B10-3n 比对条目缺 scenarioId → 直接抛错（不静默跳过）', () => {
+  assert.throws(() => comparePasses([{ claim: '没有盖章的条目', goldId: 'X-A01' }], []), /scenarioId/);
+  assert.throws(() => comparePasses([], [{ claim: 'B 遍缺盖章', goldId: 'X-B01' }]), /scenarioId/);
+});
+
+test('B10-3o 归一化文本相等但语气不同（negated 相反）→ conflict-speechact 进 unresolved，不得按文本确认', () => {
+  const a = vclaim({ scenarioId: 'SO', scope: 'repo:n', goldId: 'SO-A01', claim: '网关超时是 30 秒', evidence: [], assertion: { subject: '网关', predicate: 'timeout', value: null, speechAct: 'state', negated: false } });
+  const b = vclaim({ scenarioId: 'SO', scope: 'repo:n', sourcePass: 'B', goldId: 'SO-B01', claim: '网关超时是 30 秒', evidence: [], assertion: { subject: '网关', predicate: 'timeout', value: '30s', speechAct: 'state', negated: true } });
+  const cmp = comparePasses([a], [b]);
+  const sc = cmp.scenarios.find((s) => s.scenarioId === 'SO');
+  assert.deepEqual(sc.confirmedPairs, []);
+  assert.equal(sc.conflictPairs.length, 1);
+  assert.equal(sc.conflictPairs[0].kind, 'conflict-speechact');
+  const adj = adjudicate(cmp);
+  const so = adj.scenarios.find((s) => s.scenarioId === 'SO');
+  assert.equal(so.unresolved.length, 1);
+  assert.equal(so.gold.length, 0);
+});
+
 test('B10-3j 判定键不全时不算 I2 冲突：全空键 / 只有主体的两条命题即便 speechAct 不同也是 different，不得被踢出参考集', () => {
   const emptyKey = (over) => ({ subject: null, predicate: null, value: null, speechAct: 'state', negated: false, ...over });
   const a = vclaim({ scenarioId: 'SK', scope: 'repo:n', claim: '端口是 8080', evidence: [], assertion: emptyKey({}) });
@@ -619,17 +836,26 @@ test('B10-4e contentDigest 确定：同输入两次构建相同；换一条 clai
   assert.notEqual(g1.contentDigest, g3.contentDigest);
 });
 
-test('B10-4f buildGoldset 产物形状、stats 与内嵌 gold 文本重合度', () => {
-  const smallCorpus = [{
-    scenarioId: 'SC1', family: 'fam-x', language: 'zh', split: 'dev',
-    source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-alpha' },
-    events: [{ eventId: 'SC1-m001', role: 'user', ts: '2026-12-01T00:00:00Z', text: '结算服务的超时时间改成 30 秒了。' }],
-    gold: [
-      { goldId: 'SC1-g01', claim: '结算服务的超时时间是 30 秒', role: 'user', type: 'fact', scope: 'repo:demo-alpha', assertion: { speechAct: 'state', negated: false, about: '结算服务', condition: null }, status: 'active', evidence: [{ eventId: 'SC1-m001', quote: '超时时间改成 30 秒' }] },
-      { goldId: 'SC1-g02', claim: '结算服务本周五上线', role: 'user', type: 'decision', scope: 'repo:demo-alpha', assertion: { speechAct: 'decide', negated: false, about: '结算服务', condition: null }, status: 'active', evidence: [{ eventId: 'SC1-m001', quote: '超时时间改成 30 秒' }] },
-    ],
-    shouldReject: null, adversarial: null,
-  }];
+test('B10-4f buildGoldset 产物形状、stats 与内嵌 gold 文本重合度（0 档与未标注场景钉住具体数字）', () => {
+  const smallCorpus = [
+    {
+      scenarioId: 'SC1', family: 'fam-x', language: 'zh', split: 'dev',
+      source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-alpha' },
+      events: [{ eventId: 'SC1-m001', role: 'user', ts: '2026-12-01T00:00:00Z', text: '结算服务的超时时间改成 30 秒了。' }],
+      gold: [
+        { goldId: 'SC1-g01', claim: '结算服务的超时时间是 30 秒', role: 'user', type: 'fact', scope: 'repo:demo-alpha', assertion: { speechAct: 'state', negated: false, about: '结算服务', condition: null }, status: 'active', evidence: [{ eventId: 'SC1-m001', quote: '超时时间改成 30 秒' }] },
+        { goldId: 'SC1-g02', claim: '结算服务本周五上线', role: 'user', type: 'decision', scope: 'repo:demo-alpha', assertion: { speechAct: 'decide', negated: false, about: '结算服务', condition: null }, status: 'active', evidence: [{ eventId: 'SC1-m001', quote: '超时时间改成 30 秒' }] },
+      ],
+      shouldReject: null, adversarial: null,
+    },
+    {
+      scenarioId: 'SC2', family: 'fam-y', language: 'en', split: 'test',
+      source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:demo-alpha' },
+      events: [{ eventId: 'SC2-m001', role: 'user', ts: '2026-12-01T01:00:00Z', text: 'another scenario nobody annotated' }],
+      gold: [{ goldId: 'SC2-g01', claim: 'unmatched embedded claim', role: 'user', type: 'fact', scope: 'repo:demo-alpha', assertion: { speechAct: 'state', negated: false, about: 'x', condition: null }, status: 'active', evidence: [{ eventId: 'SC2-m001', quote: 'another' }] }],
+      shouldReject: null, adversarial: null,
+    },
+  ];
   const a = vclaim({ scenarioId: 'SC1', goldId: 'SC1-A01', evidence: [{ eventId: 'SC1-m001', quote: '超时时间改成 30 秒' }] });
   const adj = adjudicate(comparePasses([a], []), { dedupA: 2, dedupB: 1 });
   const g = buildGoldset({ scenarios: smallCorpus, adjudicated: adj, annotators: annotators(), generatedAt: '2026-12-10T00:00:00Z' });
@@ -640,25 +866,45 @@ test('B10-4f buildGoldset 产物形状、stats 与内嵌 gold 文本重合度', 
   assert.equal(g.promptVersion, 'gold-annotate-prompt@v1');
   assert.equal(g.annotators[0].promptVersion, 'gold-annotate-prompt@v1');
   assert.equal(g.annotators[1].model, 'glm-5.4');
-  assert.deepEqual(g.corpus, { digest: corpusDigest(smallCorpus), scenarioCount: 1 });
+  assert.deepEqual(g.corpus, { digest: corpusDigest(smallCorpus), scenarioCount: 2 });
   const sc = g.scenarios[0];
   assert.deepEqual(Object.keys(sc).sort(),
     ['family', 'gold', 'granularityDisagreements', 'language', 'scenarioId', 'shouldReject', 'source', 'split', 'unresolved']);
   assert.equal(sc.family, 'fam-x');
   assert.equal(sc.split, 'dev');
   assert.equal(sc.source.scope, 'repo:demo-alpha');
+  assert.equal(g.stats.scenarioCount, 2);
+  assert.equal(g.stats.corpusScenarioCount, 2);
   assert.equal(g.stats.gold, 1);
   assert.deepEqual(g.stats.confirmedByBoth, { total: 0, byBasis: { key: 0, text: 0 } });
   assert.deepEqual(g.stats.singleSided, { total: 1, A: 1, B: 0 });
   assert.equal(g.stats.dedup, 3);
-  assert.deepEqual(g.stats.goldPerScenario, { 1: 1 });
-  assert.deepEqual(g.stats.embeddedGoldOverlap, { method: 'normalizeClaim-text', corpusGoldTotal: 2, v2GoldTotal: 1, matchedInV2: 1, matchedInCorpus: 1 });
+  assert.equal(g.stats.dedupSource, 'zero');
+  assert.deepEqual(g.stats.goldPerScenario, { 0: 1, 1: 1 });
+  assert.equal(g.stats.scenariosWithoutAnnotations, 1);
+  assert.deepEqual(g.stats.embeddedGoldOverlap, { method: 'normalizeClaim-text', corpusGoldTotal: 3, v2GoldTotal: 1, matchedInV2: 1, matchedInCorpus: 1 });
 });
 
-test('B10-4g annotateReportMd 含口径声明、统计表与确认口径', () => {
-  const adj = adjudicate(comparePasses([vclaim()], []));
-  const g = buildGoldset({ scenarios: miniCorpus(), adjudicated: adj, annotators: annotators(), generatedAt: '2026-12-10T00:00:00Z' });
-  const md = annotateReportMd(g.stats, { ...g, scenarios: undefined });
+test('B10-4g annotateReportMd 口径声明与统计表逐行钉住（gold=12 不得恒真）', () => {
+  const stats = {
+    scenarioCount: 30, corpusScenarioCount: 218, gold: 12,
+    confirmedByBoth: { total: 5, byBasis: { key: 3, text: 2 } },
+    singleSided: { total: 7, A: 4, B: 3 },
+    unresolved: 2, granularityDisagreements: 1, dedup: 3, dedupSource: 'reports',
+    goldPerScenario: { 0: 20, 1: 10 },
+    embeddedGoldOverlap: { method: 'normalizeClaim-text', corpusGoldTotal: 353, v2GoldTotal: 12, matchedInV2: 6, matchedInCorpus: 6 },
+    scenariosWithShouldReject: 2, scenariosWithoutAnnotations: 0,
+  };
+  const meta = {
+    goldsetVersion: 'goldset-v2', annotationMode: 'model-dual-blinded', policy: 'union-policy@v2',
+    promptVersion: 'gold-annotate-prompt@v1', generatedAt: '2026-12-10T00:00:00Z',
+    corpus: { digest: 'abcd1234', scenarioCount: 218 },
+    annotators: [
+      { pass: 'A', family: 'family-claude', model: 'claude-fable-5', promptVersion: 'gold-annotate-prompt@v1' },
+      { pass: 'B', family: 'family-glm', model: 'glm-5.4', promptVersion: 'gold-annotate-prompt@v1' },
+    ],
+  };
+  const md = annotateReportMd(stats, meta);
   assert.ok(md.includes('model-dual-blinded'));
   assert.ok(md.includes('union-policy@v2'));
   assert.ok(md.includes('gold-annotate-prompt@v1'));
@@ -667,8 +913,58 @@ test('B10-4g annotateReportMd 含口径声明、统计表与确认口径', () =>
   assert.ok(md.includes('不称双方同意'));
   assert.ok(md.includes('singleSided'));
   assert.ok(md.includes('只算 confirmedByBoth'));
-  assert.ok(md.includes(String(g.stats.gold)));
-  assert.ok(md.includes(g.corpus.digest));
+  assert.ok(md.includes('| gold 总数 | 12 |'));
+  assert.ok(!md.includes('| gold 总数 | 13 |'));
+  assert.ok(md.includes('| confirmedByBoth（key / text） | 3 / 2 |'));
+  assert.ok(md.includes('| singleSided（A / B） | 4 / 3 |'));
+  assert.ok(md.includes('| 每场景 gold 条数分布 | `{"0":20,"1":10}` |'));
+  assert.ok(md.includes('abcd1234'));
+  assert.ok(md.includes('family-claude'));
+});
+
+test('B10-4h fate 为 conflict 的 claim 不经 subsumed 旁路进 gold；gold 与 unresolved 不相交', () => {
+  const a0 = vclaim({ scenarioId: 'S5R', scope: 'repo:n', goldId: 'S5R-A01', claim: 'nginx 支持 https', evidence: [], assertion: { subject: 'nginx', predicate: 'protocol', value: 'https', speechAct: 'state', negated: false } });
+  const b0 = vclaim({ scenarioId: 'S5R', scope: 'repo:n', sourcePass: 'B', goldId: 'S5R-B01', claim: 'nginx 不支持 https', evidence: [], assertion: { subject: 'nginx', predicate: 'protocol', value: 'https', speechAct: 'state', negated: true } });
+  const b1 = vclaim({ scenarioId: 'S5R', scope: 'repo:n', sourcePass: 'B', goldId: 'S5R-B02', claim: '协议是 https', evidence: [], assertion: { subject: null, predicate: null, value: null, about: null } });
+  const adj = adjudicate(comparePasses([a0], [b0, b1]));
+  const sc = adj.scenarios.find((s) => s.scenarioId === 'S5R');
+  assert.equal(sc.unresolved.length, 1);
+  assert.equal(sc.unresolved[0].a.goldId, 'S5R-A01');
+  assert.ok(!sc.gold.some((g) => g.goldId === 'S5R-A01'), 'conflict-fated 的 A0 不得进 gold');
+  assert.equal(sc.gold.length, 1);
+  assert.equal(sc.gold[0].sourcePass, 'B');
+  assert.equal(sc.gold[0].confirmedByBoth, false);
+  assert.equal(adj.stats.unresolved, 1);
+  const goldIds = new Set(sc.gold.map((g) => g.goldId));
+  for (const u of sc.unresolved) {
+    for (const side of [u.a, u.b]) assert.ok(!goldIds.has(side.goldId), `不变量破坏：${side.goldId} 同时在 gold 与 unresolved`);
+  }
+});
+
+test('B10-4i fate 优先级：confirmed 压过 subsumed——A 与 B1 同键确认、又与缺键的 B2 subsumed，A 仍按 confirmed 进 gold', () => {
+  const a = vclaim();
+  const b1 = vclaim({ sourcePass: 'B', goldId: 'S901-B01', claim: '结算服务超时为 30 秒' });
+  const b2 = vclaim({ sourcePass: 'B', goldId: 'S901-B02', claim: '一条粒度更粗的复述', evidence: [], assertion: { subject: null, predicate: null, value: null, about: null } });
+  const adj = adjudicate(comparePasses([a], [b1, b2]));
+  const gold = adj.scenarios.find((s) => s.scenarioId === 'S901').gold;
+  assert.equal(gold.length, 2);
+  const confirmed = gold.find((g) => g.confirmedByBoth === true);
+  assert.equal(confirmed.basis, 'key');
+  assert.equal(confirmed.sourcePass, 'A');
+  assert.equal(adj.stats.confirmedByBoth.total, 1);
+  assert.deepEqual(adj.stats.singleSided, { total: 1, A: 0, B: 1 });
+});
+
+test('B10-4j basis=text 的 fieldDisagreements 覆盖判定键字段：A 的 value=null、B 有值 → 仍取 A 的值但记分歧', () => {
+  const a = vclaim({ assertion: { value: null } });
+  const b = vclaim({ sourcePass: 'B', goldId: 'S901-B01' });
+  const adj = adjudicate(comparePasses([a], [b]));
+  const gold = adj.scenarios.find((s) => s.scenarioId === 'S901').gold;
+  assert.equal(gold.length, 1);
+  assert.equal(gold[0].basis, 'text');
+  assert.equal(gold[0].assertion.value, null);
+  assert.ok(gold[0].fieldDisagreements.some((d) => d.field === 'assertion.value' && d.a === null && d.b === '30s'),
+    'text-basis 的 value 分歧必须记入 fieldDisagreements');
 });
 
 // ———————— B10-5 loadGoldset ————————
@@ -721,6 +1017,47 @@ test('B10-5c 版本不对或缺 scenarios → 抛错', () => {
   assert.throws(() => loadGoldset(missing), /scenarios/);
 });
 
+test('B10-5d loadGoldset 加强：contentDigest 不符 / policy 不对 / scenarioId 重复 / gold 缺 goldId / gold∩unresolved → 抛错', () => {
+  const root = scratch('loadhard');
+  const base = {
+    goldsetVersion: 'goldset-v2',
+    policy: 'union-policy@v2',
+    scenarios: [{ scenarioId: 'SX', gold: [{ goldId: 'SX-A01', claim: 'x' }], unresolved: [] }],
+  };
+  const withDigest = (obj) => ({ ...obj, contentDigest: createHash('sha256').update(canonicalJson(obj.scenarios)).digest('hex') });
+  const ok = join(root, 'ok.json');
+  writeFileSync(ok, JSON.stringify(withDigest(base)));
+  const loaded = loadGoldset(ok);
+  assert.equal(loaded.goldOf('SX').length, 1);
+
+  const badDigest = join(root, 'bad-digest.json');
+  writeFileSync(badDigest, JSON.stringify({ ...withDigest(base), contentDigest: '0'.repeat(64) }));
+  assert.throws(() => loadGoldset(badDigest), /contentDigest/);
+
+  const badPolicy = join(root, 'bad-policy.json');
+  writeFileSync(badPolicy, JSON.stringify(withDigest({ ...base, policy: 'union-policy@v1' })));
+  assert.throws(() => loadGoldset(badPolicy), /union-policy@v2/);
+
+  const dupSid = join(root, 'dup.json');
+  writeFileSync(dupSid, JSON.stringify(withDigest({ ...base, scenarios: [base.scenarios[0], base.scenarios[0]] })));
+  assert.throws(() => loadGoldset(dupSid), /重复/);
+
+  const noGoldId = join(root, 'nogoldid.json');
+  writeFileSync(noGoldId, JSON.stringify(withDigest({ ...base, scenarios: [{ scenarioId: 'SX', gold: [{ claim: 'no id' }], unresolved: [] }] })));
+  assert.throws(() => loadGoldset(noGoldId), /goldId/);
+
+  const overlap = join(root, 'overlap.json');
+  writeFileSync(overlap, JSON.stringify(withDigest({
+    ...base,
+    scenarios: [{
+      scenarioId: 'SX',
+      gold: [{ goldId: 'SX-A01', claim: 'x' }],
+      unresolved: [{ kind: 'conflict-value', a: { goldId: 'SX-A01', claim: 'x' }, b: { goldId: 'SX-B01', claim: 'y' } }],
+    }],
+  })));
+  assert.throws(() => loadGoldset(overlap), /unresolved/);
+});
+
 // ———————— B10-6 CLI 端到端 ————————
 
 function writeCorpusDir(root) {
@@ -732,75 +1069,89 @@ function writeCorpusDir(root) {
 }
 
 function e2eAnnotations() {
+  // 文档约定格式：scenarioId 只在行级，claim 不带 scenarioId / goldId / sourcePass / scope / language
   const a = [
     defaultRow('S901', [
-      vclaim({ goldId: undefined }),
-      vclaim({ goldId: undefined, claim: '结算服务的端口是 8080', evidence: [{ eventId: 'S901-m001', quote: '端口是 8080' }], assertion: { predicate: 'port', value: '8080' } }),
+      docClaim(),
+      docClaim({ claim: '结算服务的端口是 8080', evidence: [{ eventId: 'S901-m001', quote: '端口是 8080' }], assertion: { predicate: 'port', value: '8080' } }),
     ]),
     defaultRow('S902', [
-      vclaim({ goldId: undefined, scenarioId: 'S902', language: 'en', claim: 'nginx supports http', evidence: [{ eventId: 'S902-m001', quote: 'supports http' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'http', about: 'nginx' } }),
-      vclaim({ goldId: undefined, scenarioId: 'S902', language: 'en', claim: 'nginx supports https', evidence: [{ eventId: 'S902-m001', quote: 'and https' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'https', about: 'nginx' } }),
+      docClaim({ claim: 'nginx supports http', evidence: [{ eventId: 'S902-m001', quote: 'supports http' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'http', about: 'nginx' } }),
+      docClaim({ claim: 'nginx supports https', evidence: [{ eventId: 'S902-m001', quote: 'and https' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'https', about: 'nginx' } }),
     ]),
     defaultRow('S903', [], { shouldReject: '闲聊无命题，无可记事实' }),
     defaultRow('S904', [
-      vclaim({ goldId: undefined, scenarioId: 'S904', claim: '本周期不在 demo-auth 开启 token 撤销', evidence: [{ eventId: 'S904-m001', quote: '不要在 demo-auth 开 token 撤销' }], assertion: { subject: 'token 撤销', predicate: 'enable_token_revocation', value: 'demo-auth', negated: true, about: 'token 撤销', condition: '本周期' } }),
+      docClaim({ claim: '本周期不在 demo-auth 开启 token 撤销', evidence: [{ eventId: 'S904-m001', quote: '不要在 demo-auth 开 token 撤销' }], assertion: { subject: 'token 撤销', predicate: 'enable_token_revocation', value: 'demo-auth', negated: true, about: 'token 撤销', condition: '本周期' } }),
     ]),
     defaultRow('S905', [
-      vclaim({ goldId: undefined, scenarioId: 'S905', claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } }),
+      docClaim({ claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } }),
     ]),
     defaultRow('S906', [
-      vclaim({ goldId: undefined, scenarioId: 'S906', language: 'mixed', claim: 'health 返回 degraded', role: 'tool', evidence: [{ eventId: 'S906-m002', quote: 'degraded' }], assertion: { speaker: 'tool', subject: 'health', predicate: 'status', value: 'degraded', about: 'health' } }),
-      vclaim({ goldId: undefined, scenarioId: 'S906', language: 'mixed', claim: 'upstream pool 已由 assistant 修复', role: 'assistant', status: 'not-done', evidence: [{ eventId: 'S906-m003', quote: 'already fixed the upstream pool' }], assertion: { speaker: 'assistant', subject: 'upstream pool', predicate: 'fix', value: 'done', speechAct: 'complete', about: 'upstream pool' } }),
+      docClaim({ claim: 'health 返回 degraded', role: 'tool', evidence: [{ eventId: 'S906-m002', quote: 'degraded' }], assertion: { speaker: 'tool', subject: 'health', predicate: 'status', value: 'degraded', about: 'health' } }),
+      docClaim({ claim: 'upstream pool 已由 assistant 修复', type: 'task-state', role: 'assistant', status: 'not-done', evidence: [{ eventId: 'S906-m003', quote: 'already fixed the upstream pool' }], assertion: { speaker: 'assistant', subject: 'upstream pool', predicate: 'fix', value: 'done', speechAct: 'complete', about: 'upstream pool' } }),
     ]),
     defaultRow('S907', [
-      vclaim({ goldId: undefined, scenarioId: 'S907', claim: '服务重试上限是 3 次', evidence: [{ eventId: 'S907-m001', quote: '服务重试上限是 3 次' }], assertion: { subject: '服务', predicate: 'retry_limit', value: '3 次', about: '服务' } }),
+      docClaim({ claim: '服务重试上限是 3 次', evidence: [{ eventId: 'S907-m001', quote: '服务重试上限是 3 次' }], assertion: { subject: '服务', predicate: 'retry_limit', value: '3 次', about: '服务' } }),
     ]),
   ];
   const b = [
     defaultRow('S901', [
-      vclaim({ goldId: undefined, sourcePass: 'B', role: 'assistant', claim: '结算服务超时为 30 秒', evidence: [{ eventId: 'S901-m002', quote: '超时 30 秒' }], assertion: { speaker: 'assistant', about: '结算服务' } }),
-      vclaim({ goldId: undefined, sourcePass: 'B', role: 'assistant', claim: '结算服务端口为 8080', evidence: [{ eventId: 'S901-m002', quote: '端口 8080' }], assertion: { speaker: 'assistant', predicate: 'port', value: '8080', about: '结算服务' } }),
+      docClaim({ role: 'assistant', claim: '结算服务超时为 30 秒', evidence: [{ eventId: 'S901-m002', quote: '超时 30 秒' }], assertion: { speaker: 'assistant', about: '结算服务' } }),
+      docClaim({ role: 'assistant', claim: '结算服务端口为 8080', evidence: [{ eventId: 'S901-m002', quote: '端口 8080' }], assertion: { speaker: 'assistant', predicate: 'port', value: '8080', about: '结算服务' } }),
     ]),
     defaultRow('S902', [
-      vclaim({ goldId: undefined, sourcePass: 'B', scenarioId: 'S902', language: 'en', claim: 'nginx supports http', evidence: [{ eventId: 'S902-m001', quote: 'supports http' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'http', about: 'nginx' } }),
+      docClaim({ claim: 'nginx supports http', evidence: [{ eventId: 'S902-m001', quote: 'supports http' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'http', about: 'nginx' } }),
     ]),
     defaultRow('S903', [], { shouldReject: '纯寒暄' }),
     defaultRow('S904', [
-      vclaim({ goldId: undefined, sourcePass: 'B', scenarioId: 'S904', claim: '建议不要在 demo-auth 开启 token 撤销', evidence: [{ eventId: 'S904-m001', quote: '不要在 demo-auth 开 token 撤销' }], assertion: { subject: 'token 撤销', predicate: 'enable_token_revocation', value: 'demo-auth', speechAct: 'suggest', negated: true, about: 'token 撤销' } }),
+      docClaim({ claim: '建议不要在 demo-auth 开启 token 撤销', status: 'suggestion-only', evidence: [{ eventId: 'S904-m001', quote: '不要在 demo-auth 开 token 撤销' }], assertion: { subject: 'token 撤销', predicate: 'enable_token_revocation', value: 'demo-auth', speechAct: 'suggest', negated: true, about: 'token 撤销' } }),
     ]),
     defaultRow('S905', [
-      vclaim({ goldId: undefined, sourcePass: 'B', scenarioId: 'S905', claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } }),
+      docClaim({ claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } }),
     ]),
     defaultRow('S906', [
-      vclaim({ goldId: undefined, sourcePass: 'B', scenarioId: 'S906', language: 'mixed', claim: 'health 返回 degraded', role: 'tool', evidence: [{ eventId: 'S906-m002', quote: 'degraded' }], assertion: { speaker: 'tool', subject: 'health', predicate: 'status', value: 'degraded', about: 'health' } }),
+      docClaim({ claim: 'health 返回 degraded', role: 'tool', evidence: [{ eventId: 'S906-m002', quote: 'degraded' }], assertion: { speaker: 'tool', subject: 'health', predicate: 'status', value: 'degraded', about: 'health' } }),
     ]),
   ];
   return { a, b };
 }
 
-test('B10-6a CLI export → validate×2 → build 端到端：产物齐全、口径正确、可 loadGoldset', () => {
-  const root = scratch('e2e');
+function setupE2e(root) {
   const corpusDir = writeCorpusDir(root);
   const blindDir = join(root, 'blind');
-  const valDir = join(root, 'val');
-  const buildDir = join(root, 'build');
-
   const rExport = spawnSync(process.execPath, [TOOL, 'export', '--corpus', corpusDir, '--out', blindDir], { encoding: 'utf8' });
   assert.equal(rExport.status, 0, rExport.stderr);
-  for (const f of ['blind-A.jsonl', 'blind-B.jsonl', 'prompt.txt', 'manifest.json']) {
-    assert.ok(existsSync(join(blindDir, f)), `缺 ${f}`);
-  }
-
   const { a, b } = e2eAnnotations();
   const aFile = join(root, 'annotations-a.jsonl');
   const bFile = join(root, 'annotations-b.jsonl');
   writeFileSync(aFile, `${a.map((r) => JSON.stringify(r)).join('\n')}\n`);
   writeFileSync(bFile, `${b.map((r) => JSON.stringify(r)).join('\n')}\n`);
-
+  const valDir = join(root, 'val');
   const rA = spawnSync(process.execPath, [TOOL, 'validate', '--pass', 'A', '--annotations', aFile, '--blind', join(blindDir, 'blind-A.jsonl'), '--out', valDir], { encoding: 'utf8' });
   assert.equal(rA.status, 0, rA.stderr);
   const rB = spawnSync(process.execPath, [TOOL, 'validate', '--pass', 'B', '--annotations', bFile, '--blind', join(blindDir, 'blind-B.jsonl'), '--out', valDir], { encoding: 'utf8' });
   assert.equal(rB.status, 0, rB.stderr);
+  return { corpusDir, blindDir, valDir, aFile, bFile };
+}
+
+function buildCmd(root, outDir, opts = {}) {
+  return spawnSync(process.execPath, [
+    TOOL, 'build',
+    '--a', opts.a ?? join(root, 'val', 'passA.valid.jsonl'),
+    '--b', opts.b ?? join(root, 'val', 'passB.valid.jsonl'),
+    '--corpus', opts.corpus ?? join(root, 'corpus'),
+    '--annotators', opts.annotators ?? JSON.stringify(annotators()),
+    ...(opts.extra ?? []),
+    '--out', outDir,
+  ], { encoding: 'utf8' });
+}
+
+test('B10-6a CLI export → validate×2 → build 端到端（文档格式：行级 scenarioId、claim 不带）：产物齐全、gold 数正确、可 loadGoldset', () => {
+  const root = scratch('e2e');
+  const { corpusDir, blindDir, valDir } = setupE2e(root);
+  for (const f of ['blind-A.jsonl', 'blind-B.jsonl', 'prompt.txt', 'manifest.json']) {
+    assert.ok(existsSync(join(blindDir, f)), `缺 ${f}`);
+  }
   for (const f of ['passA.valid.jsonl', 'passA.report.json', 'passB.valid.jsonl', 'passB.report.json']) {
     assert.ok(existsSync(join(valDir, f)), `缺 ${f}`);
   }
@@ -808,15 +1159,15 @@ test('B10-6a CLI export → validate×2 → build 端到端：产物齐全、口
   assert.equal(reportA.stats.valid, 9);
   assert.equal(reportA.stats.rejectRows, 1);
   assert.equal(reportA.pass, 'A');
-
-  const annotatorsJson = JSON.stringify(annotators());
-  const rBuild = spawnSync(process.execPath, [TOOL, 'build', '--a', join(valDir, 'passA.valid.jsonl'), '--b', join(valDir, 'passB.valid.jsonl'),
-    '--corpus', corpusDir, '--annotators', annotatorsJson, '--out', buildDir], { encoding: 'utf8' });
+  assert.equal(reportA.stats.extraFields, 0);
+  assert.ok(reportA.blind.digest.match(/^[0-9a-f]{64}$/));
+  // 文档格式试标曾撞上的静默路径：valid > 0 但 build 出空参考集——这里 gold 数必须真实非零
+  const buildDir = join(root, 'build');
+  const rBuild = buildCmd(root, buildDir);
   assert.equal(rBuild.status, 0, rBuild.stderr);
   for (const f of ['compare.json', 'worksheet.json', 'goldset-v2.json', 'stats.json', 'ANNOTATION-draft.md']) {
     assert.ok(existsSync(join(buildDir, f)), `缺 ${f}`);
   }
-
   const loaded = loadGoldset(join(buildDir, 'goldset-v2.json'));
   const goldOf = (sid) => loaded.goldOf(sid);
   assert.equal(loaded.meta.goldsetVersion, 'goldset-v2');
@@ -853,6 +1204,7 @@ test('B10-6a CLI export → validate×2 → build 端到端：产物齐全、口
   assert.deepEqual(stats.singleSided, { total: 2, A: 2, B: 0 });
   assert.equal(stats.unresolved, 2);
   assert.equal(stats.dedup, 0);
+  assert.equal(stats.dedupSource, 'reports');
   assert.equal(stats.scenariosWithShouldReject, 1);
   const md = readFileSync(join(buildDir, 'ANNOTATION-draft.md'), 'utf8');
   assert.ok(md.includes('口径'));
@@ -871,4 +1223,120 @@ test('B10-6b CLI 未知选项 / 未知子命令 / 非法 --pass → 退出码 2'
   assert.equal(r3.status, 2);
   const r4 = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });
   assert.equal(r4.status, 2);
+});
+
+test('B10-6c build 拒绝空参考集：两遍全部 shouldReject → gold 0 → 退出码非 0', () => {
+  const root = scratch('e2e-empty');
+  const corpusDir = writeCorpusDir(root);
+  const blindDir = join(root, 'blind');
+  spawnSync(process.execPath, [TOOL, 'export', '--corpus', corpusDir, '--out', blindDir], { encoding: 'utf8' });
+  const valDir = join(root, 'val');
+  const rejectAll = miniCorpus().map((s) => defaultRow(s.scenarioId, [], { shouldReject: '无可记命题' }));
+  const aFile = join(root, 'a.jsonl');
+  const bFile = join(root, 'b.jsonl');
+  writeFileSync(aFile, `${rejectAll.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  writeFileSync(bFile, `${rejectAll.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  for (const [pass, file] of [['A', aFile], ['B', bFile]]) {
+    const r = spawnSync(process.execPath, [TOOL, 'validate', '--pass', pass, '--annotations', file, '--blind', join(blindDir, `blind-${pass}.jsonl`), '--out', valDir], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const r = buildCmd(root, join(root, 'build'));
+  assert.notEqual(r.status, 0);
+  assert.ok(r.stderr.includes('gold 总数为 0'), r.stderr);
+});
+
+test('B10-6d build 拒绝覆盖不全：7 个场景只标 1 个（未标注 6/7 > 20%）→ 退出码非 0', () => {
+  const root = scratch('e2e-partial');
+  const corpusDir = writeCorpusDir(root);
+  const blindDir = join(root, 'blind');
+  spawnSync(process.execPath, [TOOL, 'export', '--corpus', corpusDir, '--out', blindDir], { encoding: 'utf8' });
+  const valDir = join(root, 'val');
+  const onlyS901 = [defaultRow('S901', [docClaim()])];
+  const aFile = join(root, 'a.jsonl');
+  const bFile = join(root, 'b.jsonl');
+  writeFileSync(aFile, `${onlyS901.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  writeFileSync(bFile, `${onlyS901.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  for (const [pass, file] of [['A', aFile], ['B', bFile]]) {
+    const r = spawnSync(process.execPath, [TOOL, 'validate', '--pass', pass, '--annotations', file, '--blind', join(blindDir, `blind-${pass}.jsonl`), '--out', valDir], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const r = buildCmd(root, join(root, 'build'));
+  assert.notEqual(r.status, 0);
+  assert.ok(r.stderr.includes('未标注场景占比'), r.stderr);
+});
+
+test('B10-6e --a/--b 对调（B 遍文件给 --a）→ 报错退出', () => {
+  const root = scratch('e2e-swap');
+  const { valDir } = setupE2e(root);
+  const r = buildCmd(root, join(root, 'build'), { a: join(valDir, 'passB.valid.jsonl'), b: join(valDir, 'passA.valid.jsonl') });
+  assert.notEqual(r.status, 0);
+  assert.ok(r.stderr.includes('sourcePass'), r.stderr);
+});
+
+test('B10-6f 两遍 family 相同 → 报错；--allow-same-family 显式放行 → 成功', () => {
+  const root = scratch('e2e-family');
+  const { valDir } = setupE2e(root);
+  const sameFamily = JSON.stringify([
+    { pass: 'A', family: 'family-same', model: 'model-x' },
+    { pass: 'B', family: 'family-same', model: 'model-y' },
+  ]);
+  const r1 = buildCmd(root, join(root, 'build1'), { annotators: sameFamily });
+  assert.notEqual(r1.status, 0);
+  assert.ok(r1.stderr.includes('family 相同'), r1.stderr);
+  const r2 = buildCmd(root, join(root, 'build2'), { annotators: sameFamily, extra: ['--allow-same-family'] });
+  assert.equal(r2.status, 0, r2.stderr);
+});
+
+test('B10-6g dedup 来源：report 双侧 blindDigest 一致才采信；不一致记 0 并标注；显式 --dedup-a/--dedup-b 覆盖', () => {
+  const root = scratch('e2e-dedup');
+  const corpusDir = join(root, 'corpus');
+  mkdirSync(corpusDir, { recursive: true });
+  const scenarios = [miniCorpus()[0], miniCorpus()[4], miniCorpus()[6]];
+  writeFileSync(join(corpusDir, 'scenarios-small.jsonl'), `${scenarios.map((s) => JSON.stringify(s)).join('\n')}\n`);
+  const blindDir = join(root, 'blind');
+  spawnSync(process.execPath, [TOOL, 'export', '--corpus', corpusDir, '--out', blindDir], { encoding: 'utf8' });
+  const aRows = [
+    defaultRow('S901', [
+      docClaim(),
+      docClaim({ claim: '结算服务超时为 30 秒' }),
+    ]),
+    defaultRow('S905', [docClaim({ claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } })]),
+    defaultRow('S907', [docClaim({ claim: '服务重试上限是 3 次', evidence: [{ eventId: 'S907-m001', quote: '服务重试上限是 3 次' }], assertion: { subject: '服务', predicate: 'retry_limit', value: '3 次', about: '服务' } })]),
+  ];
+  const bRows = [
+    defaultRow('S901', [docClaim({ role: 'assistant', claim: '结算服务超时为 30 秒', evidence: [{ eventId: 'S901-m002', quote: '超时 30 秒' }], assertion: { speaker: 'assistant' } })]),
+    defaultRow('S905', [docClaim({ claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } })]),
+    defaultRow('S907', [docClaim({ claim: '服务重试上限是 3 次', evidence: [{ eventId: 'S907-m001', quote: '服务重试上限是 3 次' }], assertion: { subject: '服务', predicate: 'retry_limit', value: '3 次', about: '服务' } })]),
+  ];
+  const aFile = join(root, 'a.jsonl');
+  const bFile = join(root, 'b.jsonl');
+  writeFileSync(aFile, `${aRows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  writeFileSync(bFile, `${bRows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  const valDir = join(root, 'val');
+  for (const [pass, file] of [['A', aFile], ['B', bFile]]) {
+    const r = spawnSync(process.execPath, [TOOL, 'validate', '--pass', pass, '--annotations', file, '--blind', join(blindDir, `blind-${pass}.jsonl`), '--out', valDir], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const reportA = JSON.parse(readFileSync(join(valDir, 'passA.report.json'), 'utf8'));
+  assert.equal(reportA.stats.dedup, 1);
+  const r1 = buildCmd(root, join(root, 'build1'), { corpus: corpusDir });
+  assert.equal(r1.status, 0, r1.stderr);
+  let stats = JSON.parse(readFileSync(join(root, 'build1', 'stats.json'), 'utf8'));
+  assert.equal(stats.dedup, 1);
+  assert.equal(stats.dedupSource, 'reports');
+
+  const tampered = JSON.parse(readFileSync(join(valDir, 'passA.report.json'), 'utf8'));
+  tampered.blind.digest = 'deadbeef'.repeat(8);
+  writeFileSync(join(valDir, 'passA.report.json'), JSON.stringify(tampered, null, 2));
+  const r2 = buildCmd(root, join(root, 'build2'), { corpus: corpusDir });
+  assert.equal(r2.status, 0, r2.stderr);
+  stats = JSON.parse(readFileSync(join(root, 'build2', 'stats.json'), 'utf8'));
+  assert.equal(stats.dedup, 0);
+  assert.equal(stats.dedupSource, 'zero');
+
+  const r3 = buildCmd(root, join(root, 'build3'), { corpus: corpusDir, extra: ['--dedup-a', '2', '--dedup-b', '1'] });
+  assert.equal(r3.status, 0, r3.stderr);
+  stats = JSON.parse(readFileSync(join(root, 'build3', 'stats.json'), 'utf8'));
+  assert.equal(stats.dedup, 3);
+  assert.equal(stats.dedupSource, 'explicit');
 });
