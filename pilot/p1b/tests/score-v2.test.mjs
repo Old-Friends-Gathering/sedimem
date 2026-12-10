@@ -323,7 +323,8 @@ test('B9-18 H2：未配成 TP 的候选有 I2 近邻 gold → negation-flip / su
   const goldOf = (id) => (id === 'S940' ? [gNeg] : null);
   const scoring = (candidates, golds) => {
     const pairing = buildPairing([s940], candidates, (id) => (id === 'S940' ? golds : null));
-    return scoreV2({ candidates, scenarios: [s940], goldOf, pairing, judgeMeta: JUDGE_META, manifest: { stage: 'pilot' } });
+    // 评分器的 goldOf 也必须拿同一份 golds——否则「两条同键 gold 只计 1」是恒真断言
+    return scoreV2({ candidates, scenarios: [s940], goldOf: (id) => (id === 'S940' ? golds : null), pairing, judgeMeta: JUDGE_META, manifest: { stage: 'pilot' } });
   };
   // 同键异否定：I2 → 判定键不配、盲判桩空 → FP（unlabeled），H2 近邻 → negation-flip 1
   const v = scoring([cAffirm], [gNeg]);
@@ -372,4 +373,19 @@ test('B9-18b I2 近邻有两个时两类各计一次，且与 gold 数组顺序�
     assert.equal(v.severe['negation-flip'], 1, '同键异否定的近邻计一次');
     assert.equal(v.totals.tp, 0);
   }
+});
+
+test('B9-18c 每类每条候选至多一次：两条同键的 suggest gold 对一个 decide 候选，suggestion-promoted 只计 1', () => {
+  const g1 = mkGold({ goldId: 'S960-g01', claim: '建议把缓存 TTL 调到 60s', type: 'preference', assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'suggest' }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const g2 = mkGold({ goldId: 'S960-g02', claim: '建议将缓存 TTL 设为 60s', type: 'preference', assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'suggest' }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const c = mkCand({
+    candidateId: 'C-2S', scenarioId: 'S960', claim: '决定把缓存 TTL 调到 60s', type: 'decision',
+    assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'decide', negated: false },
+    evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五', start: 0, end: 6, hash: 'sha256:h', resolvable: true }],
+  });
+  const s = mkScenario({ scenarioId: 'S960', gold: [g1, g2] });
+  const goldOf = (id) => (id === 'S960' ? [g1, g2] : null);
+  const v = scoreV2({ candidates: [c], scenarios: [s], goldOf, pairing: buildPairing([s], [c], goldOf), judgeMeta: JUDGE_META, manifest: { stage: 'pilot' } });
+  assert.equal(v.severe['suggestion-promoted'], 1);
+  assert.equal(v.severe['negation-flip'], 0);
 });
