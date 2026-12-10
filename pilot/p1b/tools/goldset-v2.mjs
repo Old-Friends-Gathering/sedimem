@@ -599,7 +599,8 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
       // 判定键全空、文本又不同的，关系不明，按并集口径保留
       const sameAs = (x, y) => {
         const kx = judgementKey(x ?? {}); const ky = judgementKey(y ?? {});
-        const keyed = ['subject', 'predicate', 'value'].some((f) => kx[f] !== null && kx[f] === ky[f]);
+        // 至少两项键字段相等才算同一命题：只填了主体的可能是只缺谓词 / 取值的另一个命题（不能丢）
+        const keyed = ['subject', 'predicate', 'value'].filter((f) => kx[f] !== null && kx[f] === ky[f]).length >= 2;
         return keyed || normalizeClaim(x?.claim ?? '') === normalizeClaim(y?.claim ?? '');
       };
       // 自己就是 confirmed 伙伴的那一侧同理：它的命题已由 confirmed 条目代表

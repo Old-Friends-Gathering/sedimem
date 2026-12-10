@@ -1438,3 +1438,18 @@ test('B10-8f（G 第三轮 R1）subsumed 的一侧已是 confirmed 伙伴时，�
   writeFileSync(file, JSON.stringify(gs));
   assert.doesNotThrow(() => loadGoldset(file), 'build 的产物必须能读回');
 });
+
+test('B10-8g（G 第四轮 R1）subsumed 去重至少要两项键字段相等：只填了主体的不同命题（「网关今天重启过了」）不得被丢弃', () => {
+  const key = { subject: '网关', predicate: 'timeout', value: '30s', speechAct: 'state', negated: false };
+  const a1 = vclaim({ goldId: 'S901-A01', claim: '网关超时是 30s', assertion: key });
+  // A 遍另一条只填了主体——与 B1 判成 subsumed 只是因为缺谓词和取值，不是同一命题
+  const aRestart = vclaim({ goldId: 'S901-A02', claim: '网关今天重启过了', assertion: { subject: '网关', predicate: null, value: null, about: null } });
+  // A 遍缺取值的改写——主体 + 谓词两项相等，是同一命题
+  const aNoValue = vclaim({ goldId: 'S901-A03', claim: '网关的超时时间设置成三十秒', assertion: { ...key, value: null } });
+  const b1 = vclaim({ sourcePass: 'B', goldId: 'S901-B01', claim: '网关超时为 30s', assertion: key });
+  const adj = adjudicate(comparePasses([a1, aRestart, aNoValue], [b1]));
+  const sc = adj.scenarios[0];
+  assert.deepEqual(sc.gold.map((g) => g.goldId).sort(), ['S901-A01', 'S901-A02'], '确认的一条 + 只填主体的不同命题；缺取值的改写与 B1 都不再收');
+  assert.equal(sc.gold.find((g) => g.goldId === 'S901-A02').confirmedByBoth, false);
+  assert.equal(sc.granularityDisagreements.length, 2, '两条 subsumed 都留档在粒度分歧里');
+});
