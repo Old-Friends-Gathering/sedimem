@@ -1148,7 +1148,7 @@ function buildCmd(root, outDir, opts = {}) {
 
 test('B10-6a CLI export → validate×2 → build 端到端（文档格式：行级 scenarioId、claim 不带）：产物齐全、gold 数正确、可 loadGoldset', () => {
   const root = scratch('e2e');
-  const { corpusDir, blindDir, valDir } = setupE2e(root);
+  const { blindDir } = setupE2e(root);
   for (const f of ['blind-A.jsonl', 'blind-B.jsonl', 'prompt.txt', 'manifest.json']) {
     assert.ok(existsSync(join(blindDir, f)), `缺 ${f}`);
   }
@@ -1275,7 +1275,7 @@ test('B10-6e --a/--b 对调（B 遍文件给 --a）→ 报错退出', () => {
 
 test('B10-6f 两遍 family 相同 → 报错；--allow-same-family 显式放行 → 成功', () => {
   const root = scratch('e2e-family');
-  const { valDir } = setupE2e(root);
+  setupE2e(root);
   const sameFamily = JSON.stringify([
     { pass: 'A', family: 'family-same', model: 'model-x' },
     { pass: 'B', family: 'family-same', model: 'model-y' },

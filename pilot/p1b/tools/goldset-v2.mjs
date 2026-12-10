@@ -273,7 +273,6 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
     let rowHadError = false;
     let rowProducedValid = false;
     if (!sid || !blindBySid.has(sid)) {
-      rowHadError = true;
       stats.invalid += claims ? claims.length : 1;
       for (const [ci] of (claims ?? [null]).entries()) {
         invalid.push({ scenarioId: sid ?? row?.scenarioId ?? null, index: claims ? ci : -1, errors: [err('unknown-scenario', `场景 ${JSON.stringify(sid ?? row?.scenarioId ?? null)} 不在盲评包中，整行无效（标注行 ${rowIdx + 1}）`)] });
@@ -283,7 +282,6 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
       continue;
     }
     if (seenScenarios.has(sid)) {
-      rowHadError = true;
       stats.duplicateRows += 1;
       stats.invalid += claims ? claims.length : 0;
       for (const [ci] of (claims ?? []).entries()) {
@@ -303,7 +301,6 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
       tally('bad-should-reject');
     }
     if (hasReason && claims && claims.length > 0) {
-      rowHadError = true;
       stats.invalid += claims.length;
       for (const [ci] of claims.entries()) {
         invalid.push({ scenarioId: sid, index: ci, errors: [err('reject-with-claims', `${sid} 的 shouldReject 与 claims 互斥，本行 claim 全部无效`)] });
@@ -315,12 +312,10 @@ export function validatePass(annotations, blindRows, { pass = 'A' } = {}) {
     if (hasReason && (!claims || claims.length === 0)) {
       stats.rejectRows += 1;
       valid.push({ scenarioId: sid, kind: 'scenario-reject', shouldReject: sr.trim(), language: blindRow?.language ?? null, sourcePass: pass });
-      rowProducedValid = true;
       seenScenarios.add(sid);
       continue;
     }
     if (!claims || claims.length === 0) {
-      rowHadError = true;
       invalid.push({ scenarioId: sid, index: -1, errors: [err('missing-should-reject-or-claims', `${sid} 既无 claims 也无 shouldReject 理由（无可记命题必须给理由）`)] });
       tally('missing-should-reject-or-claims');
       stats.rowErrors += 1;
