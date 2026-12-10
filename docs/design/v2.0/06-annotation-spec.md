@@ -144,7 +144,7 @@ A3 的边界（最容易分歧的三处，按此执行）：
 **比对与裁决**（记录化策略 `union-policy@v2`）：两遍先按判定键（`sameClaim`）与归一化文本比对，对不上的再做一次**两遍之间的语义配对（盲判）**——两个模型族对同一命题的槽名与措辞经常不同（4 场景试标：A 遍 10 条里判定键能对上的只有 4 条、文本 0 条），不配对的话同一命题会以两条单侧条目进参考集，召回率被人为压低。请求包与 [04 §2.1](04-scoring-and-splits.md) 的盲判同一格式、同一盲性约束（场景事件 + 一侧条目 + 另一侧未确认条目，按稳定 id 排序，不带词面提示），裁决经同一套校验（一对一、关系闭集、机判优先）。judge 的 `same` → `confirmedByBoth`（`basis=judge`，取 A 遍的值并记字段分歧）；`part` / `superset` → 按粒度分歧处理；judge 缺失或不合法 → 保持单侧，并计入 `judgeUnresolved` 必报。judge 的族别写进产物，与其中一遍同族时在报告里如实声明。机判部分——
 
 
-- 同键（四个键字段逐项相等，且两侧 subject 与 predicate 都非空）且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`（`basis=key`）；判定键不全但归一化命题文本相等且语气一致 → 也算 `confirmedByBoth`（`basis=text`）；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
+- 同键（四个键字段逐项相等，且两侧 subject 与 predicate 都非空）且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`（`basis=key`）；**归一化命题文本相等**且 `speechAct / negated` 一致、两侧 subject 兼容（任一侧为空或两侧相等；两侧都非空且不同 = 主体不同，不按文本确认）→ 也算 `confirmedByBoth`（`basis=text`，键字段的分歧照记）——两个模型族对同一命题常给不同的槽名，只靠判定键会把同一条记成两条；一条 claim 既有键伙伴又有文本伙伴时键优先，同一 basis 下一个伙伴只被一条 claim 确认（竞争者落单并记 `textContest`）；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
 - 只在一遍出现 → 保留，标 `singleSided`（记哪一遍）；
 - 同键（口径同上）但 `speechAct / negated` 不同（I2）→ `unresolved`：留在裁决表，不进评分分母，报告未决量；fate 为冲突的条目不得经别的分支进 gold；
 - 判定键对不上、文本也不同 → 交给上面的语义配对；judge 判 `different` 或没有裁决 → 两侧各记 `singleSided`；
