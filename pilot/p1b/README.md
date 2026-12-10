@@ -9,6 +9,7 @@
 2. 模拟器里的 `accept` **不提升 trust**：真相层记录恒 `T2`，`trustWrites()` 恒 `[]`。
 3. 候选状态迁移只走 `protocol-sim` 的闭集；`hold` 不是状态，是 `pending` + `workflow.hold` 注解。
 4. 模拟器绿灯**不等于**质量通过（09 §10.1）：P1b 放行仍需真实现全绿 + 参考集钉死 + 七类严重错误零容忍。
+5. 参考集 v2 的盲性与裁决规则见 06 §2.1；产物 gitignored（`pilot/p1b/out/goldset-v2/`），报告里记 contentDigest。
 
 ## 工具
 
@@ -24,6 +25,7 @@
 | `tools/objection.mjs` | **B7.4 真实现**：§5 R4 异议生成器（`value-conflict`/`quote-value-mismatch`/`scope-alias`/`temporal-drift`），生产入口由管线自行调用，调用方注入默认被忽略；temporal-drift 只查完成类命题的时间矛盾 |
 | `tools/corrections.mjs` | **B7.5 真实现（r3.2 修订目标定位）**：§7 聊天纠正七类 matcher（retraction → cross-scope 守卫 → correction → quote → assistant-claim → tool-failure → disputed）；目标按「剔除数字与虚词后的极大公共子串长度 + 旧值出现」计分，唯一最高分才选；并列最高分 → `tie`，管线判 hold（`correction-target-ambiguous`）；无候选 → 作为新事实 |
 | `tools/reference-run.mjs` | **B7.6 真实现**：参考集重跑（oracle gate 口径）——把语料内嵌的 gold claim（corpus-r3，353 条）当作抽取输出喂真管线，只测闸门；绑定 `source.scope`、行级 `rulesHit`/`violations`、`--timing`；`--only`（别名 `--scenarios`），未知选项报错退出；产物含逐场景行级结果与 contentDigest |
+| `tools/goldset-v2.mjs` | **B10 真实现**：参考集 v2（`goldset-v2`，06 §2.1）流水线——`exportBlindPackages`（两遍物理隔离的盲评包，剥离全部 gold 侧字段含 family/split，行序与字节确定）/ `validatePass`（逐条 fail-closed：证据逐字唯一子串、闭集、`granularity@v2` 原子性复用 p1a 校验器、predicate 归一、同遍判定键去重、shouldReject 互斥）/ `comparePasses`（判定键比对，`sameClaim` 唯一实现 import p1a 冻结件：confirmed-key / confirmed-text / conflict-speechact / conflict-value / subsumed / singleSided）/ `adjudicate`（记录化 `union-policy@v2`：confirmed 取 A 遍值 + fieldDisagreements 不称双方同意、conflict 进 unresolved、subsumed 原子侧保留复合侧记违规、shouldReject 双空双理由取 A）/ `buildGoldset`（contentDigest = sha256(canonicalJson(scenarios))，含内嵌 gold 文本重合度）/ `loadGoldset`（fail-closed）；CLI `export/validate/build` 未知选项退出码 2；标注指令 `gold-annotate-prompt@v1` 冻结在 `ANNOTATE_SYSTEM_PROMPT` |
 | `tools/extract-run.mjs` | **B8 真实现**：真抽取器评测——场景事件文本经 LLM 端口（`versions/v1.4/src/llm/port.js`，openai-compatible、密钥 policy→env→文件、temperature 0、可注入 fetchImpl）抽成原子命题候选，经 R1 结构校验（闭集 / granularity@v2 复用 p1a 校验器 / 证据逐字绑定与唯一命中重绑 / **空引文（空串与全空白）判 schema-invalid(empty-quote)**，B8-FIX2）后进真管线（ingest → decide → accept 才 commit，**commit.kind 非 committed 时 fail-closed 抛错**，B8-FIX2），再用 p1a `score.mjs` 出放行口径（accepted.jsonl 只含 accept，hold 计 FN）与诊断口径（闸门前）两套分数；`--runs/--concurrency/--resume/--only/--limit/--split/--dry-run/--model/--price-*-cny-per-m/--rate-limit-retries`（0 = 关闭，缺省 5），未知选项报错退出，`--limit` 必须非负整数、`--only` 的 id 必须都在所选 split 里、筛选后 0 场景报错退出（B8-FIX2，不静默产出空产物）；**端口不重试 4xx，限速 429 由工具自己退避重试**（`completeWithRateLimitRetry`，2s→30s 指数退避，可注入 sleep；重试参数不进 configHash），**带错误或不可解析的原始输出在 `--resume` 时会重跑**（B8-FIX2）；durationMs 只算模型调用耗时（扣除限速名义等待，另记 rateLimitWaitMs）；候选 scope 恒等于 `source.scope`、candidateId 只含内容四元组（换模型同 claim 同 id）、prompt 规则只来自 06；产物按 (run, scenarioId) 升序落盘，meta 只记 keySource 类别（policy/env/file/missing，B8-FIX2 端到端钉住产物无路径无密钥）；产物进 gitignored `out/extract/<runId>/`（raw/candidates/invalid/accepted/errors/meta/score/report） |
 | `tools/r2-sim.mjs` | r2 自动决策模拟器（`createR2Sim`）：R0/R1 摄取与证据解析、R3 五条机判、自动决策矩阵 9 行、聊天纠正 7 类、R7 提交/CAS/恢复、R8 事件与配额闸门 |
 | `pilot/p1a/tools/protocol-sim.mjs` | 复用的候选状态机与幂等协议模拟器（`createSim`），r2-sim 在其上实现决策与提交 |
@@ -31,7 +33,7 @@
 常用命令：
 
 ```bash
-# 全部 p1b 测试（386 条：22 条 r2 保护测试 + 333 条真实现测试 + 31 条 B8 抽取器评测测试）。
+# 全部 p1b 测试（427 条：22 条 r2 保护测试 + 333 条真实现测试 + 31 条 B8 抽取器评测测试 + 41 条 B10 参考集 v2 测试）。
 # 必须在密闭环境下也全过（B8-FIX2）：不依赖真实密钥文件 ~/.config/sedimem/llm-key——
 # 测试自带 env 哨兵密钥，下面这条密闭命令与真实 HOME 下结果一致。
 MEMO_HOST_ANCESTRY='[]' HOME=$(mktemp -d) env -u MEMO_LLM_API_KEY node --test pilot/p1b/tests/*.test.mjs
@@ -39,6 +41,14 @@ node --test pilot/p1b/tests/*.test.mjs
 
 # 参考集重跑（gate 口径，产物进 gitignored out/）
 node pilot/p1b/tools/reference-run.mjs --corpus pilot/p1a/corpus --out pilot/p1b/out/ref-run
+
+# 参考集 v2 标注流水线（B10，06 §2.1；产物进 gitignored pilot/p1b/out/goldset-v2/，报告里记 contentDigest）
+node pilot/p1b/tools/goldset-v2.mjs export --corpus pilot/p1a/corpus --out pilot/p1b/out/goldset-v2/blind
+node pilot/p1b/tools/goldset-v2.mjs validate --pass A --annotations <A 遍标注 jsonl> --blind pilot/p1b/out/goldset-v2/blind/blind-A.jsonl --out pilot/p1b/out/goldset-v2
+node pilot/p1b/tools/goldset-v2.mjs validate --pass B --annotations <B 遍标注 jsonl> --blind pilot/p1b/out/goldset-v2/blind/blind-B.jsonl --out pilot/p1b/out/goldset-v2
+node pilot/p1b/tools/goldset-v2.mjs build --a pilot/p1b/out/goldset-v2/passA.valid.jsonl --b pilot/p1b/out/goldset-v2/passB.valid.jsonl \
+  --corpus pilot/p1a/corpus --annotators '[{"pass":"A","family":"<familyA>","model":"<modelA>"},{"pass":"B","family":"<familyB>","model":"<modelB>"}]' \
+  --out pilot/p1b/out/goldset-v2
 
 # 只跑决策与断言机判
 node --test pilot/p1b/tests/r2-decisions.test.mjs
@@ -70,6 +80,7 @@ MEMO_LLM_PROVIDER=openai-compatible MEMO_LLM_BASE_URL=<baseUrl> MEMO_LLM_MODEL=<
 | `tests/pipeline.test.mjs`（97 条） | 决策矩阵 9 行真实路径（证据/scope/注入/身份/断言/冲突/配额/纠正）、R7（收据幂等/epoch 重查/CAS 三含 hash/刷新采用新决策/audit-pending 阻塞与重放/对账三分支/supersede 生效/终态守卫）；r3.2 的 T-C46 ~ T-C65、T-C69（关系校验的每个丢弃理由、取代链、决策版本核对、写前复核、深拷贝、测试接口只挂 testHooks） |
 | `tests/assertion-checks.test.mjs`（100 条）、`tests/lexicons.test.mjs`（53 条） | 断言机判（否定三判据 / 疑问 v4 / 完成 / 建议 / 撤回）与词表逐项；含 r3.2 的「变异钉住」用例（问号规则、自指按小句、已发生标记） |
 | `tests/reference-run.test.mjs`（19 条）、`tests/corrections.test.mjs`（16 条）、`tests/objection.test.mjs`（12 条）、`tests/pipeline-events.test.mjs`（21 条）、`tests/evidence.test.mjs`（10 条） | 参考集重跑工具（含 contentDigest 的组成字段）、纠正 matcher、异议生成器、事件与证据层 |
+| `tests/goldset-v2.test.mjs`（41 条） | B10 参考集 v2 流水线：盲评包剥离与字节确定 + 哨兵替换（B10-1）、导入校验逐分支（B10-2）、判定键比对六分支与优先级、键不全不算 I2 冲突（B10-3）、裁决标记 / fieldDisagreements / subsumed / shouldReject 三情形 / contentDigest 确定 / 内嵌 gold 重合（B10-4）、loadGoldset fail-closed（B10-5）、CLI export→validate×2→build 端到端与未知选项退出码 2（B10-6） |
 | `tests/extract-run.test.mjs`（31 条） | B8 真抽取器评测：inputHash 算法钉住与防泄漏、prompt 只含事件行（gold 原文与 goldId 各自独立断言）、**红线 1 哨兵替换**（标注面整体换成哨兵串后 user prompt / inputHash / extractionRunKey 逐字相同；成功路与端口失败路两次运行产物逐字节相同——成功路扩到 meta.json / errors.json / raw/*，失败路 errors.json 逐字节相同（B8-FIX3，extract-error 的 message / errors.json 任何字段不得夹带标注面）——且全部产物无哨兵字样；score.json / report.md 的 P/R 由 gold 决定、两次运行合法地不同，由全产物扫描覆盖）、**红线 5 端到端**（产物里只有 keySource 类别，无路径 / 密钥 / 端口原值（`env:MEMO_LLM_API_KEY` 也禁标，B8-FIX3）；env / missing / file 三分支，file 分支验证密钥文件内容恰为请求凭据且产物无路径无密钥）、**CLI --dry-run**（密闭 env 下打印 scenario/inputHash/configHash/extractionRunKey 与事件行 prompt、不含标注面哨兵、不创建 out 目录（B8-FIX3）；`--limit 0` 退出码 2）、模型 JSON 解析（围栏/废话/非法）、闭集与 granularity 判废、证据绑定三态（零命中 not-found / 多命中 ambiguous / 唯一命中重绑）、**空引文判废（empty-quote）**、candidateId 与模型无关、configHash 算法钉死六元组字面量且与 rateLimitRetries 无关、durationMs 不含限速退避等待（可控时钟）、输出行序按 (run, scenarioId) 升序（与完成 / 传入顺序无关）、e2e 评分（tp/fp/fn、hold 计 FN、诊断口径、零输出、用量、Authorization 恰等于 env 哨兵）、resume（可解析复用 / 带错误重跑 / **不可解析重跑**）、端口失败落账、汇总方向、CLI 参数（含 `--limit` 非负整数、`--only` 未知 id 报错、筛选后 0 场景报错）、keySource 类别、限速 429 退避重试（等待序列 / raw 与 meta 计数 / 非 429 不重试 / 退避越界取末项）；全部注入 fetchImpl 或端口桩（globalThis.fetch 换抛错桩），密钥走 env 哨兵、密闭 HOME 与真实 HOME 下结果一致 |
 | `tests/r2-recovery.test.mjs`（7 条） | T-A11 同 runKey 重放 noop / T-A12 CAS 有限刷新后 hold / T-A13 追加失败重试 → recovery-required **且禁止自动重试** / T-A14 成本配额与目的地白名单 / T-A15 结构化字符串注入不改变行为 / T-A16 三事件缺一不出结论 / T-A18 并发 accept 走 CAS 冲突→刷新消解 |
 
