@@ -146,6 +146,7 @@ A3 的边界（最容易分歧的三处，按此执行）：
 - 同键且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
 - 只在一遍出现 → 保留，标 `singleSided`（记哪一遍）；
 - 同键但 `speechAct / negated` 不同（I2）→ `unresolved`：留在裁决表，不进评分分母，报告未决量；
+- `scope + subject + predicate` 相同而 `value` 不同（两边取值都非空）→ `unresolved`：互相矛盾的事实不能同时当参考；
 - `subsumed`（一侧字段缺失）→ 粒度分歧：原子的一侧保留，复合的一侧按 §1.1.2 判违规并记录。
 
 **评分用法**：参考集 = `confirmedByBoth ∪ singleSided`（并集）；召回另报「只算 `confirmedByBoth`」的口径。内嵌 gold 不变，继续只用于闸门重跑。
