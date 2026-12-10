@@ -1148,7 +1148,7 @@ function buildCmd(root, outDir, opts = {}) {
 
 test('B10-6a CLI export → validate×2 → build 端到端（文档格式：行级 scenarioId、claim 不带）：产物齐全、gold 数正确、可 loadGoldset', () => {
   const root = scratch('e2e');
-  const { blindDir } = setupE2e(root);
+  const { blindDir, valDir } = setupE2e(root);
   for (const f of ['blind-A.jsonl', 'blind-B.jsonl', 'prompt.txt', 'manifest.json']) {
     assert.ok(existsSync(join(blindDir, f)), `缺 ${f}`);
   }
