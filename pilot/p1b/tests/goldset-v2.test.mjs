@@ -226,6 +226,12 @@ test('B10-1e ANNOTATE_SYSTEM_PROMPT 覆盖拆分规则、闭集与字段约定�
     'user | assistant | tool | quoted | unknown', '寒暄', '结论', 'source.scope']) {
     assert.ok(p.includes(token), `标注指令缺关键词 ${token}`);
   }
+  // 试标（两个模型族）实测：指令不给单条命题的 JSON 形状时，标注者会把 evidence 写成对象而不是数组（全部判无效）
+  assert.ok(p.includes('"evidence":[{"eventId"'), '标注指令必须给出 evidence 是数组的示例行');
+  assert.ok(p.includes('evidence 是数组'));
+  for (const pair of ['fact + active', 'decision + active', 'preference + suggestion-only', 'task-state + active', 'task-state + not-done']) {
+    assert.ok(p.includes(pair), `标注指令缺 type / status 搭配约定 ${pair}`);
+  }
   assert.equal(ANNOTATION_MODE, 'model-dual-blinded');
   assert.equal(POLICY_VERSION, 'union-policy@v2');
   assert.equal(GOLDSET_VERSION, 'goldset-v2');
