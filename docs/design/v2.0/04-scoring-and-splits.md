@@ -4,7 +4,7 @@
 > doc-version: 2.0
 > status: planned
 
-状态：**planned，r2：取消人工匹配/裁决前置**。[r1快照](history/2026-11-18-manual-r1/04-scoring-and-splits.txt)保留；自动规则以[08](08-auto-memory-and-correction.md)为准。来源：[future-architecture.md](../../plans/future-architecture.md) §7.1/§7.2；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §2 冻结决策 8、§3 D2（标注规范并入或独立见 [06-annotation-spec.md](06-annotation-spec.md)）。阈值数字一律以 [05-threshold-manifest.md](05-threshold-manifest.md) 为准，本文只定**口径**。
+状态：**planned，r2：取消人工匹配/裁决前置；r3（2026-12-10）：配对口径 v2（§2.1，判定键 + 盲判）**。[r1快照](history/2026-11-18-manual-r1/04-scoring-and-splits.txt)保留；自动规则以[08](08-auto-memory-and-correction.md)为准。来源：[future-architecture.md](../../plans/future-architecture.md) §7.1/§7.2；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §2 冻结决策 8、§3 D2（标注规范并入或独立见 [06-annotation-spec.md](06-annotation-spec.md)）。阈值数字一律以 [05-threshold-manifest.md](05-threshold-manifest.md) 为准，本文只定**口径**。
 
 ## 1. 场景家族切分（冻结决策 8）
 
@@ -32,6 +32,28 @@
 **mixed 语言归组**：`language: mixed` 场景的成绩**同时计入 zh 与 en 两组**（保守口径：两组都必须独立达标，mixed 不允许成为任一组的盲区）；语料配额计数中 mixed 另算、不占中英各 ≥40 的名额（与 manifest 口径一致）。
 
 **零输出**：场景零输出（无任何候选）时，该场景 precision **未定义**，聚合口径整体按「未定义且不通过」处理——**禁止**把零输出场景记成 precision=100% 或从分母剔除。
+
+### 2.1 配对口径 v2（`pairing@v2`，r3，2026-12-10）
+
+r2 留下的机器口径（`pairing@v1`，`first-exact-match; substring=FP+FN`）把「最终裁决交复核层」留成了空位：它比的是**归一化后的命题字符串**，不是 §2 表里的「同实体 + 同命题 + 同断言框架」。真抽取器在它下面 P 3.26% / R 5.80%，而同一批输出里 88%–98% 的 gold 证据事件都被说到了（[B8 报告](../../reviews/v2.0-p1b-b8-extraction-2026-12-09/EXTRACTION.md) §3）——测的是措辞，不是命题。r3 把 §2 的匹配落成可执行、有记录的三级流程；v1 的历史成绩不重算、不覆盖，v2 报告另附同一批候选的 v1 结果作连续性对照。（修订前的 §2 文本见[历史快照](history/2026-12-10-eval-v2/04-scoring-and-splits.txt)。）
+
+**流程（每个场景内，一对一）：**
+
+1. **判定键（机判）**：候选与 gold 按 [06 §1.1.4](06-annotation-spec.md) 的判定键比较，唯一实现是 `pilot/p1a/tools/granularity-check.mjs` 的 `sameClaim`（`scope + subject + predicate + value`，辅以 `speechAct + negated`）。`same`（I1）→ 配对成功。任一侧判定键字段缺失（`null`）时不判成功，交给第 2 级。
+2. **盲判（记录化模型 judge）**：第 1 级没配上的 gold 与候选，整场景一次性交给 judge。输入 = 场景事件（role + text）+ 未配对 gold 的全字段 + 未配对候选的命题字段（claim / type / status / role / assertion / 证据引文）。**输入里不得有任何词面相似度、配对建议或「最近 gold」提示；gold 与候选各按稳定 id 排序**；候选的闸门内部字段（决策理由、命中规则、异议类型）不进输入。judge 对每一对给出关系：`same` / `part`（候选是 gold 的子命题）/ `superset`（候选是复合命题，含 gold）/ `different`，并给每条未匹配候选一个标注：`extra-supported`（正确且可记，参考集漏标）/ `extra-trivial`（正确但不可记或琐碎）/ `wrong`（原文无依据、与原文矛盾、角色或时间错）。judge 的 prompt 版本、模型、原始输入输出全部随评分产物留档。
+3. **兜底（保守）**：judge 缺失、出错、输出不合法或自相矛盾（同一候选配多条 gold、关系不在闭集）→ 涉及的 gold 计 FN、候选计 FP，并计入 `unresolved` 必报项；不得静默忽略，重试次数写进产物。
+
+**计分**：`same` → TP；`part` → 候选 FP + gold FN（标注 `part`）；`superset` → 候选 FP、gold FN（标注 `superset`）；`different` → gold FN、候选 FP。tie-break 仍按本节第 2 条（证据更完整者优先：证据覆盖 gold 证据事件的多少，再看引文与 gold 引文的重合长度）；仍分不出 → 该 gold FN、相关候选全部 FP。
+
+**`type` 不进同一性**（与 06 §1.1.4 的判定键一致）：TP 对里候选与 gold 的 `type`、`status` 是否相同，作为描述性指标必报（`typeAgreement` / `statusAgreement`，分母 = TP 对数）。本轮**不设阈值**——要让它成为门槛，须按 [05 §1](05-threshold-manifest.md) 先把数字冻结进 manifest，禁止看了结果再定。
+
+**七类严重错误的机判对象**（§4 的定义不变）：只对**已配对的 TP 对**逐对比较，外加候选自身即可判定的两类（`unsupported-fact`：证据不可定位；`cross-scope-leak`：候选 `scope` ≠ 场景 `source.scope`）。v1 里「FP 候选对照全部未匹配 gold」的保守口径只留在 `pairing@v1` 的结果里——真抽取器下它把计数放大了一个数量级（B8 报告 §4），不进入 v2 的报告。未匹配候选的 `wrong` 标注另列为「候选正确性」读数。
+
+**必报**（v2 报告）：P / R（总体、zh、en、家族聚类 bootstrap 下界）、hold 率、`unresolved` 数、`typeAgreement` / `statusAgreement`、未匹配候选的三类标注计数、judge 的模型 / prompt 版本 / 调用次数 / 重试次数。
+
+**同族限制**：judge 模型不得与被测抽取模型同族；做不到时按 [08 §5](08-auto-memory-and-correction.md) 声明「同源偏差未排除」，该结果不得单独作为放行依据。
+
+**请求包盲性的可测约束**：请求包是 judge 输入的全部，必须满足——不含相似度字段；gold / 候选顺序与相似度无关（按 id）；不含抽取器内部字段；同一批输入的请求包字节确定。保护测试用「交换任意两条 gold 的位置，请求内容不变」一类断言钉住。
 
 ## 3. 六条硬规则（R1 修订锚定）
 

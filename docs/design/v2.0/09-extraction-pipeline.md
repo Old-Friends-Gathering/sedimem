@@ -320,7 +320,8 @@ R0 范围确定 → R1 锁外抽取 → R2 结构校验 → R3 证据核对 → 
 1. **重冻结**：受 r2 影响的 [01](01-candidate-schema.md)/[02](02-evidence-and-deletion.md)/[03](03-trust-promotion.md)/[05](05-threshold-manifest.md)/[06](06-annotation-spec.md) 条款重新冻结（版本化 diff + 保护测试绿）。重冻结清单至少含：① 01 的 `workflow.hold` 注解与真相层 `opId` 字段；② 01 的 `assertion.subject/predicate/value` 与 `speaker=quoted`；③ 02 的 R7 epoch 复查与补快照边界；④ 05 的 hold 计分口径；⑤ 06 的命题粒度规范（见第 3 条）。
 2. **测试**：§10 的 19 条在**真实现**上全绿（桩绿灯不计），且 §10.2 变异自检通过。
 3. **抽取质量（口径必须钉死，禁止自选参考集）**：
-   - 放行报告必须写死 `goldsetVersion + annotationMode + 匹配规约版本`（当前唯一可用：`goldset-v1` / `model-dual-blinded` / `pairing@v1`；P1b 期间禁止更换参考集）。
+   - 放行报告必须写死 `goldsetVersion + annotationMode + 配对规约 + judge prompt 版本与模型`。现行：`goldset-v2` / `model-dual-blinded` / `pairing@v2`（[04 §2.1](04-scoring-and-splits.md)、[06 §2.1](06-annotation-spec.md)，2026-12-10 r3/r4）；历史：`goldset-v1` / `pairing@v1`，成绩保留不重算。从 v1 到 v2 是一次版本化修订——v1 的逐字配对测的是措辞一致，不是 [B8 报告](../../reviews/v2.0-p1b-b8-extraction-2026-12-09/EXTRACTION.md) 要回答的问题；**v2 冻结后 P1b 期间不再更换参考集或配对口径**。
+   - precision / recall 的含义：候选与参考命题**同一**（判定键同一性；`type` 不进同一性，另报一致率）才算 TP；hold 仍计 FN。
    - 被测抽取模型不得与两遍盲评/judge 模型同族；无法避免时按 [08 §5](08-auto-memory-and-correction.md) 声明「同源偏差未排除」，且不得单独作为放行依据——必须叠加确定性 fixture 交叉验证（T-A19 全绿）。
    - 报告必附参考集 `confirmedByBoth` 比例（当前 5.6%），并据此限定结论强度：**不得称「客观真值准确率」**。
    - 门槛：precision ≥98% / recall ≥90%（中英分别达标、固定配置 3 次运行，[04](04-scoring-and-splits.md)/[05](05-threshold-manifest.md) 口径）；**hold 一律计入 FN**（保守口径，防「难例全 hold」推高 P/R），并单独必报 hold 率。

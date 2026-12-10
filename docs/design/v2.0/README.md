@@ -24,6 +24,17 @@
 
 **r3.4（独立对抗审核 R4 终审修订，2026-12-07）**：关掉 r3.3 引入的四处回退——英文转述允许来源名词前带修饰语（代词开头的小句仍不算）、英文强计划词不被同小句的完成态抵消、被否定的数字集合在转折词处截断、提交把关系目标复查前置并禁止把纠正降级成新事实。不新增词面规则；判据与策略版本不变。
 
+## 评测口径修订 r3 / r4（2026-12-10）
+
+B8 真抽取器评测（[报告](../../reviews/v2.0-p1b-b8-extraction-2026-12-09/EXTRACTION.md)）测出：逐字配对（`pairing@v1`）下真抽取器的 P/R 恒在个位数，测的是措辞不是命题；`goldset-v1` 与语料内嵌 gold 都缺判定键字段，接不住真抽取器的输出。维护者裁决后做一次版本化修订（维护者 2026-12-10 裁决「配对口径 v2 与参考集 v2 一起做」）：
+
+- [04 §2.1](04-scoring-and-splits.md)：`pairing@v2` = 判定键（唯一实现 `sameClaim`）→ 盲判（记录化模型 judge，输入不带词面提示）→ 保守兜底；`type` 不进同一性，另报一致率；七类严重错误只对 TP 对机判。
+- [06 §2.1](06-annotation-spec.md)：`goldset-v2` = 双族盲标 + 判定键裁决（`union-policy@v2`），`subject / predicate / value / speaker` 必填。
+- [05](05-threshold-manifest.md)：P / R 数值阈值不变；新增配对规约、参考集版本两行与一节描述性指标（不设阈值）。
+- [09 §11](09-extraction-pipeline.md)：放行报告钉死的版本从 v1 换到 v2；v2 冻结后 P1b 期间不再更换。
+
+v1 的全部资产（`pairing@v1` 评分器与保护测试、`goldset-v1`、依它们出的报告）保留只读，成绩不重算。修订前的规格文本见[历史快照](history/2026-12-10-eval-v2/README.txt)。
+
 ## 索引
 
 | 文件 | 冻结决策（计划 §2） | 内容 |
@@ -40,7 +51,7 @@
 | [adr-101-tokenizer.md](adr-101-tokenizer.md) | 6 tokenizer | DeepSeek 计数 + 生成模型声明；zai 查证记录 |
 | [adr-102-cost-quota.md](adr-102-cost-quota.md) | 7 成本/容量上限 | 闸门、额度项、出站安全、配置就绪验收 |
 
-机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 10，2026-12-07 冻结）。v10 变更：工具版本 b7.7-gate-r3.4，其余与 v9 相同。v9 变更：词表 negation@v5、策略版本 auto-memory-r2/4、工具版本 b7.7-gate-r3.3，重跑结果与 v8 相同；阈值数值未变。v8 变更：`thresholds.assertionLexicon` 升 negation@v4，`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（344 / 0 / 9，`policy:auto-memory-r2/3`）并仍标 `regression`；阈值数值未变。v7 变更：新增 `thresholds.assertionLexicon`（negation@v3，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
+机读阈值：`pilot/p1a/config/eval-manifest.json`（manifestVersion 11，2026-12-10 冻结）。v11 变更：新增 `thresholds.pairingRuleSet`（`judgement-key+blind-judge@v2`）、`thresholds.goldset`（`goldset-v2`，双族盲标）、`thresholds.reportedMetrics`（描述性、不设阈值）；阈值数值未变。v10 变更：工具版本 b7.7-gate-r3.4，其余与 v9 相同。v9 变更：词表 negation@v5、策略版本 auto-memory-r2/4、工具版本 b7.7-gate-r3.3，重跑结果与 v8 相同；阈值数值未变。v8 变更：`thresholds.assertionLexicon` 升 negation@v4，`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（344 / 0 / 9，`policy:auto-memory-r2/3`）并仍标 `regression`；阈值数值未变。v7 变更：新增 `thresholds.assertionLexicon`（negation@v3，唯一实现 assertion-checks.mjs）；`thresholds.gateBaseline` 更新为 r3 闸门重跑基线并标注 `regression`（test 集已暴露，不得当作泛化结论）；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）——阈值数值均未变。
 
 ## r1九项冻结核验表（对齐计划 §2）
 
@@ -54,7 +65,7 @@
 | 5 | 信任提升路径 | [03](03-trust-promotion.md) | [03](03-trust-promotion.md) + [protocol-sim.test.mjs](../../../pilot/p1a/tests/protocol-sim.test.mjs)（真相层 trust 恒 T2） | frozen（2026-11-18） |
 | 6 | tokenizer | [adr-101](adr-101-tokenizer.md) | [adr-101](adr-101-tokenizer.md)（accepted）+ [contract-guards.test.mjs](../../../pilot/p1a/tests/contract-guards.test.mjs)（计数快照：同输入同计数 + TOKENIZER_DECLARATION）+ [v2.0-p1.md §6](../../plans/v2.0-p1.md) 查证记录 | frozen（2026-11-18） |
 | 7 | 成本/容量上限 | [adr-102](adr-102-cost-quota.md) | [adr-102](adr-102-cost-quota.md)（accepted）+ [contract-guards.test.mjs](../../../pilot/p1a/tests/contract-guards.test.mjs)（闸门：无配置拒绝发起 / 超上限显式停机）+ [eval-manifest.json](../../../pilot/p1a/config/eval-manifest.json) | frozen（2026-11-18） |
-| 8 | 测试切分与打分规约 | [04](04-scoring-and-splits.md) + [05](05-threshold-manifest.md) | [04](04-scoring-and-splits.md) + [05](05-threshold-manifest.md) + [score.test.mjs](../../../pilot/p1a/tests/score.test.mjs) + [split-corpus.test.mjs](../../../pilot/p1a/tests/split-corpus.test.mjs) | frozen（2026-11-18） |
+| 8 | 测试切分与打分规约 | [04](04-scoring-and-splits.md) + [05](05-threshold-manifest.md) | [04](04-scoring-and-splits.md) + [05](05-threshold-manifest.md) + [score.test.mjs](../../../pilot/p1a/tests/score.test.mjs) + [split-corpus.test.mjs](../../../pilot/p1a/tests/split-corpus.test.mjs) | frozen（2026-11-18）；r3 修订（2026-12-10）：04 §2.1 配对口径 v2、05 新增三行，v1 资产保留 |
 
 出口核验：`node pilot/p1a/tools/exit-check.mjs .`只检查r1资产完整性、语料及参考产物；annotation-dual保留历史键名，模型参考模式允许通过但必须标来源，缺产物才pending，不等人工标注。工具ok不代表r2实现/质量通过。
 

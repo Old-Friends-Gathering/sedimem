@@ -4,7 +4,7 @@
 > doc-version: 2.1
 > status: planned
 
-状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`**。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
+状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`；r4（2026-12-10）：参考集 v2（§2.1，双族盲标 + 判定键裁决）**。r4 修订前的文本见[历史快照](history/2026-12-10-eval-v2/06-annotation-spec.txt)。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
 
 ## 1. gold claim 字段
 
@@ -130,6 +130,27 @@ A3 的边界（最容易分歧的三处，按此执行）：
 - 347条内嵌参考与778条模型并集版本独立；评价永远带goldset/annotation/manifest/匹配规约版本。同义/粒度问题由可执行拆分与匹配规范收敛，不要求用户手工校准。
 - 模型参考和judge不是客观真相；语义P/R应称“相对自动参考集得分”，已知错误用确定性证据和时序纠正fixture交叉验证，不掩盖同模型偏差。
 - gold工具已有枚举/证据校验继续复用，不变更既有参考数据。出口检查中的历史键annotation-dual保留兼容，但含义改为“参考集来源与产物完整性”，不阻塞于缺人。
+
+### 2.1 参考集 v2（`goldset-v2`，r4，2026-12-10）
+
+`goldset-v1`（778 条，两遍盲评并集，`confirmedByBoth` 5.6%）是在粒度规范之前标的：两遍各说各的，且没有 `subject / predicate / value / speaker`，判定键配不上。语料内嵌 gold 也接不住真抽取器的输出：约 20% 的被接纳候选是 gold 没记的正确命题、约 18% 对应的是 gold 合写句的一部分（[B8 报告](../../reviews/v2.0-p1b-b8-extraction-2026-12-09/EXTRACTION.md) §3.5）。r4 按下面的口径重标一版；旧版与依它出的成绩只读保留。
+
+**来源与盲性**：语料 `corpus-r3-2026-12-07`（218 场景，dev / test 切分不变）。两遍标注由**不同模型族**各自完成（记作 A / B，模型与 prompt 版本写进 goldset）；每遍只看盲评包（场景事件 + `source.scope`，由 `annotation-pass.mjs` 的 `buildBlindPackage` 剥离 gold 侧字段），看不到内嵌 gold、另一遍、被测抽取器的输出。标注 prompt（`gold-annotate-prompt@v1`，冻结）的内容就是本 §1 与 §1.1：原子命题、闭集、`speaker=quoted`、`status=not-done` 的用法。
+
+**字段**：§1 全表；`subject / predicate / value / speaker` **必填**（未知才写 `null`）。约定：`predicate` 用小写 snake_case 槽名（`version`、`retry_limit`、`schedule`），`value` 用原文取值文本（数值带单位），`subject` 用命题主体的短名词——判定键靠它们对齐，抽取器 prompt 用同一套约定。
+
+**导入校验**（逐条，fail-closed）：证据 `eventId + quote` 逐字定位且唯一；`type / role / status / speechAct / speaker` 在闭集内；原子性过 `granularity@v2` 的 `isAtomic`；同一遍内判定键不重复（I1 视为同一条，只留一条并记 `dedup`）。
+
+**比对与裁决**（记录化策略 `union-policy@v2`）：两遍按判定键（`sameClaim`）比对——
+
+- 同键且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
+- 只在一遍出现 → 保留，标 `singleSided`（记哪一遍）；
+- 同键但 `speechAct / negated` 不同（I2）→ `unresolved`：留在裁决表，不进评分分母，报告未决量；
+- `subsumed`（一侧字段缺失）→ 粒度分歧：原子的一侧保留，复合的一侧按 §1.1.2 判违规并记录。
+
+**评分用法**：参考集 = `confirmedByBoth ∪ singleSided`（并集）；召回另报「只算 `confirmedByBoth`」的口径。内嵌 gold 不变，继续只用于闸门重跑。
+
+**偏差声明**：若 A / B 中有一族与被测抽取器同族，评测报告按 [08 §5](08-auto-memory-and-correction.md) 声明「同源偏差未排除」，并叠加确定性 fixture（T-A19）交叉验证。
 
 ## 3. 自动裁决与防泄漏
 
