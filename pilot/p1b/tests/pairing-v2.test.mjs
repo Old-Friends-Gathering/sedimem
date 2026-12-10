@@ -204,10 +204,25 @@ test('B9-3a 请求包字节确定：交换 gold/候选输入顺序（含对象�
 
 test('B9-3b 请求包盲性：白名单字段、无闸门内部字段、无相似度字段、evidence 剥离 span', () => {
   const s = mkScenario({ gold: [mkGold(), mkGold({ goldId: 'S900-g02', claim: '结算服务的重试上限是 5 次', assertion: { predicate: 'retry_limit', value: '5次' }, evidence: [{ eventId: 'S900-m002', quote: '重试上限从 3 次提高到 5 次' }] })] });
-  // C1 的命题故意比 C2 长：排序若不是按 id（例如按长度或与 gold 的相似度），下面的顺序断言就会红
-  const c1 = mkCand({ claim: '结算服务的超时时间已经从十秒调整为三十秒并会随本周五的版本一起上线' });
-  const c2 = mkCand({ candidateId: 'C2', claim: '结算服务的重试上限提高到 5 次并且把批量导入的分片大小也一并压缩到原先的一半左右', assertion: { predicate: 'retry_limit', value: '5次' }, evidence: [{ eventId: 'S900-m002', quote: '重试上限从 3 次提高到 5 次', start: 5, end: 18, hash: 'sha256:x', resolvable: true }] });
-  const req = buildJudgeRequest(s, [c2, c1], s.gold);
+  // 三条候选：让 id 序（C1、C2、C3）与命题长度的升 / 降序、证据事件顺序、命题字典序、type / role 顺序都不一致——
+  // 排序若不是按稳定 id（按长度、按与 gold 的相似度、按证据顺序……），下面的顺序断言就会红
+  // （c1 的 type 取 task-state 而不是 decision：请求包的盲性断言按子串搜 "decision"，闭集取值会误中）
+  const c1 = mkCand({
+    type: 'task-state',
+    claim: '结算服务的超时时间已经从十秒调整为三十秒并会随本周五的版本一起上线',
+    evidence: [{ eventId: 'S900-m002', quote: '重试上限从 3 次提高到 5 次', start: 5, end: 18, hash: 'sha256:x', resolvable: true }],
+  });
+  const c2 = mkCand({
+    candidateId: 'C2', claim: '结算服务的重试上限提高到 5 次并且把批量导入的分片大小也一并压缩到原先的一半左右',
+    assertion: { predicate: 'retry_limit', value: '5次' },
+    evidence: [{ eventId: 'S900-m001', quote: '超时时间改成 30 秒', start: 9, end: 19, hash: 'sha256:x', resolvable: true }],
+  });
+  const c3 = mkCand({
+    candidateId: 'C3', claim: '安全组开放了 443 端口',
+    assertion: { subject: '安全组', predicate: 'port', value: '443' },
+    evidence: [{ eventId: 'S900-m003', quote: '已同步', start: 0, end: 3, hash: 'sha256:x', resolvable: true }],
+  });
+  const req = buildJudgeRequest(s, [c3, c2, c1], s.gold);
   const json = JSON.stringify(req);
   for (const forbidden of ['decision', 'reason', 'rulesHit', 'violations', 'objectionKind', 'flagged', 'provenance', 'similarity', 'similarTo', 'nearestGold', 'hint']) {
     assert.ok(!json.includes(`"${forbidden}"`), `请求包不得含字段 ${forbidden}`);
@@ -222,7 +237,7 @@ test('B9-3b 请求包盲性：白名单字段、无闸门内部字段、无相�
   assert.deepEqual(Object.keys(req.events[0]).sort(), ['eventId', 'role', 'text']);
   // gold / candidates 字段恰为白名单（B9-FIX H1：+scope 场景级字段），且按 id 排序
   assert.deepEqual(req.gold.map((g) => g.goldId), ['S900-g01', 'S900-g02']);
-  assert.deepEqual(req.candidates.map((c) => c.candId), ['C1', 'C2']);
+  assert.deepEqual(req.candidates.map((c) => c.candId), ['C1', 'C2', 'C3']);
   for (const g of req.gold) {
     assert.deepEqual(Object.keys(g).sort(), ['assertion', 'claim', 'evidence', 'goldId', 'role', 'scope', 'status', 'type']);
     assert.deepEqual(Object.keys(g.evidence[0]).sort(), ['eventId', 'quote']);
@@ -1220,4 +1235,41 @@ test('B9-23 只有 gold、零候选的场景：不写请求包、不需要裁决
   const mdRun1 = reportV2Md(scoreRun1);
   assert.ok(!mdRun1.includes('不可作放行成绩'), '逐 run 口径无该声明');
   assert.ok(mdRun1.includes('run 1 逐 run 口径'));
+});
+
+test('B9-19c holdRate 逐 run 口径：--run-index N 时只数该 run 的候选；合并口径才数全部', () => {
+  const root = mkdtempSync(join(tmpdir(), 'b9-h6c-'));
+  const gold = mkGold({ goldId: 'S-H7-g01' });
+  const rows = [
+    mkCand({ candidateId: 'C-R1A', scenarioId: 'S-H7', run: 1, claim: gold.claim }),
+    mkCand({ candidateId: 'C-R1B', scenarioId: 'S-H7', run: 1, assertion: { value: null } }),
+    mkCand({ candidateId: 'C-R2A', scenarioId: 'S-H7', run: 2, claim: gold.claim }),
+    mkCand({ candidateId: 'C-R2B', scenarioId: 'S-H7', run: 2, assertion: { value: null } }),
+  ];
+  const runDir = writeRunDir(root, rows);
+  // run 1：1 hold / 2 合法 = 0.5；run 2：3 hold / 4 合法 = 0.75；合并：4 / 6
+  writeFileSync(join(runDir, 'candidates.jsonl'), [
+    { ...rows[0], decision: 'accept' }, { ...rows[1], decision: 'hold' },
+    { ...rows[2], decision: 'hold' }, { ...rows[3], decision: 'hold' },
+    { ...rows[0], candidateId: 'C-R2C', run: 2, decision: 'hold' }, { ...rows[1], candidateId: 'C-R2D', run: 2, decision: 'accept' },
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const scenarios = [mkScenario({ scenarioId: 'S-H7', gold: [gold] })];
+  for (const [run, expected] of [[1, 0.5], [2, 0.75], [null, 4 / 6]]) {
+    const applied = applyRun({ runDir, scenarios, goldOf: null, decisionsDir: join(root, `dec-${run}`), outDir: join(root, `out-${run}`), run });
+    assert.equal(applied.judgeMeta.holdRate, expected, `run=${run}`);
+  }
+});
+
+test('B9-3d index.json 同时记语料场景数与实际使用的场景数（两者可以不同）', () => {
+  const root = mkdtempSync(join(tmpdir(), 'b9-idx-'));
+  const gold = mkGold({ goldId: 'S-I1-g01' });
+  const runDir = writeRunDir(root, [mkCand({ candidateId: 'C-I1', scenarioId: 'S-I1', assertion: { value: null } })]);
+  // S-I2 在 test 切分：语料有 2 个场景，dev 口径实际使用 1 个
+  const scenarios = [mkScenario({ scenarioId: 'S-I1', gold: [gold] }), mkScenario({ scenarioId: 'S-I2', split: 'test', gold: [mkGold({ goldId: 'S-I2-g01' })] })];
+  const outDir = join(root, 'prep');
+  const r = prepareRun({ runDir, scenarios, goldOf: null, outDir });
+  const index = JSON.parse(readFileSync(join(outDir, 'index.json'), 'utf8'));
+  assert.equal(index.corpusScenarios, 2);
+  assert.equal(index.scenarios, 1);
+  assert.equal(r.scenarios, 1);
 });

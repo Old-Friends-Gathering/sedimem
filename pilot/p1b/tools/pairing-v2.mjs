@@ -214,6 +214,11 @@ export function buildJudgeRequest(scenario, restCands, restGold) {
 }
 
 /** judge 的 prompt：system = 冻结裁决指令；user = 请求包 JSON（紧凑序列化，字节确定）。 */
+/** 冻结裁决指令的内容哈希：随产物记录，版本名之外的第二个钉子（改指令用字而忘升版本时可对账）。 */
+export function judgePromptSha256() {
+  return createHash('sha256').update(JUDGE_SYSTEM_PROMPT, 'utf8').digest('hex');
+}
+
 export function judgePrompts(request) {
   return { system: JUDGE_SYSTEM_PROMPT, user: JSON.stringify(request) };
 }
@@ -762,7 +767,8 @@ export function prepareRun({ runDir, scenarios, goldOf, outDir, goldsetFile = nu
     judgePromptVersion: JUDGE_PROMPT_VERSION,
     goldset: goldsetFile,
     runFilter: run,
-    scenarios: scenarios.length,
+    corpusScenarios: scenarios.length,
+    scenarios: selected.length,
     candidatesTotal: all.length,
     candidatesUsed,
     candidatesIgnored,
@@ -809,7 +815,9 @@ export function applyRun({ runDir, scenarios, goldOf, decisionsDir, outDir, gold
   // hold 率（H6）：run 目录 candidates.jsonl 的 decision==='hold' 占合法候选数；没有该文件 → null
   let holdRate = null;
   try {
-    const candRows = readFileSync(join(runDir, 'candidates.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    const candRows = readFileSync(join(runDir, 'candidates.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))
+      // 逐 run 口径（硬规则 4）：只数该 run 的候选，否则报的是多次运行的合并值
+      .filter((r) => run == null || r?.run === run);
     if (candRows.length > 0) {
       const holds = candRows.filter((r) => r?.decision === 'hold').length;
       holdRate = holds / candRows.length;

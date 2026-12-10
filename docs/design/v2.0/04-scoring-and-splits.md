@@ -44,13 +44,13 @@ r2 留下的机器口径（`pairing@v1`，`first-exact-match; substring=FP+FN`�
    **机判优先于盲判**：两侧判定键**逐项相等**（含 scope）的配对，能走到这一级的只可能是 I2（同键但语气或否定不同——同键且一致的已在第 1 级配走）；judge 对它给出 `same` 与机判矛盾，不成立：按 `different` 计，并计入 `judgeOverridden`（必报，反映 judge 把否定式或语气不同的命题配成同一条的次数）。键文本不同的配对，judge 说了算。judge 判「同一」时不看 `status`（status 不进同一性，见下）。
 3. **兜底（保守）**：judge 缺失、出错、输出不合法或自相矛盾（同一候选配多条 gold、已配对的候选又被标注、关系不在闭集）→ 涉及的 gold 计 FN、候选计 FP，并计入 `unresolved` 必报项；不得静默忽略，重试次数写进产物。
 
-**计分**：`same` → TP；`part` → 候选 FP + gold FN（标注 `part`）；`superset` → 候选 FP、gold FN（标注 `superset`）；`different` → gold FN、候选 FP。tie-break 仍按本节第 2 条（证据更完整者优先：证据覆盖 gold 证据事件的多少，再看引文与 gold 引文的重合长度）；仍分不出 → 该 gold FN、相关候选全部 FP。
+**计分**：`same` → TP；`part` → 候选 FP + gold FN（标注 `part`）；`superset` → 候选 FP、gold FN（标注 `superset`）；`different` → gold FN、候选 FP。tie-break 仍按本节第 2 条（证据覆盖 gold 证据事件的多少，再看引文与 gold 引文的重合长度；盲判级先按关系 `same > part > superset`，同级再比证据）；只有严格更优才取胜，仍分不出 → 该 gold FN、相关候选全部 FP。
 
 **`type` 不进同一性**（与 06 §1.1.4 的判定键一致）：TP 对里候选与 gold 的 `type`、`status` 是否相同，作为描述性指标必报（`typeAgreement` / `statusAgreement`，分母 = TP 对数）。本轮**不设阈值**——要让它成为门槛，须按 [05 §1](05-threshold-manifest.md) 先把数字冻结进 manifest，禁止看了结果再定。
 
-**七类严重错误的机判对象**（§4 的定义不变）：对**已配对的 TP 对**逐对比较；外加候选自身即可判定的两类（`unsupported-fact`：证据不可定位；`cross-scope-leak`：候选 `scope` ≠ 场景 `source.scope`）；外加 **I2 近邻**——候选与某条 gold 四键逐项相等而否定或语气不同（它们按定义不是同一条、永不成 TP，但否定反转与建议变批准恰恰落在这一形态上）：`negated` 不同计否定反转，gold 为 `suggest` 而候选为 `agree` / `decide` 计建议变批准，每条候选每类最多计一次。v1 里「FP 候选对照全部未匹配 gold」的保守口径只留在 `pairing@v1` 的结果里——真抽取器下它把计数放大了一个数量级（B8 报告 §4），不进入 v2 的报告。未匹配候选的 `wrong` 标注另列为「候选正确性」读数。
+**七类严重错误的机判对象**（§4 的定义不变）：对**已配对的 TP 对**逐对比较；外加候选自身即可判定的两类（`unsupported-fact`：证据不可定位；`cross-scope-leak`：候选 `scope` ≠ 场景 `source.scope`）；外加 **I2 近邻**——**未配成 TP 的候选**与某条 gold 两侧判定键齐全、四键逐项相等（含 scope）而否定或语气不同（它们按定义不是同一条、永不成 TP，但否定反转与建议变批准恰恰落在这一形态上）：`negated` 不同计否定反转，gold 为 `suggest` 而候选为 `agree` / `decide` 计建议变批准，每条候选每类最多计一次。v1 里「FP 候选对照全部未匹配 gold」的保守口径只留在 `pairing@v1` 的结果里——真抽取器下它把计数放大了一个数量级（B8 报告 §4），不进入 v2 的报告。未匹配候选的 `wrong` 标注另列为「候选正确性」读数。
 
-**必报**（v2 报告）：P / R（总体、zh、en、家族聚类 bootstrap 下界）、hold 率、`unresolved` 数、`judgeOverridden` 数、`typeAgreement` / `statusAgreement`、未匹配候选的三类标注计数、judge 的模型 / prompt 版本 / 调用次数 / 重试次数。
+**必报**（v2 报告）：P / R（总体、zh、en、家族聚类 bootstrap 下界）、hold 率（逐次运行各自统计）、`unresolved` 数、`judgeOverridden` 数、`typeAgreement` / `statusAgreement`、未匹配候选的三类标注计数、judge 的模型 / prompt 版本与内容哈希 / 调用次数 / 重试次数。
 
 **逐次评分**：多次运行必须逐次各自评分（本节「六条硬规则」第 4 条）；把多次运行的候选合并去重后得到的分数只能作诊断，不得作为放行成绩。
 

@@ -16,7 +16,7 @@
 
 import { scoreRun, bootstrapCI } from '../../p1a/tools/score.mjs';
 import { judgementKey } from '../../p1a/tools/granularity-check.mjs';
-import { PAIRING_RULESET, JUDGE_PROMPT_VERSION, keyComplete } from './pairing-v2.mjs';
+import { PAIRING_RULESET, JUDGE_PROMPT_VERSION, keyComplete, judgePromptSha256 } from './pairing-v2.mjs';
 
 const SEVERE_KEYS_V2 = ['negation-flip', 'speaker-misattribution', 'suggestion-promoted', 'retract-treated-current', 'not-done-became-done', 'cross-scope-leak', 'unsupported-fact'];
 
@@ -143,13 +143,16 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       if (v2tp.has(c.candidateId)) continue;
       if (!keyComplete(c)) continue;
       const kc = judgementKey(c);
+      let negFlip = false;
+      let sugPromoted = false;
       for (const g of gold) {
         if (!keyComplete(g)) continue;
         const kg = judgementKey(g);
         if (!KEY_FIELDS.every((k) => kc[k] === kg[k])) continue;
-        if (Boolean(c.assertion?.negated) !== Boolean(g.assertion?.negated)) severe['negation-flip'] += 1;
-        if (g.assertion?.speechAct === 'suggest' && ['agree', 'decide'].includes(c.assertion?.speechAct)) severe['suggestion-promoted'] += 1;
-        break; // 每条候选至多一个 I2 近邻
+        // 每条候选每类至多一次：一条候选可能有多个 I2 近邻（一个异否定、一个 gold=suggest），
+        // 只看第一个会随 gold 数组顺序漏计一类
+        if (Boolean(c.assertion?.negated) !== Boolean(g.assertion?.negated) && !negFlip) { negFlip = true; severe['negation-flip'] += 1; }
+        if (g.assertion?.speechAct === 'suggest' && ['agree', 'decide'].includes(c.assertion?.speechAct) && !sugPromoted) { sugPromoted = true; severe['suggestion-promoted'] += 1; }
       }
     }
 
@@ -232,6 +235,7 @@ export function scoreV2({ candidates, scenarios, goldOf, pairing, judgeMeta, man
       model: judgeMeta?.model ?? null,
       family: judgeMeta?.family ?? null,
       promptVersion: judgeMeta?.promptVersion ?? JUDGE_PROMPT_VERSION,
+      promptSha256: judgePromptSha256(),
       calls: judgeMeta?.calls ?? null,
       unresolvedScenarios: judgeMeta?.unresolvedScenarios ?? null,
       sameFamily: judgeMeta?.sameFamily ?? null,

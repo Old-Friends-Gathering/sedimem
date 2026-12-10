@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { scoreRun } from '../../p1a/tools/score.mjs';
-import { PAIRING_RULESET, JUDGE_PROMPT_VERSION, keyStage, applyPairing } from '../tools/pairing-v2.mjs';
+import { PAIRING_RULESET, JUDGE_PROMPT_VERSION, keyStage, applyPairing, judgePromptSha256 } from '../tools/pairing-v2.mjs';
 import { scoreV2, reportV2Md } from '../tools/score-v2.mjs';
 
 // ── 公共夹具 ────────────────────────────────────────────────────────
@@ -171,7 +171,7 @@ test('B9-11 必报项齐全：pairing/judge/labelAgreement/unmatched/partSuperse
     assert.ok(key in v2, `输出缺 ${key}`);
   }
   assert.equal(v2.pairing, PAIRING_RULESET);
-  assert.deepEqual(v2.judge, { mode: 'file-decisions', model: 'judge-x', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0, sameFamily: null, runFilter: null, overridden: 0, retries: null, unboundDecisions: null, mixed: false });
+  assert.deepEqual(v2.judge, { mode: 'file-decisions', model: 'judge-x', family: null, promptVersion: JUDGE_PROMPT_VERSION, calls: 2, unresolvedScenarios: 0, sameFamily: null, runFilter: null, overridden: 0, promptSha256: judgePromptSha256(), retries: null, unboundDecisions: null, mixed: false });
   assert.equal(v2.verdict, null, 'pilot 阶段 fail-closed 不出 pass/fail');
   // continuity = 同一批候选 + 同一份 gold 喂给未改动的 scoreRun
   const direct = scoreRun({ candidates, scenarios, manifest });
@@ -353,4 +353,23 @@ test('B9-18 H2：未配成 TP 的候选有 I2 近邻 gold → negation-flip / su
   const gNeg2 = mkGold({ goldId: 'S942-g02', claim: '网关不支持 https（复核）', assertion: { subject: '网关', predicate: 'protocol', value: 'https', negated: true }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
   const v5 = scoring([cAffirm], [gNeg, gNeg2]);
   assert.equal(v5.severe['negation-flip'], 1);
+});
+
+test('B9-18b I2 近邻有两个时两类各计一次，且与 gold 数组顺序无关', () => {
+  const gSuggest = mkGold({ goldId: 'S950-g01', claim: '建议把缓存 TTL 调到 60s', type: 'preference', assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'suggest' }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const gNeg = mkGold({ goldId: 'S950-g02', claim: '缓存 TTL 不是 60s', assertion: { subject: '缓存', predicate: 'ttl', value: '60s', negated: true }, evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五' }] });
+  const c = mkCand({
+    candidateId: 'C-2N', scenarioId: 'S950', claim: '决定把缓存 TTL 调到 60s', type: 'decision',
+    assertion: { subject: '缓存', predicate: 'ttl', value: '60s', speechAct: 'decide', negated: false },
+    evidence: [{ eventId: 'S900-m002', quote: '部署窗口是周五', start: 0, end: 6, hash: 'sha256:h', resolvable: true }],
+  });
+  for (const golds of [[gSuggest, gNeg], [gNeg, gSuggest]]) {
+    const s = mkScenario({ scenarioId: 'S950', gold: golds });
+    const goldOf = (id) => (id === 'S950' ? golds : null);
+    const pairing = buildPairing([s], [c], goldOf);
+    const v = scoreV2({ candidates: [c], scenarios: [s], goldOf, pairing, judgeMeta: JUDGE_META, manifest: { stage: 'pilot' } });
+    assert.equal(v.severe['suggestion-promoted'], 1, 'gold=suggest、候选=decide 的近邻计一次');
+    assert.equal(v.severe['negation-flip'], 1, '同键异否定的近邻计一次');
+    assert.equal(v.totals.tp, 0);
+  }
 });
