@@ -28,6 +28,11 @@
 | bootstrap | 家族聚类，B=2000 重采样，置信 95% | [04-scoring](04-scoring-and-splits.md) §3 | 参数写入 manifest，可调但须版本化 |
 | 严重错误逃逸 | 任一即阻断（七类，[04](04-scoring-and-splits.md) §4） | future-architecture §7.1 | 不可回滚——此为红线 |
 | 证据解析率 | 100% | future-architecture §7.1 | 不可回滚 |
+| 配对规约 | `pairing@v2`（判定键 + 盲判，[04 §2.1](04-scoring-and-splits.md)） | 04 §2.1（2026-12-10 r3） | 退回 v1 = 评测口径修订 + 对抗审核重审；v1 历史成绩保留 |
+| 参考集版本 | `goldset-v2`（双族盲标并集，[06 §2.1](06-annotation-spec.md)） | 06 §2.1（2026-12-10 r4） | 同上；`goldset-v1` 保留只读 |
+| 描述性指标（不设阈值） | `typeAgreement`、`statusAgreement`、`unresolved`、`judgeOverridden`、`holdRate`、未匹配候选三类标注 | 04 §2.1（2026-12-10 r3） | 要成为门槛须先在本表冻结数字 |
+
+**r3 说明（2026-12-10）**：P / R 的数值阈值（≥98% / ≥90%）不变；变的是它们**怎么算**——配对从逐字全等换成判定键 + 盲判（[04 §2.1](04-scoring-and-splits.md)），参考集从 `goldset-v1` 换成 `goldset-v2`（[06 §2.1](06-annotation-spec.md)）。这是看 v2 结果**之前**定的口径，不是看了结果再调阈值。
 
 **范围声明（消除引用悬空）**：保留期、条数/字节上限、扫描路径等**数据治理数值不在本 manifest**——归属 docs/12-data-map.md，登记框架见 [02-evidence-and-deletion.md](02-evidence-and-deletion.md) §8 逐资产登记表。本 manifest 只冻结评测阈值。
 
