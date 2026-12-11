@@ -20,7 +20,7 @@ import { NEGATION_LEXICON_VERSION } from './assertion-checks.mjs';
 import { createSnapshotStore } from './evidence.mjs';
 import { isMain } from '../../p1a/tools/is-main.mjs';
 
-const PIPELINE_VERSION = 'pipeline@b7.7-gate-r3.4';
+export const PIPELINE_VERSION = 'pipeline@b12-gate-r5';
 
 /**
  * 读取语料目录下所有 scenarios-*.jsonl。

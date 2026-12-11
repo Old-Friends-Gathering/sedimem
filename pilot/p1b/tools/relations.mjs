@@ -1,7 +1,7 @@
 // relations.mjs —— supersedes 关系校验与新值证据绑定（管线层纯函数）
 // 规格：docs/design/v2.0/09-extraction-pipeline.md §6 行 6（r3.2）、§8（提交/写前复核）
 // 单一实现：ingest 的入参校验、decide 的追加关系、（经同一判据推导的）commit 锁内复查共用本模块。
-import { numbersIn } from './objection.mjs';
+import { numbersIn, normalizeNumeralsForCompare } from './objection.mjs';
 
 /**
  * 校验一条候选自带 / 待追加的 supersedes 关系（r3.2，09 §6 行 6）。
@@ -41,11 +41,12 @@ export function validateRelation(rel, meta, truth = [], { pipelineGenerated = fa
 
 // A6：更正 / 修订的新值必须有证据绑定（09 §7 M3 口径扩到抽取路径）。
 // 数值用数值集合精确比较（新值的每个数都必须出现在某条引文里）；非数值非空值用忽略大小写的子串；空值视为未绑定。
+// 数字与时刻先做与 R4 同一把归一（审核 J 次要项）：否则「02:00-04:00」对引文「凌晨两点到四点」在异议层认相等、在绑定层判未绑定。
 export function newValueBound(value, quotes) {
-  const v = String(value ?? '').trim();
+  const v = normalizeNumeralsForCompare(String(value ?? '').trim());
   if (!v) return false;
   const nums = numbersIn(v);
-  const list = (Array.isArray(quotes) ? quotes : []).map((q) => String(q ?? ''));
+  const list = (Array.isArray(quotes) ? quotes : []).map((q) => normalizeNumeralsForCompare(String(q ?? '')));
   if (nums.size > 0) {
     return list.some((q) => {
       const qn = numbersIn(q);

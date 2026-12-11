@@ -46,7 +46,7 @@ function ingestAndDecide(sim, c, ctx = {}) {
 test('T-A0 模拟器与真管线策略版本一致', () => {
   const { sim } = fixture();
   assert.equal(sim.policyVersion, P);
-  assert.equal(P, 'policy:auto-memory-r2/4');
+  assert.equal(P, 'policy:auto-memory-r2/5');
 });
 
 test('T-A1 accept 后真相层 trust 恒为 T2，且不存在隐式提权写入', () => {
