@@ -37,6 +37,8 @@ v1 的全部资产（`pairing@v1` 评分器与保护测试、`goldset-v1`、依�
 
 **r5（2026-12-11，参考集 v2 两遍语义配对）**：两遍条目先按判定键与归一化文本比对，对不上的再做两遍之间的语义配对（盲判：`goldset-v2.mjs match-prepare` → 裁决 → `build --match-decisions`）。[06 §2.1](06-annotation-spec.md) 补齐口径——请求包构成（候选侧 = 需要盲判的 A 条目，gold 侧 = 该场景全部 B 条目）、`judgeUnmatched` 与 `judgeUnresolved` 分开报、`judgeContest`（judge 判 same 但竞争落单的 A 条目不重复进 gold）、同一场景 gold 内不得有两条互为确认的条目、裁决与请求包按指纹绑定、拿不到不同模型族时两遍同族的显式放行。运行环境的模型族限制与维护者裁决（接受全 GLM 并声明同源偏差）记在[计划文档](../../plans/v2.0-p1.md) §7 的 B10 / B11 行。修订前的文本见[历史快照](history/2026-12-11-goldset-match/README.txt)。
 
+**r5（2026-12-11，B12 闸门与抽取修订；[09](09-extraction-pipeline.md) §2 / §5 / §6）**：B8 真抽取器评测与 [B11 前半](../../reviews/v2.0-p1b-b11-eval-v2-2026-12-11/EVALUATION.md)在真实输出上确认了四处闸门误拒真命题，据此修订——§6 行 6 的**冲突对象**收窄（被撤回的旧说法、未获接受的建议、否定式对肯定式、语气不同、一侧取值缺失都不再算冲突，排除原因留稳定代码；判定是唯一实现）；§6 行 3 的注入检查覆盖**证据所在事件的完整文本**；§5 R4 的 `quote-value-mismatch` 比较前归一中文数字与时刻；§2 抽取 prompt 升 `extract-prompt@v2`（标签与 [06](06-annotation-spec.md) 对齐、更正句的标法、`negated` 的用法、输入里的指令不当事实、相对日期带条件）并补 speaker 必填与更长的端口超时。策略版本随之升 `policy:auto-memory-r2/5`，决策矩阵的任何改动都按 §6 末条做版本化 diff 与回归。不新增词面特判、不给否定词表加词。修订前的文本见[历史快照](history/2026-12-11-b12-r5/README.txt)。
+
 ## 索引
 
 | 文件 | 冻结决策（计划 §2） | 内容 |
