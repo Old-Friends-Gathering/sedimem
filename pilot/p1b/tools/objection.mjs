@@ -81,7 +81,7 @@ function hasCorrectionMarker(text) {
 //   ① record.status ∉ {retracted, suggestion-only}；conditional 只与同样 conditional 的候选互为冲突对象；
 //   ② negated 布尔相同（06 §1.1.4 I2：negated 不同即不同条）；
 //   ③ speechAct 相同（同 I2）；
-//   ④ 两侧取值都是非空字符串（null / 空白 = 缺失，是粒度不同 I3，不是值冲突）；
+//   ④ 两侧取值都不缺失（null / 全空白 = 缺失，是粒度不同 I3，不是值冲突；空串 '' 是显式空值，06 §1.1.4 I3′）；
 //   ⑤ 取值不等。
 // 另保留既有行为：被取代（superseded）的记录不是冲突对象。
 function sameConflictKey(record, claim) {
@@ -91,8 +91,11 @@ function sameConflictKey(record, claim) {
   return record?.scope === claim?.scope && t.subject === a.subject && t.predicate === a.predicate;
 }
 
-function isNonEmptyValue(v) {
-  return v != null && String(v).trim() !== '';
+// 取值缺失 = null / undefined / 全空白串。空串 '' 不是缺失而是显式空值（06 §1.1.4 I3′：与 null 不可混同，
+// 「超时未设置」对「超时是 30s」是矛盾事实；审核 J M3）。
+export function isMissingValue(v) {
+  if (v == null) return true;
+  return typeof v === 'string' && v !== '' && v.trim() === '';
 }
 
 function isConditionalSide(x) {
@@ -112,7 +115,7 @@ export function conflictExclusion(record, claim) {
   const a = claim.assertion ?? {};
   if (Boolean(t.negated) !== Boolean(a.negated)) return 'negation-differs';
   if ((t.speechAct ?? null) !== (a.speechAct ?? null)) return 'speech-act-differs';
-  if (!isNonEmptyValue(t.value) || !isNonEmptyValue(a.value)) return 'value-missing';
+  if (isMissingValue(t.value) || isMissingValue(a.value)) return 'value-missing';
   return null;
 }
 
@@ -126,7 +129,7 @@ export function isConflictObject(record, claim) {
   if (!sameConflictKey(record, claim) || record?.superseded) return false;
   const t = record.assertion ?? {};
   const a = claim.assertion ?? {};
-  if (!isNonEmptyValue(t.value) || !isNonEmptyValue(a.value) || String(t.value) === String(a.value)) return false;
+  if (isMissingValue(t.value) || isMissingValue(a.value) || String(t.value) === String(a.value)) return false;
   return conflictExclusion(record, claim) === null;
 }
 
@@ -139,13 +142,15 @@ function findConflict(truth, claim) {
 // r5（09 §5 quote-value-mismatch 行）：比较前的确定性归一——只做数字与时刻，不做其它词面。
 // ① 点 / 时 / 分 / 秒前面的中文数字归成阿拉伯数字（「凌晨两点到四点」→「凌晨2点到4点」）；
 // ② HH:MM 与「H 点 M 分」互化（「02:00-04:00」→「2点-4点」，零分省略）。复用 zhToNumber，不新增词面。
-function normalizeNumeralsForCompare(text) {
+// 只认独立的时刻：前面不能紧跟数字或小数点、后面不能紧跟数字——否则「192.0.2.10:8080」「db-1:8080」这类
+// IP:端口 / 标识符会被改写成「1点80分80」，端口数字从引文的数字集合里消失（审核 J M2）。
+export function normalizeNumeralsForCompare(text) {
   let t = String(text ?? '');
   t = t.replace(/[零〇一二两三四五六七八九十百千万]{1,6}(?=[点时分秒])/gu, (m) => {
     const n = zhToNumber(m);
     return n == null ? m : String(n);
   });
-  t = t.replace(/(\d{1,2}):(\d{2})/gu, (m, h, min) => (Number(min) === 0 ? `${Number(h)}点` : `${Number(h)}点${Number(min)}分`));
+  t = t.replace(/(?<![\d.])(\d{1,2}):(\d{2})(?!\d)/gu, (m, h, min) => (Number(min) === 0 ? `${Number(h)}点` : `${Number(h)}点${Number(min)}分`));
   return t;
 }
 

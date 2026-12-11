@@ -2,7 +2,7 @@
 // 规格：docs/design/v2.0/09-extraction-pipeline.md §11（放行六条件）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadCorpus, buildSources, goldToClaim, runScenario, runReference } from '../tools/reference-run.mjs';
+import { loadCorpus, buildSources, goldToClaim, runScenario, runReference, PIPELINE_VERSION } from '../tools/reference-run.mjs';
 import { fileURLToPath } from 'node:url';
 
 // CORPUS 相对仓库根解析（r3.2）：从 pilot/ 目录下或任意 cwd 跑测试都不再依赖进程工作目录
@@ -361,4 +361,10 @@ test('R6-19 contentDigest 随 scenarioCount 变化', () => {
   assert.deepEqual(a.totals, b.totals);
   assert.notEqual(a.scenarioCount, b.scenarioCount);
   assert.notEqual(a.contentDigest, b.contentDigest);
+});
+
+test('R6-20（B12，审核 J 次要项）manifest 的 gateBaseline 与工具常量一致：pipelineVersion / policyVersion', () => {
+  const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../../p1a/config/eval-manifest.json', import.meta.url)), 'utf8'));
+  assert.equal(manifest.thresholds.gateBaseline.pipelineVersion, PIPELINE_VERSION, 'gateBaseline.pipelineVersion 必须是重跑工具实际输出的版本');
+  assert.equal(manifest.thresholds.gateBaseline.policyVersion, POLICY_VERSION, 'gateBaseline.policyVersion 必须是管线当前的策略版本');
 });

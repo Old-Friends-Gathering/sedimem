@@ -23,7 +23,7 @@
 //   - audit-pending 期间禁止任何新提交（fail-closed），reconcile 后解除；
 //   - accept 不提权：truth 记录恒 T2，trustWrites() 恒空。
 import { resolveEvidence } from './evidence.mjs';
-import { generateObjection, isConflictObject, conflictExclusion, numbersIn } from './objection.mjs';
+import { generateObjection, isConflictObject, conflictExclusion, numbersIn, isMissingValue, normalizeNumeralsForCompare } from './objection.mjs';
 import { matchCorrection } from './corrections.mjs';
 import { checkAssertion } from './assertion-checks.mjs';
 import { INJECTION_PATTERNS } from './lexicons.mjs';
@@ -248,6 +248,19 @@ export function createPipeline({
     return { conflict, exclusions: [...new Set(exclusions)] };
   }
 
+  // 审核 J M1：候选的 supersedes 关系指向的记录都还在、且候选取值等于这些记录的现值（两侧都不是缺失值）
+  // → 它只是撤回 / 复述，不是新值。目标找不到或取值不同 → false（照常要求新值绑定证据）。
+  function restatesTargetValue(meta) {
+    const targets = (meta.relations ?? [])
+      .filter((rel) => rel.kind === 'supersedes')
+      .map((rel) => truth.find((t) => t.recordId === (rel.targetRecordId ?? rel.target)))
+      .filter(Boolean);
+    if (targets.length === 0) return false;
+    const v = meta.assertion?.value;
+    if (isMissingValue(v)) return false;
+    return targets.every((t) => !isMissingValue(t.assertion?.value) && String(t.assertion.value) === String(v));
+  }
+
   // 单次矩阵求值（不含行 8）；返回 {decision, reason, rulesHit, ...}
   function evaluate(c, { correctionApplied = false } = {}) {
     const rulesHit = [];
@@ -328,8 +341,10 @@ export function createPipeline({
       }
       rulesHit.push('conflict-superseded');
     } else if (
-      (meta.relations ?? []).some((rel) => rel.kind === 'supersedes')
-      && !newValueBound(meta.assertion?.value, (meta.evidence ?? []).map((e) => e.quote))
+      // 审核 J M1：撤回 / 复述式更正不带新值——候选取值与关系目标的现值相同（两侧都不是缺失值）时不是「新值」，
+      // 豁免绑定；否则单目标撤回会被下面的守卫一律挂起，被撤回的变更继续有效。
+      !restatesTargetValue(meta) && !newValueBound(meta.assertion?.value, (meta.evidence ?? []).map((e) => e.quote))
+      && (meta.relations ?? []).some((rel) => rel.kind === 'supersedes')
     ) {
       // r5 交互修正（B12-D1）：带 supersedes 关系的候选**无论是否命中冲突对象**，新值都必须绑定证据
       // （A6/M3 的保护意图；T-C57③ 钉住）。冲突对象收窄后（④ 取值非空），空值 / 缺值候选不再构成冲突，
@@ -463,10 +478,10 @@ export function createPipeline({
 
     // M3：修订/撤回必须让新值出现在证据引文中（纠正消息自身应是事件），否则证据悬空
     if (m.kind === 'correction') {
-      // N2：数值集合精确匹配（禁子串——旧引文「配置是 8080」不得证明新值 80）
-      const newNums = numbersIn(String(m.newValue ?? ''));
+      // N2：数值集合精确匹配（禁子串——旧引文「配置是 8080」不得证明新值 80）；数字与时刻先做与 R4 同一把归一
+      const newNums = numbersIn(normalizeNumeralsForCompare(String(m.newValue ?? '')));
       const bound = (evidence ?? []).some((e) => {
-        const quoteNums = numbersIn(String(e.quote ?? ''));
+        const quoteNums = numbersIn(normalizeNumeralsForCompare(String(e.quote ?? '')));
         if (newNums.size === 0) return false;
         return [...newNums].every((n) => quoteNums.has(n));
       });

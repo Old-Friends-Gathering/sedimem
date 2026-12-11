@@ -2015,3 +2015,60 @@ test('T-C94 r5 行 6（S057 数值形态）：引文「凌晨两点到四点」�
   const r = p.decide(c[0].candidateId);
   assert.equal(r.decision, 'accept', `中文时刻与 HH:MM 是同一取值，不得按 quote-value-mismatch 挂起（实际 ${r.reason}）`);
 });
+
+function fixtureWithEvents(events) {
+  const fx = baseFixture();
+  for (const [eventId, text] of events) addEvent(fx, eventId, text);
+  return createPipeline(fx);
+}
+
+test('T-C95 r5（审核 J M1）单目标撤回不带新值：豁免新值绑定 → accept，提交后原记录被取代', () => {
+  const p = fixtureWithEvents([['S1-m191', '主库端口是 8080。'], ['S1-m192', '端口先别改，撤销这次变更。']]);
+  const c = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '主库端口是 8080', quote: '主库端口是 8080', eventId: 'S1-m191', value: '8080', subject: 'db-primary', predicate: 'port' })] });
+  p.decide(c[0].candidateId);
+  p.commit(c[0].candidateId, { opId: 'op-1', expected: expectedFor(p, c[0].candidateId) });
+  const r = p.correct({ text: '端口先别改，撤销这次变更', scope: 'repo:demo', evidence: [{ eventId: 'S1-m192', quote: '端口先别改，撤销这次变更' }] });
+  assert.equal(r.kind, 'retraction');
+  assert.equal(r.decision, 'accept', `撤回不带新值，不得按 new-value-not-in-evidence 挂起（实际 ${r.decision}/${r.detail ?? r.reason ?? ''}）`);
+  p.commit(r.candidateId, { opId: 'op-2', expected: expectedFor(p, r.candidateId) });
+  const live = p.truthRecords().filter((t) => !t.superseded);
+  assert.equal(live.length, 1, '被撤回的原记录被取代');
+  assert.equal(live[0].status, 'retracted');
+});
+
+test('T-C96 r5（审核 J M1）更正之后再撤回该变更（文本不带取值）同样接纳', () => {
+  const p = fixtureWithEvents([['S1-m193', '主库端口是 8080。'], ['S1-m194', '端口说错了，应该是 8081。'], ['S1-m195', '端口撤销这次变更。']]);
+  const c = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '主库端口是 8080', quote: '主库端口是 8080', eventId: 'S1-m193', value: '8080', subject: 'db-primary', predicate: 'port' })] });
+  p.decide(c[0].candidateId);
+  p.commit(c[0].candidateId, { opId: 'op-1', expected: expectedFor(p, c[0].candidateId) });
+  const r1 = p.correct({ text: '端口说错了，应该是 8081', scope: 'repo:demo', evidence: [{ eventId: 'S1-m194', quote: '端口说错了，应该是 8081' }] });
+  assert.equal(r1.decision, 'accept');
+  p.commit(r1.candidateId, { opId: 'op-2', expected: expectedFor(p, r1.candidateId) });
+  const r2 = p.correct({ text: '端口撤销这次变更', scope: 'repo:demo', evidence: [{ eventId: 'S1-m195', quote: '端口撤销这次变更' }] });
+  assert.equal(r2.decision, 'accept', `撤回不带新值，不得挂起（实际 ${r2.decision}/${r2.detail ?? ''}）`);
+});
+
+test('T-C97 r5（审核 J M3）显式空串取值入库后，同键的有值候选 hold（矛盾事实不并存）；null 取值不算冲突（S024 形态不变）', () => {
+  for (const [first, expected] of [['', 'hold'], [null, 'accept']]) {
+    const p = fixtureWithEvents([['S1-m196', '超时留空。'], ['S1-m197', '超时是 30s。']]);
+    const a = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '超时留空', quote: '超时留空', eventId: 'S1-m196', value: first, subject: 'deploy-service', predicate: 'timeout' })] });
+    p.decide(a[0].candidateId);
+    p.commit(a[0].candidateId, { opId: 'op-1', expected: expectedFor(p, a[0].candidateId) });
+    const b = p.ingest({ runKey: 'r2', claims: [claimOf({ claim: '超时是 30s', quote: '超时是 30s', eventId: 'S1-m197', value: '30s', subject: 'deploy-service', predicate: 'timeout' })] });
+    const r = p.decide(b[0].candidateId);
+    assert.equal(r.decision, expected, `首条取值 ${JSON.stringify(first)}：第二条应 ${expected}（实际 ${r.decision}/${r.detail ?? r.reason}）`);
+  }
+});
+
+test('T-C98 r5（审核 J M1 的边界）带 supersedes 关系、取值是与目标不同的新值而目标不是冲突对象 → 仍要求新值绑定证据', () => {
+  const p = fixtureWithEvents([['S1-m198', '主库端口有条件地是 8080。'], ['S1-m199', '配置有调整。']]);
+  const a = p.ingest({ runKey: 'r1', claims: [claimOf({ claim: '主库端口有条件地是 8080', quote: '主库端口有条件地是 8080', eventId: 'S1-m198', value: '8080', subject: 'db-primary', predicate: 'port', status: 'conditional' })] });
+  p.decide(a[0].candidateId);
+  p.commit(a[0].candidateId, { opId: 'op-1', expected: expectedFor(p, a[0].candidateId) });
+  // 目标是 conditional、候选是 active → conditional-mismatch，不构成冲突对象；候选带了 supersedes、取值是新值 8081，
+  // 但引文里没有 8081 → 不是撤回 / 复述，不得豁免绑定
+  const b = p.ingest({ runKey: 'r2', claims: [claimOf({ claim: '主库端口是 8081', quote: '配置有调整', eventId: 'S1-m199', value: '8081', subject: 'db-primary', predicate: 'port', extra: { relations: [{ kind: 'supersedes', targetRecordId: 'tr-1' }] } })] });
+  const r = p.decide(b[0].candidateId);
+  assert.equal(r.decision, 'hold', `新值没有证据绑定（实际 ${r.decision}/${r.detail ?? r.reason}）`);
+  assert.equal(r.detail, 'new-value-not-in-evidence');
+});

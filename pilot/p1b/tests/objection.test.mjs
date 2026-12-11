@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateObjection, isConflictObject, conflictExclusion } from '../tools/objection.mjs';
+import { newValueBound } from '../tools/relations.mjs';
 
 const truth = [
   { recordId: 'tr-1', scope: 'repo:demo', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } },
@@ -267,4 +268,31 @@ test('R4-23 r5 数值归一：纯阿拉伯数字缺值场景结果不变', () =>
 test('R4-24 r5 数值归一：时刻 HH:MM 与「H 点 M 分」互认（14:30 ↔ 14点30分）不误报', () => {
   const r = generateObjection({ claim: zhTimeClaim('14:30', '维护窗口 14点30分开始'), truth: [], sourceScope: 'repo:demo' });
   assert.equal(r.objection, null);
+});
+
+test('R4-25 r5（审核 J M2）数值归一不改写 IP:端口 / 标识符里的冒号数字：端口数字在引文里就不报', () => {
+  for (const quote of ['服务部署在 192.0.2.10:8080', '网关地址 127.0.0.1:8080', '服务地址 localhost:8080', '服务地址 db-1:8080 对外']) {
+    const r = generateObjection({ claim: zhTimeClaim('8080', quote), truth: [], sourceScope: 'repo:demo' });
+    assert.equal(r.objection, null, `${quote}：端口数字不得被时刻归一改写`);
+  }
+});
+
+test('R4-26 r5（审核 J M3）空串是显式空值（06 §1.1.4 I3′）：对非空取值算冲突；null / 全空白才是缺失', () => {
+  const rec = (value) => ({ scope: 'repo:demo', status: 'active', assertion: { subject: 'deploy-service', predicate: 'timeout', value, speechAct: 'state', negated: false } });
+  const cand = (value) => ({ scope: 'repo:demo', status: 'active', assertion: { subject: 'deploy-service', predicate: 'timeout', value, speechAct: 'state', negated: false } });
+  assert.equal(isConflictObject(rec(''), cand('30s')), true, '「超时未设置」对「超时是 30s」是矛盾事实');
+  assert.equal(conflictExclusion(rec(''), cand('30s')), null);
+  assert.equal(isConflictObject(rec('30s'), cand('')), true);
+  assert.equal(isConflictObject(rec(null), cand('30s')), false, 'null 是缺失：粒度不同，不是值冲突');
+  assert.equal(isConflictObject(rec('  '), cand('30s')), false, '全空白串是缺失');
+  assert.equal(conflictExclusion(rec('  '), cand('30s')), 'value-missing');
+  assert.equal(isConflictObject(rec(''), cand('')), false, '两个显式空值相等');
+  assert.equal(isConflictObject(rec(''), cand(null)), false, '一侧缺失仍不算冲突');
+});
+
+test('R4-27 r5（审核 J 次要项）新值证据绑定与 R4 同一数值口径', () => {
+  assert.equal(newValueBound('02:00-04:00', ['维护窗口是凌晨两点到四点']), true);
+  assert.equal(newValueBound('14:30', ['维护窗口 14点30分开始']), true);
+  assert.equal(newValueBound('9090', ['端口是 8080']), false);
+  assert.equal(newValueBound('', ['端口是 8080']), false);
 });

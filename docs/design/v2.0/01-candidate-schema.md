@@ -105,7 +105,7 @@ accepted ──supersede──▶ superseded（修订链：新候选 accept 时�
 
 ```jsonc
 "hold": { "reason": "unresolved|stale-evidence", "decidedAt": "2026-11-18T12:00:00Z",
-          "policyVersion": "policy:auto-memory-r2/4",
+          "policyVersion": "policy:auto-memory-r2/5",
           "unresolved": { "subject": "db-primary", "predicate": "port", "value": null } }
 ```
 
