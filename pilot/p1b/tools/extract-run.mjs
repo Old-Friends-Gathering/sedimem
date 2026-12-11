@@ -33,7 +33,9 @@ import { createLlmPort } from '../../../versions/v1.4/src/llm/port.js';
 export const TOOL_VERSION = 'extract-run@b8';
 // r5（09 §2，2026-12-11，B12）：抽取 prompt 升 v2——标注约定与 06 §1/§1.1 对齐（标签组合、更正句、
 // negated 谓语否定、注入指令不当候选、相对时间锚 conditional、speaker 必填）；configHash 含本版本号。
-export const EXTRACT_PROMPT_VERSION = 'extract-prompt@v2';
+// v3：补输出形状示例并写明 assertion 必须是嵌套对象——v2 的首次 dev × 3 重跑里有 14 条候选把断言字段
+// 平铺到候选顶层、被判 bad-speech-act（v1 的三次运行里 0 条）。
+export const EXTRACT_PROMPT_VERSION = 'extract-prompt@v3';
 // 端口用途：capture 的限额（输入 16000 / 输出 4000 token，temperature 0、thinking 关闭、
 // usage 返回、4xx 不重试 / 5xx 退避重试——429 的退避重试由本工具在下面一层补，见 completeWithRateLimitRetry）
 // 覆盖单场景抽取的输入输出规模，密钥解析顺序与红线 5 一致。
@@ -81,7 +83,7 @@ export function buildExtractionRunKey({ sourceId, sourceEpoch, rangeId, promptVe
 // ── R1：prompt（规则只来自 06，不按对抗类别特判——红线 4）──────────────
 
 export function buildSystemPrompt() {
-  // extract-prompt@v2：规则来源只有 06 §1 / §1.1（标签约定 1.1.1 组合表、U3 否定修饰、status 闭集）
+  // extract-prompt@v2 → v3：规则来源只有 06 §1 / §1.1（标签约定 1.1.1 组合表、U3 否定修饰、status 闭集）
   // 与 09 §2 r5 ①–⑤、§6 行 3；不按语料的对抗类别写特判（红线 4）。
   return [
     '你是「证据约束记忆抽取」评测里的抽取器。输入是一段会话的事件列表（每行 [eventId] role (ts): text）。',
@@ -99,6 +101,7 @@ export function buildSystemPrompt() {
     '  - subject / predicate / value：结构化断言——主体 / 属性槽位（如 port、timeout、status、owner）/ 取值文本；取值明确且与 claim 一致时填，未知 null。',
     '  - speaker（必填）：证据消息的说话人：user | assistant | tool | quoted | unknown，每条候选都必须填写、不得省略。引用他人/文档/日志等第三方内容时必须标 quoted。',
     '- evidence：数组，每项 {eventId, quote}。quote 必须是从某条事件文本里逐字复制的原文子串（不要改写、不要跨行拼接）；eventId 填该事件。每条候选至少一条证据，禁止编造。',
+    '输出形状示例（只示意嵌套，内容以输入事件为准、不要照抄）：[{"claim":"<一句命题>","type":"fact","role":"user","status":"active","assertion":{"speechAct":"state","negated":false,"about":"<主体或 null>","condition":null,"subject":"<主体>","predicate":"<槽名>","value":"<取值或 null>","speaker":"user"},"evidence":[{"eventId":"<事件 ID>","quote":"<逐字原文子串>"}]}]。assertion 必须是嵌套对象：speechAct / negated / about / condition / subject / predicate / value / speaker 都写在 assertion 里面，不要平铺到候选顶层。',
     '',
     '标签约定（type/status/speechAct 按此组合，不要混搭）：当前取值或状态 → fact + active + state（值是刚调整的也记 fact）；已做出的决定 → decision + active + decide；要求或偏好 → preference + active + state；仅建议且未被接受 → preference + suggestion-only + suggest；已生效的动作（已上线/已回滚/已迁移完成）→ task-state + active + complete；计划/排期中未执行 → task-state + not-done + state。',
     '',

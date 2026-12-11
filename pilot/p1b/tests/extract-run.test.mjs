@@ -942,7 +942,7 @@ test('B8-23 红线 5 端到端：产物里只有 keySource 类别，没有路径
 
 test('B8-24a configHash 与 rateLimitRetries 无关，且算法钉死为六元组固定字面量', async () => {
   // 算法钉住：sha256(JSON.stringify({promptVersion, provider, baseUrl, model, purpose, temperature, schema}))
-  // promptVersion 跟随导出常量（常量本身在 B12-31 钉住为 extract-prompt@v2）
+  // promptVersion 跟随导出常量（常量本身在 B12-31 钉住为 extract-prompt@v3）
   const literal = 'sha256:' + createHash('sha256').update(JSON.stringify({
     promptVersion: EXTRACT_PROMPT_VERSION, provider: 'openai-compatible', baseUrl: 'https://x.example/v4',
     model: 'glm-5.2', purpose: 'capture', temperature: 0, schema: 'extract-run@b8',
@@ -1149,9 +1149,12 @@ test('B8-30 CLI --dry-run：只打印 hash 与 prompt，不泄露标注面、不
 
 // ── B12：抽取 prompt v2（09 §2 r5）+ speaker 必填 + 超时透传 ────────────────
 
-test('B12-31 抽取 prompt v2：版本升 extract-prompt@v2，r5 标注约定逐条钉住；configHash 随 v2 派生', () => {
-  assert.equal(EXTRACT_PROMPT_VERSION, 'extract-prompt@v2');
+test('B12-31 抽取 prompt v3：版本升 extract-prompt@v3，r5 标注约定逐条钉住，输出形状示例钉住；configHash 随版本派生', () => {
+  assert.equal(EXTRACT_PROMPT_VERSION, 'extract-prompt@v3');
   const sys = buildSystemPrompt();
+  // ⓪ 输出形状（v3）：assertion 必须是嵌套对象——v2 的首次 dev × 3 重跑里 14 条候选把断言字段平铺到顶层
+  assert.ok(sys.includes('"assertion":{"speechAct":"state"'), 'prompt 缺输出形状示例（assertion 嵌套）');
+  assert.ok(sys.includes('不要平铺到候选顶层'), 'prompt 缺 assertion 不得平铺的说明');
   // ① 标签约定（06 §1 / §1.1.1；09 §2 r5①）：六种情形到 type+status+speechAct 的映射
   for (const frag of [
     '当前取值或状态 → fact + active + state',
