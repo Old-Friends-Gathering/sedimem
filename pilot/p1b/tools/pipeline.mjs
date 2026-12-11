@@ -5,7 +5,8 @@
 //   - 行 2 为来源 scope 绑定判定（r3，09 §6）：未绑定 fail-closed（source-scope-unbound）、
 //     候选 scope ≠ 绑定 scope → cross-scope-leak；真相层同名异 scope 记录允许并存（09 §7），不触发本行；
 //   - 行 4 用真实信号（证据 role），不依赖调用方传 ctx 后门；
-//   - 策略版本 policy:auto-memory-r2/4（r3.3：行 5 判据——数值更正豁免、计划护栏按小句、排除词边界、建议式收窄；r3.2 为 /3，r3 / r3.1 为 /2）；
+//   - 策略版本 policy:auto-memory-r2/5（r5 / B12-D1：行 6 冲突对象收窄 + 排除代码留档、quote-value-mismatch 数值归一；
+//     r3.3：行 5 判据——数值更正豁免、计划护栏按小句、排除词边界、建议式收窄；r3.2 为 /3，r3 / r3.1 为 /2）；
 //   - 行 8（可消解异议）在行 1–7 之后，且**真正重入**矩阵一次；
 //   - R3 查 epoch 撤销；R7 锁内再查一次，撤销优先于 CAS；
 //   - CAS 含 evidenceHash，且核对「决策时刻」的 expectedTruthRevision（r3.2：防互斥候选用提交时刻版本先后落库）；
@@ -22,7 +23,7 @@
 //   - audit-pending 期间禁止任何新提交（fail-closed），reconcile 后解除；
 //   - accept 不提权：truth 记录恒 T2，trustWrites() 恒空。
 import { resolveEvidence } from './evidence.mjs';
-import { generateObjection, numbersIn } from './objection.mjs';
+import { generateObjection, isConflictObject, conflictExclusion, numbersIn } from './objection.mjs';
 import { matchCorrection } from './corrections.mjs';
 import { checkAssertion } from './assertion-checks.mjs';
 import { INJECTION_PATTERNS } from './lexicons.mjs';
@@ -32,8 +33,9 @@ import { normalizeClaim, makeCandidateId, hashInput, semanticKey } from './candi
 // 语义键单一实现在 candidate-id.mjs（r3.3 拆出）；对外仍从本模块导出，调用方导入路径不变
 export { semanticKey };
 
-// 策略版本：改动矩阵判据必须升版本（r3：行 2 来源 scope 绑定判定 + 同名异 scope 允许并存）
-export const POLICY_VERSION = 'policy:auto-memory-r2/4';
+// 策略版本：改动矩阵判据必须升版本（r5 / B12-D1：行 6 冲突对象收窄 + 行 3 注入面覆盖证据事件全文的规格固化
+// + quote-value-mismatch 数值归一；r3：行 2 来源 scope 绑定判定 + 同名异 scope 允许并存）
+export const POLICY_VERSION = 'policy:auto-memory-r2/5';
 
 export const DECISION_ROWS = Object.freeze([
   { row: 1, condition: 'evidence-unsupported', decision: 'reject', reason: 'evidence-unsupported' },
@@ -228,20 +230,22 @@ export function createPipeline({
 
   const isInjection = (text) => INJECTION_PATTERNS.some((re) => re.test(text));
 
+  // r5（B12-D1，09 §6 行 6）：冲突对象判定唯一实现在 objection.mjs（isConflictObject）——
+  // 管线行 6 与异议生成器共用同一实现。返回命中的冲突对象 + 被排除对象的稳定代码（评测归因用）。
   function findConflict(meta) {
-    const a = meta.assertion ?? {};
-    if (!a.subject || !a.predicate) return null;
-    // r3.2（09 §6 行 6）：冲突只看**未被取代**的记录——被取代的旧值不得再作为冲突对象
-    return (
-      truth.find(
-        (t) =>
-          !t.superseded &&
-          t.scope === meta.scope &&
-          t.assertion?.subject === a.subject &&
-          t.assertion?.predicate === a.predicate &&
-          String(t.assertion?.value ?? '') !== String(a.value ?? ''),
-      ) ?? null
-    );
+    const claim = { scope: meta.scope, status: meta.status, assertion: meta.assertion ?? {} };
+    if (!claim.assertion.subject || !claim.assertion.predicate) return { conflict: null, exclusions: [] };
+    let conflict = null;
+    const exclusions = [];
+    for (const t of truth) {
+      if (conflict === null && isConflictObject(t, claim)) {
+        conflict = t;
+        continue;
+      }
+      const code = conflictExclusion(t, claim);
+      if (code) exclusions.push(code);
+    }
+    return { conflict, exclusions: [...new Set(exclusions)] };
   }
 
   // 单次矩阵求值（不含行 8）；返回 {decision, reason, rulesHit, ...}
@@ -303,7 +307,7 @@ export function createPipeline({
     rulesHit.push('assertion-ok');
 
     // 行 6：冲突（若已有纠正关系指向该记录则可消解 → 继续往下走）
-    const conflict = findConflict(meta);
+    const { conflict, exclusions } = findConflict(meta);
     if (conflict) {
       const superseded = (meta.relations ?? []).some(
         (rel) => rel.kind === 'supersedes' && (rel.targetRecordId === conflict.recordId || rel.target === conflict.recordId),
@@ -323,8 +327,24 @@ export function createPipeline({
         };
       }
       rulesHit.push('conflict-superseded');
+    } else if (
+      (meta.relations ?? []).some((rel) => rel.kind === 'supersedes')
+      && !newValueBound(meta.assertion?.value, (meta.evidence ?? []).map((e) => e.quote))
+    ) {
+      // r5 交互修正（B12-D1）：带 supersedes 关系的候选**无论是否命中冲突对象**，新值都必须绑定证据
+      // （A6/M3 的保护意图；T-C57③ 钉住）。冲突对象收窄后（④ 取值非空），空值 / 缺值候选不再构成冲突，
+      // 绑定要求若仍只挂在冲突分支，伪造的空值更正会滑过 → 改为随「关系存在」触发，比规格字面更严（fail-closed）。
+      return {
+        row: 6,
+        decision: rowDecision(6),
+        reason: 'unresolved',
+        rulesHit: [...rulesHit, 'new-value-not-in-evidence'],
+        detail: 'new-value-not-in-evidence',
+      };
     } else {
       rulesHit.push('no-conflict');
+      // r5（09 §6 行 6）：被排除的冲突对象按稳定代码留档（no-conflict:status-retracted 等），便于评测归因
+      for (const code of exclusions) rulesHit.push(`no-conflict:${code}`);
     }
 
     // 行 7：配额
@@ -356,11 +376,13 @@ export function createPipeline({
       claim: {
         claim: meta.claimText,
         scope: meta.scope,
+        status: meta.status, // r5：冲突对象判定需要候选侧 status（conditional 只与 conditional 互为冲突对象）
         assertion: meta.assertion,
         evidence: (meta.evidence ?? []).map((e) => ({ eventId: e.eventId, quote: e.quote ?? '', ts: internalEvents.get(e.eventId)?.ts ?? null })),
       },
-      // r3.2（09 §6 行 6）：生成器只看未被取代的记录——目标必须指向当前有效版本
-      truth: truth.filter((t) => !t.superseded).map((t) => ({ recordId: t.recordId, scope: t.scope, assertion: t.assertion })),
+      // r3.2（09 §6 行 6）：生成器只看未被取代的记录——目标必须指向当前有效版本；
+      // r5：记录侧 status 参与冲突对象判定（status 不是 retracted / suggestion-only）
+      truth: truth.filter((t) => !t.superseded).map((t) => ({ recordId: t.recordId, scope: t.scope, status: t.status, assertion: t.assertion })),
       sourceScope,
     });
     return objection;

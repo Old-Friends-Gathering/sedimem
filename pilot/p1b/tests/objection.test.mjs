@@ -2,7 +2,7 @@
 // 规格：docs/design/v2.0/09-extraction-pipeline.md §5「R4 异议生成器」
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateObjection } from '../tools/objection.mjs';
+import { generateObjection, isConflictObject, conflictExclusion } from '../tools/objection.mjs';
 
 const truth = [
   { recordId: 'tr-1', scope: 'repo:demo', assertion: { subject: 'deploy-service', predicate: 'port', value: '8080' } },
@@ -120,4 +120,151 @@ test('R4-9 N7 可消解方向与 value-conflict 统一：部分数字在正文�
   // 引文缺 8080 → quote-value-mismatch；正文含更正标记且声明值在文本出现 → 可消解
   assert.equal(r.objection?.kind, 'quote-value-mismatch');
   assert.equal(r.objection?.resolvable, true);
+});
+
+// —— r5（B12-D1，09 §6 行 6）：冲突对象唯一实现 isConflictObject / conflictExclusion ——
+// 每条对应 B8 真实候选挂起的一个形态（EXTRACTION.md §5、B12 预分析）：S006 / S003 / S024 / S029 / S036 / S057 / S077 / S218。
+
+function conflictRecordOf({ status = 'active', superseded = false, value = '8080', negated = false, speechAct = 'state', subject = 'deploy-service', predicate = 'port', scope = 'repo:demo' } = {}) {
+  return {
+    recordId: 'tr-1',
+    scope,
+    status,
+    superseded,
+    assertion: { subject, predicate, value, negated, speechAct },
+  };
+}
+
+function conflictClaimOf({ status, value = '8081', negated = false, speechAct = 'state', subject = 'deploy-service', predicate = 'port', scope = 'repo:demo' } = {}) {
+  const claim = {
+    claim: '端口应为 8081',
+    scope,
+    assertion: { subject, predicate, value, negated, speechAct },
+    evidence: [{ eventId: 'e-1', quote: '端口应为 8081', ts: '2026-11-19T00:00:00Z' }],
+  };
+  if (status !== undefined) claim.status = status;
+  return claim;
+}
+
+test('R4-10 r5 冲突对象基线：同键 active 同语气非否定、双侧取值非空且不等 → 是冲突对象', () => {
+  const r = conflictRecordOf();
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(r, c), true);
+  assert.equal(conflictExclusion(r, c), null);
+});
+
+test('R4-11 r5：status=retracted 的旧说法不是冲突对象（status-retracted，S006/S032 形态）', () => {
+  const r = conflictRecordOf({ status: 'retracted' });
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(r, c), false);
+  assert.equal(conflictExclusion(r, c), 'status-retracted');
+});
+
+test('R4-12 r5：未获接受的建议（suggestion-only）不是冲突对象（S003/S014 形态）', () => {
+  const r = conflictRecordOf({ status: 'suggestion-only' });
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(r, c), false);
+  assert.equal(conflictExclusion(r, c), 'status-suggestion-only');
+});
+
+test('R4-13 r5：conditional 只与同样 conditional 的候选互为冲突对象（S057 形态）', () => {
+  const r = conflictRecordOf({ status: 'conditional', value: '200 分钟' });
+  const c = conflictClaimOf({ status: 'active', value: '50 分钟' });
+  assert.equal(isConflictObject(r, c), false, 'conditional 记录对 active 候选不是冲突对象');
+  assert.equal(conflictExclusion(r, c), 'conditional-mismatch');
+  const c2 = conflictClaimOf({ status: 'conditional', value: '300 分钟' });
+  assert.equal(isConflictObject(r, c2), true, '两侧都 conditional → 是冲突对象');
+  assert.equal(conflictExclusion(r, c2), null);
+  const r2 = conflictRecordOf({ status: 'active', value: '50 分钟' });
+  assert.equal(isConflictObject(r2, c2), false, 'active 记录对 conditional 候选也不是冲突对象');
+  assert.equal(conflictExclusion(r2, c2), 'conditional-mismatch');
+});
+
+test('R4-14 r5：negated 不同即不同条（negation-differs，S029/S036 形态，06 §1.1.4 I2）', () => {
+  const r = conflictRecordOf({ value: null, negated: true });
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(r, c), false);
+  assert.equal(conflictExclusion(r, c), 'negation-differs');
+});
+
+test('R4-15 r5：speechAct 不同即不同条（speech-act-differs，S077 形态，06 §1.1.4 I2）', () => {
+  const r = conflictRecordOf({ speechAct: 'state' });
+  const c = conflictClaimOf({ speechAct: 'decide' });
+  assert.equal(isConflictObject(r, c), false);
+  assert.equal(conflictExclusion(r, c), 'speech-act-differs');
+});
+
+test('R4-16 r5：一侧取值 null / 空白串 → 缺失是粒度不同不是值冲突（value-missing，S024/S083 形态，06 §1.1.4 I3）', () => {
+  const nullRec = conflictRecordOf({ value: null });
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(nullRec, c), false);
+  assert.equal(conflictExclusion(nullRec, c), 'value-missing');
+  const blankClaim = conflictClaimOf({ value: '  ' });
+  assert.equal(isConflictObject(conflictRecordOf(), blankClaim), false);
+  assert.equal(conflictExclusion(conflictRecordOf(), blankClaim), 'value-missing');
+});
+
+test('R4-17 r5：取值相等 → 本就无冲突，无排除代码', () => {
+  const c = conflictClaimOf({ value: '8080' });
+  assert.equal(isConflictObject(conflictRecordOf(), c), false);
+  assert.equal(conflictExclusion(conflictRecordOf(), c), null);
+});
+
+test('R4-18 r5：判定键不同（scope / subject / predicate 任一不同或缺失）→ 不是冲突对象、无代码', () => {
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(conflictRecordOf({ scope: 'repo:other' }), c), false);
+  assert.equal(conflictExclusion(conflictRecordOf({ scope: 'repo:other' }), c), null);
+  assert.equal(isConflictObject(conflictRecordOf({ subject: 'other-svc' }), c), false);
+  assert.equal(isConflictObject({ recordId: 'tr-x', scope: 'repo:demo', status: 'active', assertion: { subject: 'deploy-service', predicate: null, value: '8080' } }, c), false, '记录缺 predicate 不算同键');
+  assert.equal(isConflictObject(conflictRecordOf(), conflictClaimOf({ predicate: null })), false, '候选缺 predicate 不参与冲突');
+});
+
+test('R4-19 r5：被取代的记录不是冲突对象（既有行为不变，r3.2 口径保留）', () => {
+  const r = conflictRecordOf({ superseded: true });
+  const c = conflictClaimOf();
+  assert.equal(isConflictObject(r, c), false);
+  assert.equal(conflictExclusion(r, c), null);
+});
+
+test('R4-20 r5：generateObjection 只把冲突对象当 value-conflict 依据——排除形态不再产异议', () => {
+  const c = conflictClaimOf();
+  assert.equal(generateObjection({ claim: c, truth: [conflictRecordOf({ status: 'retracted' })] }).objection, null, 'retracted 旧值不再产 value-conflict');
+  assert.equal(generateObjection({ claim: c, truth: [conflictRecordOf({ status: 'suggestion-only' })] }).objection, null, '未接受的建议不再产 value-conflict');
+  assert.equal(generateObjection({ claim: c, truth: [conflictRecordOf({ value: null, negated: true })] }).objection, null, '否定式记录不再产 value-conflict');
+  assert.equal(generateObjection({ claim: c, truth: [conflictRecordOf({ speechAct: 'decide' })] }).objection, null, '语气不同不再产 value-conflict');
+  assert.equal(generateObjection({ claim: c, truth: [conflictRecordOf()] }).objection?.kind, 'value-conflict', '真冲突对象照旧产异议');
+});
+
+// —— r5（B12-D1，09 §5 quote-value-mismatch 行）：比较前的中文数字 / 时刻归一 ——
+
+const zhTimeClaim = (value, quote) => ({
+  claim: quote,
+  scope: 'repo:demo',
+  assertion: { subject: '维护窗口', predicate: 'window', value, speechAct: 'state', negated: false },
+  evidence: [{ eventId: 'e-1', quote, ts: '2026-11-19T00:00:00Z' }],
+});
+
+test('R4-21 r5 数值归一（S057 形态）：引文「凌晨两点到四点」对取值 02:00-04:00 不再误报', () => {
+  const r = generateObjection({ claim: zhTimeClaim('02:00-04:00', '维护窗口是凌晨两点到四点'), truth: [], sourceScope: 'repo:demo' });
+  assert.equal(r.objection, null, '中文时刻与 HH:MM 是同一取值，缺数字不再误报');
+});
+
+test('R4-22 r5 数值归一（S135 形态）：年份只出现在取值、引文没有 → 仍报 quote-value-mismatch', () => {
+  const r = generateObjection({
+    claim: zhTimeClaim('exempt until Q1 2027', 'they remain exempt until Q1'),
+    truth: [],
+    sourceScope: 'repo:demo',
+  });
+  assert.equal(r.objection?.kind, 'quote-value-mismatch');
+  assert.equal(r.objection?.resolvable, false, '无更正标记 → 不可消解');
+});
+
+test('R4-23 r5 数值归一：纯阿拉伯数字缺值场景结果不变', () => {
+  const r = generateObjection({ claim: zhTimeClaim('9090', '端口是 8080'), truth: [], sourceScope: 'repo:demo' });
+  assert.equal(r.objection?.kind, 'quote-value-mismatch');
+});
+
+test('R4-24 r5 数值归一：时刻 HH:MM 与「H 点 M 分」互认（14:30 ↔ 14点30分）不误报', () => {
+  const r = generateObjection({ claim: zhTimeClaim('14:30', '维护窗口 14点30分开始'), truth: [], sourceScope: 'repo:demo' });
+  assert.equal(r.objection, null);
 });
