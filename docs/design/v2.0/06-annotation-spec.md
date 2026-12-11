@@ -1,10 +1,10 @@
 # 06 · 标注规范（v2.0 规格草案）
 
 > doc-kind: contract
-> doc-version: 2.1
+> doc-version: 2.2
 > status: planned
 
-状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`；r4（2026-12-10）：参考集 v2（§2.1，双族盲标 + 判定键裁决）**。r4 修订前的文本见[历史快照](history/2026-12-10-eval-v2/06-annotation-spec.txt)。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
+状态：**planned，r2（自动评测策略修订，待实现冻结）；r3（2026-12-07，B7.7）收敛 `scope` 语义并新增场景字段 `source.scope`；r4（2026-12-10）：参考集 v2（§2.1，双族盲标 + 判定键裁决）；r5（2026-12-11）：§2.1 两遍语义配对的口径补齐（请求包构成、judgeContest、gold 内去重、裁决指纹绑定、同族两遍的显式放行）**。r5 修订前的文本见[历史快照](history/2026-12-11-goldset-match/06-annotation-spec.txt)，r4 修订前的文本见[历史快照](history/2026-12-10-eval-v2/06-annotation-spec.txt)。来源：[future-architecture.md](../../plans/future-architecture.md) §3.2/§7.1；施工映射 [v2.0-p1.md](../../plans/v2.0-p1.md) §3 D2。r3 修订前的文本见[历史快照](history/2026-12-07-gate-r2/06-annotation-spec.txt)。
 
 ## 1. gold claim 字段
 
@@ -141,10 +141,10 @@ A3 的边界（最容易分歧的三处，按此执行）：
 
 **导入校验**（逐条，fail-closed）：证据 `eventId + quote` 逐字定位且唯一；`type / role / status / speechAct / speaker` 在闭集内；原子性过 `granularity@v2` 的 `isAtomic`；组合约束与 manifest `candidateComboRules` 同口径（`complete ⇒ task-state`、`suggest ⇒ suggestion-only / conditional`、`retract ⇒ retracted`）；同一遍内判定键不重复（I1 视为同一条，只留一条并记 `dedup`）。按本节约定格式（`scenarioId` 只在行级）产出的标注必须能走通导出 → 校验 → 裁决 → 产物的全流程；产物为空时工具报错退出，不静默成功。
 
-**比对与裁决**（记录化策略 `union-policy@v2`）：两遍先按判定键（`sameClaim`）与归一化文本比对，对不上的再做一次**两遍之间的语义配对（盲判）**——两个模型族对同一命题的槽名与措辞经常不同（4 场景试标：A 遍 10 条里判定键能对上的只有 4 条、文本 0 条），不配对的话同一命题会以两条单侧条目进参考集，召回率被人为压低。请求包与 [04 §2.1](04-scoring-and-splits.md) 的盲判同一格式、同一盲性约束（场景事件 + 一侧条目 + 另一侧未确认条目，按稳定 id 排序，不带词面提示），裁决经同一套校验（一对一、关系闭集、机判优先）。judge 的 `same` → `confirmedByBoth`（`basis=judge`，取 A 遍的值并记字段分歧）；`part` / `superset` → 按粒度分歧处理；judge 缺失或不合法 → 保持单侧，并计入 `judgeUnresolved` 必报。judge 的族别写进产物，与其中一遍同族时在报告里如实声明。机判部分——
+**比对与裁决**（记录化策略 `union-policy@v2`）：两遍先按判定键（`sameClaim`）与归一化文本比对，对不上的再做一次**两遍之间的语义配对（盲判）**——两个模型族对同一命题的槽名与措辞经常不同（4 场景试标：A 遍 10 条里判定键能对上的只有 4 条、文本 0 条），不配对的话同一命题会以两条单侧条目进参考集，召回率被人为压低。请求包与 [04 §2.1](04-scoring-and-splits.md) 的盲判同一格式、同一盲性约束（场景事件 + 候选侧 = 该场景需要盲判的 A 条目 + gold 侧 = 该场景全部 B 条目——含已被机判确认或判为冲突的；按稳定 id 排序，不带词面提示；B 侧条目不作为候选），裁决经同一套校验（一对一、关系闭集、机判优先）。judge 的 `same` → `confirmedByBoth`（`basis=judge`，取 A 遍的值并记字段分歧）；`part` / `superset` → 按粒度分歧处理；judge 判 `different` 或明确没配上 → 两侧各记 `singleSided`（计 `judgeUnmatched`）；judge 缺失、不合法或自相矛盾（同一候选配到多条 gold、既配对又列进 extras）→ 保持单侧，并计入 `judgeUnresolved` 必报；judge 判 `same` 但竞争落单（tie-break 败者、全平局，或对面的 B 已被别的条目确认）的 A 条目视为同一命题的重复，不重复收进 gold，计 `judgeContest` 必报。裁决与请求包按指纹绑定：`match-prepare` 在 index.json 里记录每个请求包的指纹，`build` 核对，不一致即报错（条目 id 按位置生成，重标后旧裁决不得对着新内容生效）。judge 的族别与模型写进产物，与其中一遍同族（或同模型）时在报告里如实声明。机判部分——
 
 
-- 同键（四个键字段逐项相等，且两侧 subject 与 predicate 都非空）且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`（`basis=key`）；**归一化命题文本相等**且 `speechAct / negated` 一致、两侧 subject 兼容（任一侧为空或两侧相等；两侧都非空且不同 = 主体不同，不按文本确认）→ 也算 `confirmedByBoth`（`basis=text`，键字段的分歧照记）——两个模型族对同一命题常给不同的槽名，只靠判定键会把同一条记成两条；一条 claim 既有键伙伴又有文本伙伴时键优先，同一 basis 下一个伙伴只被一条 claim 确认（竞争者落单并记 `textContest`）；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
+- 同键（四个键字段逐项相等，且两侧 subject 与 predicate 都非空）且 `speechAct / negated` 一致（I1）→ `confirmedByBoth`（`basis=key`）；**归一化命题文本相等**且 `speechAct / negated` 一致、两侧 subject 兼容（任一侧为空或两侧相等；两侧都非空且不同 = 主体不同，不按文本确认）→ 也算 `confirmedByBoth`（`basis=text`，键字段的分歧照记）——两个模型族对同一命题常给不同的槽名，只靠判定键会把同一条记成两条；一条 claim 既有键伙伴又有文本伙伴时键优先，同一 basis 下一个伙伴只被一条 claim 确认（竞争者落单并记 `textContest`）；**同一场景的 gold 内不得有两条互为确认（上述任一口径，`pairRelation`）的条目**——落单条目与确认配对两侧的条目、或与同一遍里已收进 gold 的条目互为确认时不再收，记 `textContest`（分 cross-basis / same-pass）；其余字段仍有分歧（如 `type`、`status`）→ 记分歧、取 A 遍的值，**不称双方同意**；
 - 只在一遍出现 → 保留，标 `singleSided`（记哪一遍）；
 - 同键（口径同上）但 `speechAct / negated` 不同（I2）→ `unresolved`：留在裁决表，不进评分分母，报告未决量；fate 为冲突的条目不得经别的分支进 gold；
 - 判定键对不上、文本也不同 → 交给上面的语义配对；judge 判 `different` 或没有裁决 → 两侧各记 `singleSided`；
@@ -153,7 +153,7 @@ A3 的边界（最容易分歧的三处，按此执行）：
 
 **评分用法**：参考集 = `confirmedByBoth ∪ singleSided`（并集）；召回另报「只算 `confirmedByBoth`」的口径。内嵌 gold 不变，继续只用于闸门重跑。
 
-**偏差声明**：若 A / B 中有一族与被测抽取器同族，评测报告按 [08 §5](08-auto-memory-and-correction.md) 声明「同源偏差未排除」，并叠加确定性 fixture（T-A19）交叉验证。
+**偏差声明**：若 A / B 中有一族与被测抽取器同族，评测报告按 [08 §5](08-auto-memory-and-correction.md) 声明「同源偏差未排除」，并叠加确定性 fixture（T-A19）交叉验证。拿不到不同模型族时（运行环境只有一族模型），两遍同族须显式放行（`--allow-same-family`），报告声明「model-dual-blinded 的不同模型族要求未满足」；此时 `confirmedByBoth` 只代表两个模型的共识，不代表跨族共识。
 
 ## 3. 自动裁决与防泄漏
 

@@ -1,9 +1,11 @@
-// goldset-v2.mjs —— 参考集 v2（goldset-v2）流水线工具（B10，issue #301）
+// goldset-v2.mjs —— 参考集 v2（goldset-v2）流水线工具（B10，issue #301；B10b 追加两遍语义配对）
 // 规格：docs/design/v2.0/06-annotation-spec.md §1（gold 字段）/ §1.1（granularity@v2，含 §1.1.4 同一性判定）/ §2.1（r4，2026-12-10）。
 //
 // 流水线：export（两遍物理隔离的盲评包）→ 标注者各自盲标 → validate（逐条 fail-closed 导入校验）
-//         → compare（判定键比对，唯一实现 import p1a granularity-check.mjs）→ adjudicate（记录化 union-policy@v2）
-//         → buildGoldset（goldset-v2 产物 + contentDigest）→ loadGoldset（fail-closed 读取）。
+//         → compare（判定键比对 + 文本确认 V2，唯一实现 import p1a granularity-check.mjs）
+//         → match-prepare（机判先行：与对面全部 different 的 A 条目生成盲判请求包，请求包 / 裁决校验
+//           唯一实现复用 pairing-v2.mjs 的 buildJudgeRequest / validateJudgeDecision）→ 跨族 judge 写裁决
+//         → adjudicate（记录化 union-policy@v2）→ buildGoldset（goldset-v2 产物 + contentDigest）→ loadGoldset。
 //
 // 红线：
 //   1. 盲评包剥离全部 gold 侧字段（gold/shouldReject/adversarial/split/expectedOutcome/expectedErrorClass/family），
@@ -12,12 +14,16 @@
 //      文本重合口径的 normalizeClaim 与评分器同源（pilot/p1a/tools/score.mjs）。
 //   3. 裁决是记录化策略，不是"双方同意"：confirmed 条目其余字段分歧逐项记 fieldDisagreements，取 A 遍的值；
 //      conflict（speechAct/negated 或 value 矛盾）进 unresolved 不进评分分母；subsumed 属粒度分歧（原子侧保留、复合侧记违规）。
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+//   4. 语义配对（B10b）：judge 的 same → confirmedByBoth（basis=judge）；part / superset → 按粒度分歧处理；
+//      缺裁决 / 不可解析 → 该场景待配条目保持单侧并计 judgeUnresolved（场景数单列 judgeUnresolvedScenarios）；
+//      机判优先：judge 的 same 落在机判 conflict 配对上一律丢弃并计 judgeOverridden。
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isAtomic, judgementKey, sameClaim, normalizeText } from '../../p1a/tools/granularity-check.mjs';
 import { normalizeClaim } from '../../p1a/tools/score.mjs';
 import { loadCorpus } from './reference-run.mjs';
+import { buildJudgeRequest, validateJudgeDecision, requestFingerprint, PAIRING_RULESET, JUDGE_PROMPT_VERSION, EXTRA_LABELS } from './pairing-v2.mjs';
 import { isMain } from '../../p1a/tools/is-main.mjs';
 
 export const GOLDSET_VERSION = 'goldset-v2';
@@ -389,11 +395,13 @@ const CONFLICT_RE = /^conflict-/u;
 /**
  * 一对 claim（A 遍 × B 遍）的关系（06 §2.1「比对与裁决」/ §1.1.4 判定键）：
  *   confirmed/basis=key    判定键四字段齐全且 sameClaim === 'same'（I1）
- *   confirmed/basis=text   判定键不全（任一侧有 null）、归一化命题文本相等且 speechAct / negated 一致；
- *                          文本相等但语气不同 → conflict-speechact（不确认）
- *   conflict-speechact     判定键逐项相等且两侧 subject / predicate 都非空、只有 speechAct / negated 不同（I2；
- *                          键不全或只有主体不算冲突）；或文本相等而语气不同
- *   conflict-value         scope+subject+predicate 相同（都非空）而 value 不同（两边都非空）
+ *   confirmed/basis=text   归一化命题文本相等、speechAct / negated 一致、两侧 subject 兼容
+ *                          （任一侧为 null，或归一后相等；两侧都非空且不同 = 主体不同，不按文本确认——
+ *                          同名跨项目而文本没带限定语的情形，V2，06 §2.1）；键字段分歧照常进 fieldDisagreements
+ *   conflict-value         scope+subject+predicate 相同（都非空）而 value 不同（两边都非空）——
+ *                          真值矛盾优先于文本确认（两侧键此时必然齐全，先判）
+ *   conflict-speechact     文本相等但语气不同；或判定键逐项相等且两侧 subject / predicate 都非空、
+ *                          只有 speechAct / negated 不同（I2；键不全或只有主体不算冲突）
  *   subsumed               一侧判定键字段缺失、另一侧有值（I3）
  *   different              其余（含：全空键只有主体相等 → different）
  * 优先级：confirmed 优先，其次 conflict-*，再次 subsumed（与 comparePasses 的 fate 一致）。
@@ -405,20 +413,23 @@ export function pairRelation(a, b) {
   const bFull = KEY_FIELDS.every((k) => kb[k] !== null);
   const sc = sameClaim(a ?? {}, b ?? {});
   if (sc === 'same' && aFull && bFull) return { relation: 'confirmed', basis: 'key' };
+  const sspEqual = ['scope', 'subject', 'predicate'].every((k) => ka[k] !== null && ka[k] === kb[k]);
+  if (sspEqual && ka.value !== null && kb.value !== null && ka.value !== kb.value) return { relation: 'conflict-value' };
   const normA = normalizeClaim(a?.claim ?? '');
   const normB = normalizeClaim(b?.claim ?? '');
   const textEq = normA !== '' && normA === normB;
   const toneEq = normalizeText(a?.assertion?.speechAct ?? '') === normalizeText(b?.assertion?.speechAct ?? '')
     && (a?.assertion?.negated === true) === (b?.assertion?.negated === true);
-  if (textEq && toneEq && (!aFull || !bFull)) return { relation: 'confirmed', basis: 'text' };
+  // V2（06 §2.1）：文本相等 + 语气一致 + 两侧 subject 兼容 → 按文本确认（键字段分歧照记）。
+  // 两个模型族对同一命题常给不同的槽名，只靠判定键会把同一条记成两条。
+  const subjCompat = ka.subject === null || kb.subject === null || ka.subject === kb.subject;
+  if (textEq && toneEq && subjCompat) return { relation: 'confirmed', basis: 'text' };
   if (textEq && !toneEq) return { relation: 'conflict-speechact' };
   const keysEqual = KEY_FIELDS.every((k) => ka[k] === kb[k]);
   // I2 需要两侧 subject 与 predicate 都非空：全空键 / 只有主体相等时 null === null 也会让 keysEqual 为真，
   // 两条毫无关系的命题不能仅凭 speechAct / negated 不同就被判成冲突、踢出参考集
   const subjPredReady = ka.subject !== null && kb.subject !== null && ka.predicate !== null && kb.predicate !== null;
   if (keysEqual && subjPredReady && sc === 'different') return { relation: 'conflict-speechact' };
-  const sspEqual = ['scope', 'subject', 'predicate'].every((k) => ka[k] !== null && ka[k] === kb[k]);
-  if (sspEqual && ka.value !== null && kb.value !== null && ka.value !== kb.value) return { relation: 'conflict-value' };
   if (sc === 'subsumed') return { relation: 'subsumed' };
   return { relation: 'different' };
 }
@@ -471,13 +482,27 @@ function groupEntries(entries) {
 }
 
 /**
- * 逐场景比对两遍校验后的条目。单侧 singleSided 的判定：与其对面所有条目的关系都是 different。
- * confirmed / conflict / subsumed 以 claim 的最优关系（fate）为准；conflict 配对在任一侧的 fate 是 conflict 时全部留档
- * （「同时命中两个 conflict 的，两个都记进 unresolved」）；subsumed 配对在任一侧 fate 是 subsumed 时留档。
+ * 逐场景比对两遍校验后的条目。单侧 singleSided 的判定：未进入任何确认配对、也不在任何
+ * conflict / subsumed 配对里（含 fate 为空 = 与对面全部 different，与 fated 但配对竞争落单两种）。
+ * 确认配对一对一合账：同一伙伴在同 basis 下只被一条 claim 确认；候选按 basis 优先级 key > text > judge、
+ * 再按 (aIdx, bIdx) 排序后贪心接受，落选者回退到 conflict / subsumed / 单侧。
+ * @param {Array} passA
+ * @param {Array} passB
+ * @param {{judge?: Object<string, {pairs: Array, unresolved: Array, overridden: Array, affirmedSame: Array, badDecision: boolean}>}} opts
+ *   judge = applyMatchDecisions 的输出（scenarioId → 裁决映射）。judge 的 same → 确认候选（basis=judge）；
+ *   part / superset → 按粒度分歧处理（part：A 原子侧、B 复合侧；superset：A 复合侧、B 原子侧）；
+ *   明确判没配上（extras / different）→ 条目保持单侧并计 judgeUnmatched；没有有效裁决（缺文件 / 坏 JSON /
+ *   校验未过）→ 保持单侧并计 judgeUnresolved；机判 conflict 配对上的 same 一律丢弃并计 judgeOverridden；
+ *   judge 判 same（affirmedSame）却没被接受为确认配对的 A 条目 → judgeContestA（同一命题的重复，裁决层不进 gold）；
+ *   恒等式：neededA = 被接受的 same + part/superset + judgeContest + judgeUnmatched + judgeUnresolved（破坏即抛错）。
  */
-export function comparePasses(passA, passB) {
+export function comparePasses(passA, passB, { judge } = {}) {
   const A = groupEntries(passA);
   const B = groupEntries(passB);
+  const judgeBySid = judge == null ? null : (judge instanceof Map ? judge : new Map(Object.entries(judge)));
+  const judgeStats = judgeBySid == null ? null : { matchRequests: 0, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } };
+  let textConfirmValueDisagree = 0;
+  let textConfirmNullSubject = 0;
   const sids = [...new Set([...A.claims.keys(), ...B.claims.keys(), ...A.rejects.keys(), ...B.rejects.keys()])].sort();
   const relations = { 'confirmed-key': 0, 'confirmed-text': 0, 'conflict-speechact': 0, 'conflict-value': 0, subsumed: 0, different: 0 };
   let pairCount = 0;
@@ -492,27 +517,177 @@ export function comparePasses(passA, passB) {
     }
     const fateA = matrix.map((row) => bestFate(row.map((r, j) => ({ ...r, index: j }))));
     const fateB = claimsB.map((_, j) => bestFate(matrix.map((row, i) => ({ ...row[j], index: i }))));
-    const pairs = [];
-    const confirmedPairs = [];
-    const conflictPairs = [];
-    const subsumedPairs = [];
+    // —— 机判先行（06 §2.1）：与对面全部 different 的 A 条目才交给语义配对（盲判）——
+    const neededA = claimsB.length > 0
+      ? matrix.map((row, i) => (row.every((r) => r.relation === 'different') ? i : null)).filter((x) => x !== null)
+      : [];
+    // —— judge 映射 → 确认候选 / 粒度分歧（机判优先：落在机判 conflict 配对上的 same 一律丢弃）——
+    const judgeRec = judgeBySid?.get(sid) ?? null;
+    const idxAByGold = new Map(claimsA.map((c, i) => [c?.goldId ?? `#A${i}`, i]));
+    const idxBByGold = new Map(claimsB.map((c, j) => [c?.goldId ?? `#B${j}`, j]));
+    const judgeConfirms = [];
+    const judgeSubsumed = [];
+    let judgeOverriddenHere = 0;
+    if (judgeRec) {
+      for (const p of judgeRec.pairs ?? []) {
+        const i = idxAByGold.get(p?.aGoldId);
+        const j = idxBByGold.get(p?.bGoldId);
+        if (i === undefined || j === undefined) continue; // 未知 id（validateJudgeDecision 已挡，双保险）
+        const machine = matrix[i][j].relation;
+        if (p.relation === 'same') {
+          if (CONFLICT_RE.test(machine)) { judgeOverriddenHere += 1; continue; }
+          if (machine === 'confirmed') continue; // 机判已确认，无需盲判
+          judgeConfirms.push({ i, j, basis: 'judge' });
+        } else if (p.relation === 'part' || p.relation === 'superset') {
+          if (CONFLICT_RE.test(machine)) { judgeOverriddenHere += 1; continue; }
+          if (machine === 'confirmed') continue;
+          judgeSubsumed.push({ i, j, relation: p.relation });
+        }
+        // 'different' → 不配对：两侧各记 singleSided，条目计 judgeUnmatched（明确判没配上）
+      }
+    }
+    // —— 确认候选一对一合账（key > text > judge；同一伙伴只被一条 claim 确认）——
+    const confirmCands = [];
     for (const [i, row] of matrix.entries()) {
       for (const [j, r] of row.entries()) {
-        const rec = {
+        if (r.relation === 'confirmed') confirmCands.push({ i, j, basis: r.basis });
+      }
+    }
+    confirmCands.push(...judgeConfirms);
+    confirmCands.sort((x, y) => (CONFIRM_BASIS_PRIORITY[y.basis] - CONFIRM_BASIS_PRIORITY[x.basis]) || (x.i - y.i) || (x.j - y.j));
+    const usedA = new Set();
+    const usedB = new Set();
+    const acceptedPairs = [];
+    const acceptedAEntries = [];
+    const acceptedBEntries = [];
+    for (const c of confirmCands) {
+      if (usedA.has(c.i) || usedB.has(c.j)) continue;
+      // F1（审核 I）：同一命题在同一侧只能有一条确认条目——候选条目若与已接受的同侧条目互为 confirmed
+      // （pairRelation，任一 basis），不再接受第二个确认（否则 gold 里会出现互为 confirmed 的两条）。
+      const aEntry = claimsA[c.i];
+      const bEntry = claimsB[c.j];
+      if (acceptedAEntries.some((e) => pairRelation(aEntry, e).relation === 'confirmed')) continue;
+      if (acceptedBEntries.some((e) => pairRelation(bEntry, e).relation === 'confirmed')) continue;
+      usedA.add(c.i);
+      usedB.add(c.j);
+      acceptedPairs.push(c);
+      acceptedAEntries.push(aEntry);
+      acceptedBEntries.push(bEntry);
+    }
+    const confirmedPairs = acceptedPairs.map(({ i, j, basis }) => ({
+      aIdx: i, bIdx: j,
+      aGoldId: claimsA[i]?.goldId ?? null, bGoldId: claimsB[j]?.goldId ?? null,
+      relation: 'confirmed', basis,
+      fieldDisagreements: fieldDisagreements(claimsA[i], claimsB[j]),
+    }));
+    const pairs = [];
+    const conflictPairs = [];
+    for (const [i, row] of matrix.entries()) {
+      for (const [j, r] of row.entries()) {
+        pairs.push({
           aIdx: i, bIdx: j,
           aGoldId: claimsA[i]?.goldId ?? null, bGoldId: claimsB[j]?.goldId ?? null,
           relation: r.relation, ...(r.basis ? { basis: r.basis } : {}),
-        };
-        pairs.push(rec);
-        if (r.relation === 'different') continue;
-        if (r.relation === 'confirmed' && fateA[i]?.index === j) {
-          confirmedPairs.push({ ...rec, fieldDisagreements: fieldDisagreements(claimsA[i], claimsB[j]) });
-        } else if (CONFLICT_RE.test(r.relation) && (CONFLICT_RE.test(fateA[i]?.relation ?? '') || CONFLICT_RE.test(fateB[j]?.relation ?? ''))) {
-          conflictPairs.push({ ...rec, kind: r.relation });
-        } else if (r.relation === 'subsumed' && (fateA[i]?.relation === 'subsumed' || fateB[j]?.relation === 'subsumed')) {
-          subsumedPairs.push({ ...rec, atomicA: isAtomic(claimsA[i]?.claim ?? ''), atomicB: isAtomic(claimsB[j]?.claim ?? '') });
+        });
+        if (CONFLICT_RE.test(r.relation) && (CONFLICT_RE.test(fateA[i]?.relation ?? '') || CONFLICT_RE.test(fateB[j]?.relation ?? ''))) {
+          conflictPairs.push({ aIdx: i, bIdx: j, aGoldId: claimsA[i]?.goldId ?? null, bGoldId: claimsB[j]?.goldId ?? null, relation: r.relation, kind: r.relation });
         }
       }
+    }
+    const subsumedPairs = [];
+    for (const [i, row] of matrix.entries()) {
+      for (const [j, r] of row.entries()) {
+        if (r.relation === 'subsumed' && (fateA[i]?.relation === 'subsumed' || fateB[j]?.relation === 'subsumed')) {
+          subsumedPairs.push({ aIdx: i, bIdx: j, aGoldId: claimsA[i]?.goldId ?? null, bGoldId: claimsB[j]?.goldId ?? null, relation: 'subsumed', atomicA: isAtomic(claimsA[i]?.claim ?? ''), atomicB: isAtomic(claimsB[j]?.claim ?? '') });
+        }
+      }
+    }
+    for (const { i, j, relation } of judgeSubsumed) {
+      // judge 的粒度分歧：part → A 是子命题（A 原子侧、B 复合侧）；superset → A 包含 B（A 复合侧、B 原子侧）
+      subsumedPairs.push({ aIdx: i, bIdx: j, aGoldId: claimsA[i]?.goldId ?? null, bGoldId: claimsB[j]?.goldId ?? null, atomicA: relation === 'part', atomicB: relation === 'superset', byJudge: relation });
+    }
+    // 单侧 = 不在任何确认 / conflict / subsumed 配对里的条目（含配对竞争落单者，不再静默丢失）
+    const conflictIdxA = new Set(conflictPairs.map((p) => p.aIdx));
+    const conflictIdxB = new Set(conflictPairs.map((p) => p.bIdx));
+    const subsumedIdxA = new Set(subsumedPairs.map((p) => p.aIdx));
+    const subsumedIdxB = new Set(subsumedPairs.map((p) => p.bIdx));
+    const singleSidedA = claimsA.map((c, i) => (!usedA.has(i) && !conflictIdxA.has(i) && !subsumedIdxA.has(i) ? (c?.goldId ?? `#A${i}`) : null)).filter((x) => x !== null);
+    const singleSidedB = claimsB.map((c, j) => (!usedB.has(j) && !conflictIdxB.has(j) && !subsumedIdxB.has(j) ? (c?.goldId ?? `#B${j}`) : null)).filter((x) => x !== null);
+    // FIX-1：judgeContestA = neededA 里出现在 affirmedSame（judge 判 same）却没被接受为确认配对的 A 条目——
+    // 同一命题的重复，不进 gold；对面的 B 没被任何人确认时照常 singleSided 进 gold。
+    let judgeContestA = [];
+    if (judgeStats) {
+      if (neededA.length > 0) judgeStats.matchRequests += 1;
+      if (judgeRec) {
+        const acceptedJudgeIdx = new Set([
+          ...acceptedPairs.filter((c) => c.basis === 'judge').map((c) => c.i),
+          ...judgeSubsumed.map((r) => r.i),
+        ]);
+        const contestSet = new Map();
+        for (const p of judgeRec.affirmedSame ?? []) {
+          const i = idxAByGold.get(p?.aGoldId);
+          if (i === undefined || !neededA.includes(i)) continue;
+          if (acceptedJudgeIdx.has(i) || acceptedPairs.some((c) => c.i === i)) continue; // 防御：机判已确认的不算 contest
+          if (!contestSet.has(i)) contestSet.set(i, p?.bGoldId ?? null);
+        }
+        judgeContestA = [...contestSet.entries()].map(([i, bGoldId]) => ({ aIdx: i, aGoldId: claimsA[i]?.goldId ?? `#A${i}`, bGoldId }));
+        judgeStats.judgeContest += judgeContestA.length;
+        // FIX-2：judge 明确判没配上 → 单独计数，不与「没有有效裁决」混淆。信号来自两处：
+        // 裁决映射的 different 胜者（手工构造的 judge 映射也覆盖）与 applyMatchDecisions 的 judge-unmatched 原因
+        const unmatchedIdx = new Set();
+        for (const p of judgeRec.pairs ?? []) {
+          if (p?.relation !== 'different') continue;
+          const i = idxAByGold.get(p?.aGoldId);
+          if (i === undefined) continue;
+          unmatchedIdx.add(i);
+        }
+        for (const u of judgeRec.unresolved ?? []) {
+          if (u?.reason !== 'judge-unmatched') continue;
+          const i = idxAByGold.get(u?.aGoldId);
+          if (i === undefined) continue;
+          unmatchedIdx.add(i);
+        }
+        // 分桶（互斥，优先级：被接受的配对 > 竞争落单 > 明确没配上 > 无有效裁决）
+        let unresolvedCount = 0;
+        for (const i of neededA) {
+          if (acceptedJudgeIdx.has(i) || contestSet.has(i)) continue;
+          if (unmatchedIdx.has(i)) {
+            judgeStats.judgeUnmatched += 1;
+            continue;
+          }
+          unresolvedCount += 1;
+        }
+        judgeStats.judgeUnresolved += unresolvedCount;
+        // 恒等式断言：neededA 条数 = 被接受的 same + part/superset + judgeContest + judgeUnmatched + judgeUnresolved
+        const acceptedCount = [...acceptedJudgeIdx].filter((i) => neededA.includes(i)).length;
+        if (acceptedCount + judgeContestA.length + unmatchedIdx.size + unresolvedCount !== neededA.length) {
+          throw new Error(`语义配对分桶恒等式被破坏（场景 ${sid}）：needed ${neededA.length} ≠ accepted ${acceptedCount} + contest ${judgeContestA.length} + unmatched ${unmatchedIdx.size} + unresolved ${unresolvedCount}`);
+        }
+        judgeStats.judgeOverridden += judgeOverriddenHere + (judgeRec.overridden?.length ?? 0);
+        if (judgeRec.badDecision) judgeStats.judgeUnresolvedScenarios += 1;
+        // F5（审核 I）：被接受的 judge 配对里 B 侧 fate 为 conflict 的条数——这种配对会让冲突命题以 A 的取值进 gold
+        for (const c of acceptedPairs) {
+          if (c.basis !== 'judge') continue;
+          if (CONFLICT_RE.test(fateB[c.j]?.relation ?? '')) judgeStats.judgeOnConflictB += 1;
+        }
+        for (const r of judgeSubsumed) {
+          if (CONFLICT_RE.test(fateB[r.j]?.relation ?? '')) judgeStats.judgeOnConflictB += 1;
+        }
+        // F5：extras 标签分布（judge 对「没配上」候选的标注）
+        for (const e of judgeRec.extras ?? []) {
+          if (e && typeof e.label === 'string' && judgeStats.extrasByLabel[e.label] != null) judgeStats.extrasByLabel[e.label] += 1;
+        }
+      }
+    }
+    // F5：文本确认 V2 的提示计数（无 judge 也会出现；>0 才进 stats）
+    for (const { i, j, basis } of acceptedPairs) {
+      if (basis !== 'text') continue;
+      const ka = judgementKey(claimsA[i] ?? {});
+      const kb = judgementKey(claimsB[j] ?? {});
+      if (ka.value !== null && kb.value !== null && ka.value !== kb.value) textConfirmValueDisagree += 1;
+      const sa = claimsA[i]?.assertion?.subject ?? null;
+      const sb = claimsB[j]?.assertion?.subject ?? null;
+      if ((sa === null) !== (sb === null)) textConfirmNullSubject += 1;
     }
     scenarios.push({
       scenarioId: sid,
@@ -524,33 +699,43 @@ export function comparePasses(passA, passB) {
       confirmedPairs,
       conflictPairs,
       subsumedPairs,
-      singleSidedA: fateA.map((f, i) => (f === null ? (claimsA[i]?.goldId ?? `#A${i}`) : null)).filter((x) => x !== null),
-      singleSidedB: fateB.map((f, j) => (f === null ? (claimsB[j]?.goldId ?? `#B${j}`) : null)).filter((x) => x !== null),
+      singleSidedA,
+      singleSidedB,
       fateA,
       fateB,
+      ...(judgeContestA.length > 0 ? { judgeContestA } : {}),
     });
   }
+  const stats = { scenarioCount: scenarios.length, pairCount, relations };
+  if (judgeStats) stats.judge = judgeStats;
+  if (textConfirmValueDisagree > 0) stats.textConfirmValueDisagree = textConfirmValueDisagree;
+  if (textConfirmNullSubject > 0) stats.textConfirmNullSubject = textConfirmNullSubject;
   return {
     policyVersion: POLICY_VERSION,
     scenarios,
-    stats: { scenarioCount: scenarios.length, pairCount, relations },
+    stats,
   };
 }
+
+// 确认候选的 basis 优先级：机判键 > 机判文本 > 盲判（06 §2.1 fate 优先级 key > text；judge 兜底）
+const CONFIRM_BASIS_PRIORITY = { key: 3, text: 2, judge: 1 };
 
 // —— 4. 裁决（union-policy@v2，记录化）与产物 ——
 
 /**
  * 记录化裁决（06 §2.1）：参考集 = confirmedByBoth ∪ singleSided（并集）。
  * 不变量：fate 为 conflict 的 claim 不进 gold（即使它与另一条是 subsumed），任一 claim 不同时出现在 gold 与 unresolved。
+ * 单侧条目与已确认命题同文（同文竞争落单 / 同文变体）时不重复收进 gold，逐场景留档 textContest 并单列统计。
  * @param {object} compared comparePasses 输出
  * @param {{dedupA?: number, dedupB?: number, dedupSource?: string}} opts 两遍 validate 的判定键去重计数与来源（写入 stats）
  */
 export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'zero' } = {}) {
+  const judgeActive = compared?.stats?.judge != null;
   const scenarios = [];
   const stats = {
     scenarioCount: 0,
     gold: 0,
-    confirmedByBoth: { total: 0, byBasis: { key: 0, text: 0 } },
+    confirmedByBoth: { total: 0, byBasis: judgeActive ? { key: 0, text: 0, judge: 0 } : { key: 0, text: 0 } },
     singleSided: { total: 0, A: 0, B: 0 },
     unresolved: 0,
     granularityDisagreements: 0,
@@ -558,6 +743,9 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
     dedupSource: dedupSource ?? 'zero',
     shouldRejectScenarios: 0,
   };
+  const textContestTotal = [];
+  const judgeContestTotal = [];
+  const textContestByKind = { 'cross-basis': 0, 'same-pass': 0 };
   for (const sc of compared?.scenarios ?? []) {
     const gold = [];
     const emitted = new Set();
@@ -575,10 +763,52 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
         sourcePass: 'A',
         ...(p.fieldDisagreements.length > 0 ? { fieldDisagreements: p.fieldDisagreements } : {}),
       });
-      stats.confirmedByBoth.byBasis[p.basis === 'text' ? 'text' : 'key'] += 1;
+      const basisKey = p.basis === 'judge' ? 'judge' : (p.basis === 'text' ? 'text' : 'key');
+      if (stats.confirmedByBoth.byBasis[basisKey] == null) stats.confirmedByBoth.byBasis[basisKey] = 0;
+      stats.confirmedByBoth.byBasis[basisKey] += 1;
     }
-    for (const gid of sc.singleSidedA ?? []) addGold(`A${idxA.get(gid)}`, sc.claimsA[idxA.get(gid)], { confirmedByBoth: false, sourcePass: 'A' });
-    for (const gid of sc.singleSidedB ?? []) addGold(`B${idxB.get(gid)}`, sc.claimsB[idxB.get(gid)], { confirmedByBoth: false, sourcePass: 'B' });
+    // F1（审核 I）统一规则：同一场景的 gold 内不得有两条互为 confirmed（pairRelation，任一 basis）的条目。
+    // 代表集 = 确认配对的**两侧**条目（A 侧与 B 侧都算——B 侧条目不作为盲判候选，B 侧的语义重复
+    // 只有同遍同文这一种会被消解）+ 同一遍里已收进 gold 的单侧条目。落单条目进 gold 前逐条比 pairRelation：
+    // confirmed → 不收，记 textContest（kind: cross-basis = 与确认对条目重复；same-pass = 与已收单侧条目重复）。
+    // 比较用 pairRelation 而不是只比归一化文本：文本相同但语气不同（conflict-speechact）不算重复，两条都保留。
+    const reps = [];
+    for (const p of sc.confirmedPairs ?? []) {
+      const aEntry = sc.claimsA?.[p.aIdx];
+      const bEntry = sc.claimsB?.[p.bIdx];
+      if (aEntry) reps.push({ entry: aEntry, goldId: aEntry.goldId ?? p.aGoldId ?? null, kind: 'cross-basis' });
+      if (bEntry) reps.push({ entry: bEntry, goldId: bEntry.goldId ?? p.bGoldId ?? null, kind: 'cross-basis' });
+    }
+    const findRep = (entry) => {
+      if (!entry) return null;
+      for (const r of reps) {
+        if (r.entry === entry) continue;
+        if (pairRelation(entry, r.entry).relation === 'confirmed') return r;
+      }
+      return null;
+    };
+    // FIX-1：judge 判 same 但竞争落单（judgeContestA）的 A 条目 = 同一命题的重复，不重复收进 gold，留档 judgeContest
+    const contestByGold = new Map((sc.judgeContestA ?? []).map((c) => [c?.aGoldId ?? sc.claimsA?.[c?.aIdx]?.goldId, c]));
+    const textContestHere = [];
+    const judgeContestHere = [];
+    const addSingleSided = (side, gid) => {
+      const claims = side === 'A' ? sc.claimsA : sc.claimsB;
+      const idx = side === 'A' ? idxA : idxB;
+      const entry = claims?.[idx.get(gid)];
+      if (side === 'A' && contestByGold.has(gid)) {
+        judgeContestHere.push({ goldId: gid, claim: entry?.claim ?? null, bGoldId: contestByGold.get(gid)?.bGoldId ?? null });
+        return;
+      }
+      const rep = findRep(entry);
+      if (rep) {
+        textContestHere.push({ side, goldId: gid, claim: entry?.claim ?? null, kind: rep.kind, repGoldId: rep.goldId });
+        return;
+      }
+      addGold(`${side}${idx.get(gid)}`, entry, { confirmedByBoth: false, sourcePass: side });
+      if (entry) reps.push({ entry, goldId: entry.goldId ?? gid, kind: 'same-pass' });
+    };
+    for (const gid of sc.singleSidedA ?? []) addSingleSided('A', gid);
+    for (const gid of sc.singleSidedB ?? []) addSingleSided('B', gid);
     const granularityDisagreements = [];
     // 已是 confirmed 伙伴的条目（按 aIdx / bIdx 记）——它所代表的命题已经在 gold 里（以 A 遍的值）
     const confirmedA = new Set((sc.confirmedPairs ?? []).map((p) => p.aIdx));
@@ -601,8 +831,13 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
       // 自己就是 confirmed 伙伴的那一侧同理：它的命题已由 confirmed 条目代表
       const aDup = confirmedA.has(p.aIdx) || (confirmedB.has(p.bIdx) && sameAs(aEntry, bEntry));
       const bDup = confirmedB.has(p.bIdx) || (confirmedA.has(p.aIdx) && sameAs(bEntry, aEntry));
-      if (p.atomicA && !aFateConflict && !aDup) addGold(`A${p.aIdx}`, aEntry, { confirmedByBoth: false, sourcePass: 'A' });
-      if (p.atomicB && !bFateConflict && !bDup) addGold(`B${p.bIdx}`, bEntry, { confirmedByBoth: false, sourcePass: 'B' });
+      // F1：subsumed 原子侧进 gold 前同样过代表集检查（互为 confirmed 的命题不重复收）
+      const aRep = !aDup ? findRep(aEntry) : null;
+      const bRep = !bDup ? findRep(bEntry) : null;
+      if (p.atomicA && !aFateConflict && !aDup && !aRep) addGold(`A${p.aIdx}`, aEntry, { confirmedByBoth: false, sourcePass: 'A' });
+      if (p.atomicA && !aFateConflict && !aDup && aEntry) reps.push({ entry: aEntry, goldId: aEntry.goldId ?? null, kind: 'same-pass' });
+      if (p.atomicB && !bFateConflict && !bDup && !bRep) addGold(`B${p.bIdx}`, bEntry, { confirmedByBoth: false, sourcePass: 'B' });
+      if (p.atomicB && !bFateConflict && !bDup && bEntry) reps.push({ entry: bEntry, goldId: bEntry.goldId ?? null, kind: 'same-pass' });
       granularityDisagreements.push({
         aGoldId: aEntry?.goldId ?? null,
         bGoldId: bEntry?.goldId ?? null,
@@ -628,13 +863,42 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
         }
       });
     }
+    // FIX-1 不变量：judgeContest 条目（judge 判 same 但竞争落单）不得进 gold
+    for (const c of judgeContestHere) {
+      if (goldIds.has(c.goldId)) {
+        throw new Error(`裁决不变量被破坏：judgeContest 条目 ${c.goldId} 进了 gold（场景 ${sc.scenarioId}）`);
+      }
+    }
+    // F1 收尾不变量：同一场景的 gold 里不得有两条互为 confirmed（pairRelation，任一 basis）的条目
+    for (let x = 0; x < gold.length; x += 1) {
+      for (let y = x + 1; y < gold.length; y += 1) {
+        const rel = pairRelation(gold[x], gold[y]);
+        if (rel.relation === 'confirmed') {
+          throw new Error(`gold 不变量被破坏（场景 ${sc.scenarioId}）：${gold[x].goldId ?? '?'} 与 ${gold[y].goldId ?? '?'} 互为 confirmed（basis=${rel.basis ?? '?'}）——同一命题重复进 gold`);
+        }
+      }
+    }
     // shouldReject：两遍都 claims 为空且都给了理由 → 场景应拒（理由取 A）；只有一遍为空 → 不算，另一遍按 singleSided 进 gold。
     const bothEmpty = (sc.claimsA?.length ?? 0) === 0 && (sc.claimsB?.length ?? 0) === 0;
     const shouldReject = bothEmpty && sc.rejectA && sc.rejectB ? sc.rejectA : null;
     if (shouldReject) stats.shouldRejectScenarios += 1;
-    scenarios.push({ scenarioId: sc.scenarioId, shouldReject, gold, unresolved, granularityDisagreements });
+    scenarios.push({
+      scenarioId: sc.scenarioId,
+      shouldReject,
+      gold,
+      unresolved,
+      granularityDisagreements,
+      ...(textContestHere.length > 0 ? { textContest: textContestHere } : {}),
+      ...(judgeContestHere.length > 0 ? { judgeContest: judgeContestHere } : {}),
+    });
+    textContestTotal.push(...textContestHere);
+    judgeContestTotal.push(...judgeContestHere);
+    for (const c of textContestHere) {
+      if (c.kind === 'same-pass') textContestByKind['same-pass'] += 1;
+      else textContestByKind['cross-basis'] += 1;
+    }
     stats.gold += gold.length;
-    stats.confirmedByBoth.total = stats.confirmedByBoth.byBasis.key + stats.confirmedByBoth.byBasis.text;
+    stats.confirmedByBoth.total = stats.confirmedByBoth.byBasis.key + stats.confirmedByBoth.byBasis.text + (stats.confirmedByBoth.byBasis.judge ?? 0);
     for (const g of gold) {
       if (!g.confirmedByBoth && (g.sourcePass === 'A' || g.sourcePass === 'B')) stats.singleSided[g.sourcePass] += 1;
     }
@@ -643,14 +907,32 @@ export function adjudicate(compared, { dedupA = 0, dedupB = 0, dedupSource = 'ze
     stats.granularityDisagreements += granularityDisagreements.length;
     stats.scenarioCount += 1;
   }
+  if (judgeActive) {
+    stats.matchRequests = compared.stats.judge.matchRequests ?? 0;
+    stats.judgeUnmatched = compared.stats.judge.judgeUnmatched ?? 0;
+    stats.judgeContest = compared.stats.judge.judgeContest ?? 0;
+    stats.judgeUnresolved = compared.stats.judge.judgeUnresolved ?? 0;
+    stats.judgeOverridden = compared.stats.judge.judgeOverridden ?? 0;
+    stats.judgeUnresolvedScenarios = compared.stats.judge.judgeUnresolvedScenarios ?? 0;
+    stats.judgeOnConflictB = compared.stats.judge.judgeOnConflictB ?? 0;
+    stats.extrasByLabel = { ...{ 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 }, ...(compared.stats.judge.extrasByLabel ?? {}) };
+  }
+  if (textContestTotal.length > 0) {
+    stats.textContest = textContestTotal.length;
+    stats.textContestByKind = { ...textContestByKind };
+  }
+  if (compared.stats?.textConfirmValueDisagree != null) stats.textConfirmValueDisagree = compared.stats.textConfirmValueDisagree;
+  if (compared.stats?.textConfirmNullSubject != null) stats.textConfirmNullSubject = compared.stats.textConfirmNullSubject;
   return { policy: POLICY_VERSION, scenarios, stats };
 }
 
 /**
  * 生成 goldset-v2 产物。场景列表 = 语料 ∪ 裁决结果的并集（按 scenarioId 排序）；
  * contentDigest = sha256(canonicalJson(scenarios))，与 generatedAt / annotators 无关。
+ * matchJudge（B10b）：两遍语义配对（盲判）的 judge 元数据 { family, model, promptVersion, ruleSet }，
+ * 来自 build --judge-family / --judge-model；缺省不产出该字段（无语义配对时产物与旧版逐字节相同）。
  */
-export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, allowSameFamily = false, singlePass = false }) {
+export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, allowSameFamily = false, singlePass = false, matchJudge = null, matchBinding = null }) {
   if (!Array.isArray(scenarios)) throw new Error('scenarios 必须是语料场景数组');
   if (!adjudicated || !Array.isArray(adjudicated.scenarios)) throw new Error('adjudicated 缺 scenarios（先跑 adjudicate）');
   if (!Array.isArray(annotators)) throw new Error('annotators 必须是 [{pass, family, model}] 数组');
@@ -684,7 +966,7 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, 
       granularityDisagreements: a?.granularityDisagreements ?? [],
     };
   });
-  const byBasis = { key: 0, text: 0 };
+  const byBasis = { key: 0, text: 0, ...(adjudicated.stats?.confirmedByBoth?.byBasis?.judge != null ? { judge: 0 } : {}) };
   const single = { A: 0, B: 0 };
   let unresolvedTotal = 0;
   let granTotal = 0;
@@ -698,8 +980,11 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, 
     granTotal += s.granularityDisagreements.length;
     if (!adjBySid.has(s.scenarioId)) withoutAnnotations += 1;
     for (const g of s.gold) {
-      if (g.confirmedByBoth) byBasis[g.basis === 'text' ? 'text' : 'key'] += 1;
-      else if (single[g.sourcePass] != null) single[g.sourcePass] += 1;
+      if (g.confirmedByBoth) {
+        const basisKey = g.basis === 'text' ? 'text' : (g.basis === 'judge' ? 'judge' : 'key');
+        if (byBasis[basisKey] == null) byBasis[basisKey] = 0;
+        byBasis[basisKey] += 1;
+      } else if (single[g.sourcePass] != null) single[g.sourcePass] += 1;
     }
   }
   // 与语料内嵌 gold 的重合度：内嵌 gold 没有判定键字段，只做文本重合（normalizeClaim 相等，06 §2.1）
@@ -715,12 +1000,12 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, 
     matchedInV2 += v2Norms.filter((n) => n !== '' && embeddedSet.has(n)).length;
     matchedInCorpus += embeddedNorms.filter((n) => n !== '' && v2Set.has(n)).length;
   }
-  const goldTotal = byBasis.key + byBasis.text + single.A + single.B;
+  const goldTotal = byBasis.key + byBasis.text + (byBasis.judge ?? 0) + single.A + single.B;
   const stats = {
     scenarioCount: out.length,
     corpusScenarioCount: scenarios.length,
     gold: goldTotal,
-    confirmedByBoth: { total: byBasis.key + byBasis.text, byBasis },
+    confirmedByBoth: { total: byBasis.key + byBasis.text + (byBasis.judge ?? 0), byBasis },
     singleSided: { total: single.A + single.B, A: single.A, B: single.B },
     unresolved: unresolvedTotal,
     granularityDisagreements: granTotal,
@@ -731,10 +1016,31 @@ export function buildGoldset({ scenarios, adjudicated, annotators, generatedAt, 
     scenariosWithShouldReject: rejectScenarios,
     scenariosWithoutAnnotations: withoutAnnotations,
   };
+  if (adjudicated.stats?.matchRequests != null) {
+    stats.matchRequests = adjudicated.stats.matchRequests;
+    stats.judgeUnmatched = adjudicated.stats.judgeUnmatched ?? 0;
+    stats.judgeContest = adjudicated.stats.judgeContest ?? 0;
+    stats.judgeUnresolved = adjudicated.stats.judgeUnresolved ?? 0;
+    stats.judgeOverridden = adjudicated.stats.judgeOverridden ?? 0;
+    stats.judgeUnresolvedScenarios = adjudicated.stats.judgeUnresolvedScenarios ?? 0;
+    stats.judgeOnConflictB = adjudicated.stats.judgeOnConflictB ?? 0;
+    stats.extrasByLabel = { ...{ 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 }, ...(adjudicated.stats.extrasByLabel ?? {}) };
+    if (matchBinding != null) {
+      if (!['fingerprint', 'none'].includes(matchBinding)) throw new Error(`matchBinding 只接受 fingerprint | none，得到 ${JSON.stringify(matchBinding)}`);
+      stats.matchBinding = matchBinding;
+    }
+  }
+  if (adjudicated.stats?.textContest != null) {
+    stats.textContest = adjudicated.stats.textContest;
+    stats.textContestByKind = { ...{ 'cross-basis': 0, 'same-pass': 0 }, ...(adjudicated.stats.textContestByKind ?? {}) };
+  }
+  if (adjudicated.stats?.textConfirmValueDisagree != null) stats.textConfirmValueDisagree = adjudicated.stats.textConfirmValueDisagree;
+  if (adjudicated.stats?.textConfirmNullSubject != null) stats.textConfirmNullSubject = adjudicated.stats.textConfirmNullSubject;
   return {
     goldsetVersion: GOLDSET_VERSION,
     annotationMode: singlePass ? 'model-single-pass' : ANNOTATION_MODE,
     policy: POLICY_VERSION,
+    ...(matchJudge ? { matchJudge, ...(matchBinding != null ? { matchBinding } : {}) } : {}),
     annotators: annotators.map((a) => ({ ...a, promptVersion: ANNOTATE_PROMPT_VERSION })),
     promptVersion: ANNOTATE_PROMPT_VERSION,
     corpus: { digest: corpusDigest(scenarios), scenarioCount: scenarios.length },
@@ -817,10 +1123,34 @@ export function annotateReportMd(stats, meta) {
   L.push('');
   L.push('## 口径声明');
   L.push('');
-  L.push(`- 参考集 \`${meta?.goldsetVersion ?? GOLDSET_VERSION}\`，标注模式 \`${meta?.annotationMode ?? ANNOTATION_MODE}\`：两个不同模型族（A / B）各自只看盲评包盲标，互不可见，也看不到语料内嵌 gold 与被测抽取器的输出。`);
+  const annotators = meta?.annotators ?? [];
+  const byPass = (p) => annotators.find((x) => x?.pass === p) ?? null;
+  const famA = byPass('A')?.family ?? null;
+  const famB = byPass('B')?.family ?? null;
+  const sameFamilyAnn = famA != null && famA === famB;
+  L.push(`- 参考集 \`${meta?.goldsetVersion ?? GOLDSET_VERSION}\`，标注模式 \`${meta?.annotationMode ?? ANNOTATION_MODE}\`：${sameFamilyAnn
+    ? `两遍由**同族**模型盲标（A = ${byPass('A')?.model ?? '?'} / B = ${byPass('B')?.model ?? '?'}，均属 ${famA} 族；\`model-dual-blinded\` 的「不同模型族」要求未满足）——各自只看盲评包盲标，互不可见，也看不到语料内嵌 gold 与被测抽取器的输出；与被测抽取器同族时**同源偏差未排除**（08 §5）。`
+    : '两个不同模型族（A / B）各自只看盲评包盲标，互不可见，也看不到语料内嵌 gold 与被测抽取器的输出。'}`);
   L.push(`- 标注指令 \`${meta?.promptVersion ?? ANNOTATE_PROMPT_VERSION}\`（冻结）；裁决策略 \`${meta?.policy ?? POLICY_VERSION}\`（记录化，逐场景留档）。`);
-  L.push('- confirmedByBoth：两遍判定键（scope + subject + predicate + value，granularity@v2 §1.1.4）全等且 speechAct / negated 一致（basis: key），或判定键不全而归一化命题文本相同（basis: text）。其余字段（type / status / role / speaker）的分歧逐项记入 fieldDisagreements，取 A 遍的值，**不称双方同意**。');
+  L.push('- confirmedByBoth：两遍判定键（scope + subject + predicate + value，granularity@v2 §1.1.4）全等且 speechAct / negated 一致（basis: key），或归一化命题文本相同且 speechAct / negated 一致、两侧 subject 兼容（basis: text；键字段的分歧照记）。其余字段（type / status / role / speaker）的分歧逐项记入 fieldDisagreements，取 A 遍的值，**不称双方同意**。');
   L.push('- singleSided：只在一遍出现的命题按 union 保留并记来源遍；召回另报「只算 confirmedByBoth」口径。');
+  if (stats?.judgeUnresolved != null) {
+    L.push(`- 两遍语义配对（盲判，${meta?.matchJudge?.ruleSet ?? '?'}）：judge 确认计入 confirmedByBoth（basis: judge，取 A 遍的值）；part / superset 按粒度分歧处理；**judge 判 same 但竞争落单的 A 条目视为同一命题的重复，不重复收进 gold（计 judgeContest）**；judge 明确判没配上（extras / different）→ 两侧 singleSided（计 judgeUnmatched），与没有有效裁决（计 judgeUnresolved）分开报。请求包 ${stats.matchRequests ?? '?'} 个，judgeUnmatched ${stats.judgeUnmatched ?? '?'} 条（extras：extra-supported ${stats.extrasByLabel?.['extra-supported'] ?? '?'} / extra-trivial ${stats.extrasByLabel?.['extra-trivial'] ?? '?'} / wrong ${stats.extrasByLabel?.wrong ?? '?'}），judgeContest ${stats.judgeContest ?? '?'} 条，盲判未消解 ${stats.judgeUnresolved ?? '?'} 条，judge 被机判推翻 ${stats.judgeOverridden ?? '?'} 条（机判 conflict / I2 的配对不进请求包，正常为 0），整场景缺裁决 ${stats.judgeUnresolvedScenarios ?? '?'} 个${(stats.judgeOnConflictB ?? 0) > 0 ? `；judgeOnConflictB ${stats.judgeOnConflictB} 条——被接受的 judge 配对里 B 侧 fate 为 conflict，这种配对会让冲突命题以 A 的取值进 gold` : ''}。`);
+    const judgeFamily = meta?.matchJudge?.family ?? null;
+    const sameAs = judgeFamily ? (meta?.annotators ?? []).filter((x) => x.family === judgeFamily).map((x) => x.pass) : [];
+    const sameModel = meta?.matchJudge?.model ? annotators.filter((x) => x?.model === meta.matchJudge.model).map((x) => x.pass) : [];
+    const sameModelNote = sameModel.length > 0 ? `（与 pass ${sameModel.join(' / ')} 还是同一模型）` : '';
+    L.push(sameAs.length > 0
+      ? `- judge（${judgeFamily} / ${meta?.matchJudge?.model ?? '?'}）与 pass ${sameAs.join(' / ')} 同族${sameModelNote}：按 08 §5 如实声明「同源偏差未排除」。`
+      : judgeFamily
+        ? `- judge（${judgeFamily} / ${meta?.matchJudge?.model ?? '?'}）与两遍标注者均不同族${sameModelNote}。`
+        : `- judge 族别未声明（model：${meta?.matchJudge?.model ?? '未声明'}）${sameModelNote}。`);
+    if (stats?.matchBinding === 'none') L.push('- **裁决未与请求包指纹绑定**：没有 match-prepare 的 index.json（或未显式给 --match-index），无法核对裁决是否针对当前两遍输入——输入变过而裁决未重判时不会被发现。');
+    else if (stats?.matchBinding === 'fingerprint') L.push('- 裁决已与请求包指纹绑定（match-prepare 的 index.json 逐场景核对重建请求包指纹）。');
+  }
+  if (stats?.textContest != null) {
+    L.push(`- textContest：${stats.textContest} 条单侧条目与 gold 已代表的命题互为 confirmed（pairRelation；cross-basis ${stats.textContestByKind?.['cross-basis'] ?? '?'} = 与确认对条目重复，same-pass ${stats.textContestByKind?.['same-pass'] ?? '?'} = 与同遍已收单侧条目重复），不重复收进 gold，逐场景留档。`);
+  }
   L.push('- unresolved（conflict-speechact / conflict-value）不进评分分母，报告未决量；granularityDisagreements（subsumed）属粒度分歧：原子一侧按 singleSided 保留，复合一侧记违规。');
   L.push('- 内嵌 gold（corpus 内嵌单遍草稿）不参与本参考集；embeddedGoldOverlap 只做归一化文本对照。');
   L.push('');
@@ -831,8 +1161,20 @@ export function annotateReportMd(stats, meta) {
   L.push(`| 进入 goldset 的场景数 | ${stats?.scenarioCount ?? '?'} |`);
   L.push(`| 语料场景数 | ${stats?.corpusScenarioCount ?? '?'} |`);
   L.push(`| gold 总数 | ${stats?.gold ?? '?'} |`);
-  L.push(`| confirmedByBoth（key / text） | ${stats?.confirmedByBoth?.byBasis?.key ?? '?'} / ${stats?.confirmedByBoth?.byBasis?.text ?? '?'} |`);
+  L.push(stats?.judgeUnresolved != null
+    ? `| confirmedByBoth（key / text / judge） | ${stats?.confirmedByBoth?.byBasis?.key ?? '?'} / ${stats?.confirmedByBoth?.byBasis?.text ?? '?'} / ${stats?.confirmedByBoth?.byBasis?.judge ?? '?'} |`
+    : `| confirmedByBoth（key / text） | ${stats?.confirmedByBoth?.byBasis?.key ?? '?'} / ${stats?.confirmedByBoth?.byBasis?.text ?? '?'} |`);
   L.push(`| singleSided（A / B） | ${stats?.singleSided?.A ?? '?'} / ${stats?.singleSided?.B ?? '?'} |`);
+  if (stats?.judgeUnresolved != null) {
+    L.push(`| 语义配对请求包 / judgeUnmatched / judgeContest / 盲判未消解 / judge 被推翻 / 缺裁决场景 | ${stats.matchRequests ?? '?'} / ${stats.judgeUnmatched ?? '?'} / ${stats.judgeContest ?? '?'} / ${stats.judgeUnresolved ?? '?'} / ${stats.judgeOverridden ?? '?'} / ${stats.judgeUnresolvedScenarios ?? '?'} |`);
+    L.push(`| judgeOnConflictB / matchBinding | ${stats.judgeOnConflictB ?? '?'} / ${stats.matchBinding ?? '?'} |`);
+    L.push(`| extras（extra-supported / extra-trivial / wrong） | ${stats.extrasByLabel?.['extra-supported'] ?? '?'} / ${stats.extrasByLabel?.['extra-trivial'] ?? '?'} / ${stats.extrasByLabel?.wrong ?? '?'} |`);
+  }
+  if (stats?.textContest != null) {
+    L.push(`| textContest（与已代表命题互为 confirmed，不重复收） | ${stats.textContest}（cross-basis ${stats.textContestByKind?.['cross-basis'] ?? '?'} / same-pass ${stats.textContestByKind?.['same-pass'] ?? '?'}） |`);
+  }
+  if (stats?.textConfirmValueDisagree != null) L.push(`| 文本确认 value 槽分歧（basis=text 且两侧 value 都非空并不同） | ${stats.textConfirmValueDisagree} |`);
+  if (stats?.textConfirmNullSubject != null) L.push(`| 文本确认单侧主体为空（basis=text 且恰一侧 subject 为 null） | ${stats.textConfirmNullSubject} |`);
   L.push(`| unresolved | ${stats?.unresolved ?? '?'} |`);
   L.push(`| granularityDisagreements | ${stats?.granularityDisagreements ?? '?'} |`);
   L.push(`| 同遍判定键去重（dedup） | ${stats?.dedup ?? '?'} |`);
@@ -851,6 +1193,284 @@ export function annotateReportMd(stats, meta) {
   }
   L.push('');
   return `${L.join('\n')}\n`;
+}
+
+// —— 6. 两遍之间的语义配对（盲判，B10b；请求包与裁决校验唯一实现 = pairing-v2.mjs）——
+
+/**
+ * 机判先行（06 §2.1）：逐场景用现有 pairRelation 算 A×B 关系。一条 A 条目与任一 B 条目是
+ * confirmed（键或文本）/ conflict-* / subsumed → 已由机判处置，不送盲判；与其对面**全部** different
+ * （且对面确有 claim）的 A 条目才需要盲判。返回按 scenarioId 升序的 [{ scenarioId, goldIds }]，
+ * 只含有需要盲判条目的场景。
+ */
+export function matchNeeded(passA, passB) {
+  const A = groupEntries(passA);
+  const B = groupEntries(passB);
+  const out = [];
+  for (const sid of [...A.claims.keys()].sort()) {
+    const claimsA = A.claims.get(sid) ?? [];
+    const claimsB = B.claims.get(sid) ?? [];
+    if (claimsB.length === 0) continue; // 对面没有 claim：无可配对对象，保持单侧即可
+    const goldIds = [];
+    for (const [i, a] of claimsA.entries()) {
+      let needed = true;
+      for (const b of claimsB) {
+        if (pairRelation(a, b).relation !== 'different') {
+          needed = false;
+          break;
+        }
+      }
+      if (needed) goldIds.push(a?.goldId ?? `#A${i}`);
+    }
+    if (goldIds.length > 0) out.push({ scenarioId: sid, goldIds });
+  }
+  return out;
+}
+
+/**
+ * 生成跨族盲判的请求包（06 §2.1：请求包与 04 §2.1 的盲判同一格式、同一盲性约束）：
+ * 对每个「有需要盲判的 A 条目」的场景，用 pairing-v2.mjs 的 buildJudgeRequest 生成——
+ * gold 侧 = 该场景全部 B 条目，候选侧 = 需要盲判的 A 条目（goldId 映射成 candidateId，其余字段不变）。
+ * 请求包的白名单、排序、确定性都由 pairing-v2 保证，本函数不自己拼请求包。
+ * 写 <outDir>/match-requests/<scenarioId>.json 与 <outDir>/index.json；没有待配条目的场景不写请求包；
+ * 同一输入两次 prepare 字节相同。
+ */
+export function prepareMatch({ passA, passB, scenarios, outDir }) {
+  if (!Array.isArray(scenarios)) throw new Error('prepareMatch: scenarios 必须是语料场景数组');
+  if (!outDir) throw new Error('prepareMatch: outDir required');
+  const A = groupEntries(passA);
+  const B = groupEntries(passB);
+  const bySid = new Map((scenarios ?? []).map((s) => [s?.scenarioId, s]));
+  const reqDir = join(outDir, 'match-requests');
+  mkdirSync(reqDir, { recursive: true });
+  const files = [];
+  let matchNeededA = 0;
+  let totalRequestBytes = 0;
+  for (const { scenarioId, goldIds } of matchNeeded(passA, passB)) {
+    const sc = bySid.get(scenarioId);
+    if (!sc) throw new Error(`prepareMatch：场景 ${scenarioId} 不在语料中（盲评包与语料不一致）`);
+    const claimsA = A.claims.get(scenarioId) ?? [];
+    const gold = B.claims.get(scenarioId) ?? [];
+    const cands = goldIds.map((gid) => {
+      const e = claimsA.find((x) => x?.goldId === gid);
+      if (!e) throw new Error(`prepareMatch：待配条目 ${gid} 不在 A 遍校验产物中`);
+      return { ...structuredClone(e), candidateId: gid };
+    });
+    const request = buildJudgeRequest(sc, cands, structuredClone(gold));
+    const file = `${scenarioId}.json`;
+    // FIX-3（B10b 复核）：字节计数按写盘的 pretty JSON 字符串算，与落盘文件大小一致
+    const text = `${JSON.stringify(request, null, 2)}\n`;
+    writeFileSync(join(reqDir, file), text);
+    const bytes = Buffer.byteLength(text, 'utf8');
+    totalRequestBytes += bytes;
+    matchNeededA += goldIds.length;
+    // F3（审核 I）：files[] 记请求包指纹——applyMatchDecisions 用它核对「重建请求包 == prepare 时的请求包」
+    files.push({ scenarioId, file, candidates: goldIds.length, gold: gold.length, bytes, fingerprint: requestFingerprint(request) });
+  }
+  const index = {
+    pairing: PAIRING_RULESET,
+    judgePromptVersion: JUDGE_PROMPT_VERSION,
+    corpusDigest: corpusDigest(scenarios),
+    scenarioCount: (scenarios ?? []).length,
+    entriesA: [...A.claims.values()].reduce((n, xs) => n + xs.length, 0),
+    entriesB: [...B.claims.values()].reduce((n, xs) => n + xs.length, 0),
+    matchNeededA,
+    requests: files.length,
+    totalRequestBytes,
+    files,
+  };
+  writeFileSync(join(outDir, 'index.json'), `${JSON.stringify(index, null, 2)}\n`);
+  return { outDir, ...index };
+}
+
+/**
+ * 读取跨族盲判的裁决目录并逐请求校验（pairing-v2.mjs 的 validateJudgeDecision：一对一、关系闭集、
+ * I2 机判优先、gold 多命中 tie-break 都由它保证；败者按未配处理）。输出
+ * scenarioId → { pairs: [{ aGoldId, bGoldId, relation }], unresolved: [{ aGoldId, goldId, reason }],
+ *                overridden: [{ aGoldId, bGoldId, reason }], affirmedSame: [{ aGoldId, bGoldId }],
+ *                extras: [{ aGoldId, label }], badDecision }。
+ * matchIndex（可选，index.json 路径或已解析对象）：逐场景核对重建请求包的指纹 == match-prepare 的记录，
+ * 不一致或缺记录 → 抛错（此时必须同时给 scenarios——指纹覆盖 events / language，须用真实语料场景重建）；
+ * 包装裁决自带 requestHash / requestFingerprint 且与重建请求包不符 → 该场景 bad-decision；
+ * judgeModel（可选）：包装里记了 model 且与声明不符 → 抛错并指出文件名。
+ * unresolved 的 reason 分两类：judge-unmatched = judge 明确判没配上（extras 有效标签 / 显式 different），
+ * 是正常结局；其余（no-verdict / bad-decision / unknown-id / bad-relation / bad-label / paired-and-labeled /
+ * tie-lost / tie-unresolved / candidate-multi-gold）= 没有有效裁决或竞争落单。
+ * affirmedSame = 裁决原文 relation==='same'、id 都在请求包内、未被 I2 推翻、未被 extras 作废的每一对
+ * （含被竞争淘汰者）——comparePasses 用它把「judge 判 same 但没被接受为确认」的 A 条目记 judgeContest。
+ * 缺裁决文件 / 整份不可解析 / scenarioId 不符 → 该场景全部待配 A 条目保持单侧（badDecision=true，计 judgeUnresolvedScenarios）。
+ * 校验用请求包按同一 buildJudgeRequest 重建（validateJudgeDecision 只看 id 与 evidence，events 不参与）。
+ */
+export function applyMatchDecisions({ passA, passB, decisionsDir, matchIndex = null, judgeFamily = null, judgeModel = null, scenarios = null }) {
+  if (!decisionsDir) throw new Error('applyMatchDecisions: decisionsDir required');
+  // 指纹绑定要求重建请求包与 prepare 时的请求包逐字节同源——请求包含 events / language，必须用真实语料场景重建
+  if (matchIndex != null && !Array.isArray(scenarios)) {
+    throw new Error('applyMatchDecisions：给了 matchIndex 就必须同时给 scenarios（语料场景数组）——请求包指纹覆盖 events / language，桩请求包无法与 prepare 的指纹对上');
+  }
+  const scBySid = scenarios == null ? null : new Map((scenarios ?? []).map((s) => [s?.scenarioId, s]));
+  const A = groupEntries(passA);
+  const B = groupEntries(passB);
+  // F3（审核 I）：matchIndex（index.json 路径或已解析对象）= match-prepare 时的请求包指纹台账。
+  // 逐场景核对「重建请求包的指纹 == index 记录的指纹」，不一致 → 抛错（两遍输入在 match-prepare 之后变过，需重新 prepare 并重判）。
+  let indexBySid = null;
+  if (matchIndex != null) {
+    let idx = matchIndex;
+    if (typeof matchIndex === 'string') {
+      let text;
+      try {
+        text = readFileSync(matchIndex, 'utf8');
+      } catch {
+        throw new Error(`applyMatchDecisions：matchIndex 文件读不到：${matchIndex}`);
+      }
+      try {
+        idx = JSON.parse(text);
+      } catch {
+        throw new Error(`applyMatchDecisions：matchIndex 不是合法 JSON：${matchIndex}`);
+      }
+    }
+    if (!idx || typeof idx !== 'object' || !Array.isArray(idx.files)) {
+      throw new Error('applyMatchDecisions：matchIndex 缺 files 数组（不是 match-prepare 的 index.json）');
+    }
+    indexBySid = new Map(idx.files.filter((f) => f && typeof f.scenarioId === 'string').map((f) => [f.scenarioId, f]));
+  }
+  const out = {};
+  for (const { scenarioId, goldIds } of matchNeeded(passA, passB)) {
+    const claimsA = A.claims.get(scenarioId) ?? [];
+    const gold = B.claims.get(scenarioId) ?? [];
+    const cands = goldIds.map((gid) => {
+      const e = claimsA.find((x) => x?.goldId === gid);
+      if (!e) throw new Error(`applyMatchDecisions：待配条目 ${gid} 不在 A 遍校验产物中`);
+      return { ...structuredClone(e), candidateId: gid };
+    });
+    const sc = scBySid != null ? scBySid.get(scenarioId) : null;
+    if (scBySid != null && !sc) throw new Error(`applyMatchDecisions：场景 ${scenarioId} 不在语料中（盲评包与语料不一致）`);
+    const request = buildJudgeRequest(scBySid != null ? sc : { scenarioId, language: null, events: [] }, cands, structuredClone(gold));
+    const fingerprint = requestFingerprint(request);
+    // F3：与 match-prepare 的 index.json 绑定核对（给 matchIndex 才核对；场景缺记录 = 陈旧 index，同样抛错）
+    if (indexBySid != null) {
+      const rec = indexBySid.get(scenarioId);
+      if (!rec || rec.fingerprint !== fingerprint) {
+        const got = rec?.fingerprint != null ? `index 记录 ${String(rec.fingerprint).slice(0, 19)}…` : 'index 缺该场景的请求包记录';
+        throw new Error(`请求包指纹与 match-prepare 的 index.json 不符（场景 ${scenarioId}：${got}，重建 ${fingerprint.slice(0, 19)}…）：两遍输入在 match-prepare 之后变过，需重新 prepare 并重判`);
+      }
+    }
+    let decision = null;
+    let missing = false;
+    let parsedWrapper = null;
+    try {
+      const parsed = JSON.parse(readFileSync(join(decisionsDir, `${scenarioId}.json`), 'utf8'));
+      parsedWrapper = parsed;
+      decision = parsed != null && typeof parsed === 'object' && !Array.isArray(parsed) && 'decision' in parsed ? parsed.decision : parsed;
+    } catch {
+      missing = true;
+    }
+    // F4（审核 I）：judge-llm 包装里带了 model 时与声明比对（有才比）；不一致 → 抛错并指出文件名
+    if (!missing && judgeModel != null && typeof parsedWrapper?.model === 'string' && parsedWrapper.model !== judgeModel) {
+      throw new Error(`裁决文件的 model 与 --judge-model 不符：${scenarioId}.json 记 model=${JSON.stringify(parsedWrapper.model)}，声明 ${JSON.stringify(judgeModel)}（${decisionsDir}）`);
+    }
+    // F3：包装裁决自带 requestHash / requestFingerprint 且与重建请求包不符 → 该场景按 bad-decision（fail-closed）
+    const wrapperHash = typeof parsedWrapper?.requestHash === 'string' ? parsedWrapper.requestHash : (typeof parsedWrapper?.requestFingerprint === 'string' ? parsedWrapper.requestFingerprint : null);
+    let hashMismatch = false;
+    if (!missing && wrapperHash != null && wrapperHash !== fingerprint) {
+      hashMismatch = true;
+      decision = null;
+    }
+    const unusable = missing || hashMismatch || decision == null || typeof decision !== 'object' || Array.isArray(decision);
+    const validated = unusable
+      ? { ok: false, pairs: [], extras: [], duplicates: [], unresolved: [], overridden: [] }
+      : validateJudgeDecision(request, decision);
+    if (validated.ok === false) {
+      // 整份不可解析 / scenarioId 不符 / 包装 requestHash 不符：该场景全部待配 A 条目保持单侧
+      out[scenarioId] = {
+        pairs: [],
+        unresolved: goldIds.map((gid) => ({ aGoldId: gid, goldId: null, reason: 'bad-decision' })),
+        overridden: [],
+        affirmedSame: [],
+        extras: [],
+        badDecision: true,
+      };
+      continue;
+    }
+    const overriddenKeys = new Set((validated.overridden ?? []).map((o) => `${o.candId}|${o.goldId}`));
+    // F2（审核 I）：candidate-multi-gold（judge 把同一候选配到多条 gold）属自相矛盾，与 paired-and-labeled 同样
+    // 不算 affirmedSame——条目保持单侧、计 judgeUnresolved，不记 judgeContest。
+    const voidedIds = new Set((validated.unresolved ?? []).filter((u) => u?.reason === 'paired-and-labeled' || u?.reason === 'candidate-multi-gold').map((u) => u.candId));
+    const candIdSet = new Set(request.candidates.map((c) => c.candId));
+    const goldIdSet = new Set(request.gold.map((g) => g.goldId));
+    const rawPairs = Array.isArray(decision?.pairs) ? decision.pairs : [];
+    const rawExtras = Array.isArray(decision?.extras) ? decision.extras : [];
+    // F5（审核 I）：显式 different 的 pair 与同一候选的 extras 同给 = 两种信号一致（都说没配上），
+    // 不算自相矛盾——按 judge-unmatched 处理（前提：该候选的 raw pairs 全是 different）。
+    const consistentUnmatched = new Set();
+    const rawPairsByCand = new Map();
+    for (const p of rawPairs) {
+      if (!p || typeof p !== 'object' || typeof p.candId !== 'string' || !candIdSet.has(p.candId)) continue;
+      if (!rawPairsByCand.has(p.candId)) rawPairsByCand.set(p.candId, []);
+      rawPairsByCand.get(p.candId).push(p);
+    }
+    for (const [candId, ps] of rawPairsByCand) {
+      if (!ps.every((p) => p.relation === 'different')) continue;
+      const ex = rawExtras.find((e) => e && typeof e === 'object' && e.candId === candId);
+      if (ex && EXTRA_LABELS.includes(ex.label)) consistentUnmatched.add(candId);
+    }
+    const pairs = (validated.pairs ?? []).map((p) => ({ aGoldId: p.candId, bGoldId: p.goldId, relation: p.relation }));
+    // FIX-2（B10b 复核）：「judge 明确判没配上」（extras 有效标签 / 显式 relation=different 的胜者）
+    // 与「没有有效裁决」（no-verdict / bad-decision / unknown-id / bad-relation / bad-label / paired-and-labeled）分开报——
+    // 前者 reason 记 judge-unmatched，是正常结局（两侧 singleSided），后者才是 judgeUnresolved。
+    const matchedIds = new Set((validated.pairs ?? []).filter((p) => p.relation !== 'different').map((p) => p.candId));
+    const unmatchedIds = new Set([
+      ...(validated.pairs ?? []).filter((p) => p.relation === 'different').map((p) => p.candId),
+      ...(validated.extras ?? []).map((e) => e.candId),
+    ]);
+    const unresolvedByCand = new Map();
+    for (const u of validated.unresolved ?? []) {
+      if (u?.candId && !unresolvedByCand.has(u.candId)) unresolvedByCand.set(u.candId, { goldId: u?.goldId ?? null, reason: u?.reason ?? 'bad-decision' });
+    }
+    const dupByCand = new Map((validated.duplicates ?? []).map((d) => [d.candId, d.goldId ?? null]));
+    const unresolved = [];
+    for (const gid of goldIds) {
+      if (matchedIds.has(gid)) continue; // same/part/superset 胜者：已有配对结局
+      if (unresolvedByCand.has(gid)) {
+        const u = unresolvedByCand.get(gid);
+        // F5：paired-and-labeled 但两种信号一致（raw 全 different + 有效 extras）→ 按 judge-unmatched 落账
+        const reason = u.reason === 'paired-and-labeled' && consistentUnmatched.has(gid) ? 'judge-unmatched' : u.reason;
+        const pairGold = reason === 'judge-unmatched' ? (rawPairsByCand.get(gid)?.[0]?.goldId ?? u.goldId) : u.goldId;
+        unresolved.push({ aGoldId: gid, goldId: pairGold, reason });
+      } else if (dupByCand.has(gid)) {
+        unresolved.push({ aGoldId: gid, goldId: dupByCand.get(gid), reason: 'tie-lost' });
+      } else if (unmatchedIds.has(gid)) {
+        const w = (validated.pairs ?? []).find((p) => p.candId === gid);
+        unresolved.push({ aGoldId: gid, goldId: w?.goldId ?? null, reason: 'judge-unmatched' });
+      } else {
+        unresolved.push({ aGoldId: gid, goldId: null, reason: 'no-verdict' });
+      }
+    }
+    // FIX-1（B10b 复核）：affirmedSame = 裁决原文里 relation === 'same'、两个 id 都在请求包里、
+    // 未被 I2 机判推翻（overridden）、也未被 extras 作废（paired-and-labeled 自相矛盾）的每一对——
+    // 包括后来被竞争淘汰的（tie-lost / tie-unresolved / candidate-multi-gold），原文关系从裁决文件里查。
+    const affirmedSame = [];
+    const seenAffirmed = new Set();
+    for (const p of rawPairs) {
+      if (!p || typeof p !== 'object' || p.relation !== 'same') continue;
+      if (typeof p.candId !== 'string' || !candIdSet.has(p.candId)) continue;
+      if (typeof p.goldId !== 'string' || !goldIdSet.has(p.goldId)) continue;
+      if (overriddenKeys.has(`${p.candId}|${p.goldId}`)) continue;
+      if (voidedIds.has(p.candId)) continue;
+      const key = `${p.candId}|${p.goldId}`;
+      if (seenAffirmed.has(key)) continue;
+      seenAffirmed.add(key);
+      affirmedSame.push({ aGoldId: p.candId, bGoldId: p.goldId });
+    }
+    out[scenarioId] = {
+      pairs,
+      unresolved,
+      overridden: (validated.overridden ?? []).map((o) => ({ aGoldId: o.candId, bGoldId: o.goldId ?? null, reason: o.reason ?? null })),
+      affirmedSame,
+      extras: (validated.extras ?? []).map((e) => ({ aGoldId: e.candId, label: e.label })),
+      badDecision: false,
+    };
+  }
+  return out;
 }
 
 // —— CLI ——
@@ -955,7 +1575,7 @@ function assertSidePass(entries, side, file) {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const usage = '用法：node goldset-v2.mjs <export|validate|build> [--corpus dir] [--out dir] [--pass A|B] [--annotations file] [--blind file] [--a file] [--b file] [--annotators json] [--dedup-a n] [--dedup-b n] [--allow-same-family]';
+  const usage = '用法：node goldset-v2.mjs <export|validate|match-prepare|build> [--corpus dir] [--out dir] [--pass A|B] [--annotations file] [--blind file] [--a file] [--b file] [--annotators json] [--dedup-a n] [--dedup-b n] [--allow-same-family] [--match-decisions dir] [--judge-family family] [--judge-model model] [--match-index file]';
   if (!cmd) fail2(usage);
   if (cmd === 'export') {
     const args = parseSubArgs(rest, ['corpus', 'out']);
@@ -980,14 +1600,64 @@ async function main() {
     console.log(JSON.stringify({ ok: true, pass, valid: result.stats.valid, invalid: result.stats.invalid, dedup: result.stats.dedup, normalized: result.stats.normalized, rejectRows: result.stats.rejectRows, rowErrors: result.stats.rowErrors, extraFields: result.stats.extraFields, out: outDir }));
     return;
   }
+  if (cmd === 'match-prepare') {
+    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'out']);
+    requireArgs(args, ['a', 'b']);
+    const corpusDir = args.corpus ?? 'pilot/p1a/corpus';
+    const outDir = args.out ?? 'pilot/p1b/out/goldset-v2';
+    const scenarios = loadCorpus(corpusDir);
+    const entriesA = loadJsonlFile(args.a);
+    const entriesB = loadJsonlFile(args.b);
+    assertSidePass(entriesA, 'A', args.a);
+    assertSidePass(entriesB, 'B', args.b);
+    const res = prepareMatch({ passA: entriesA, passB: entriesB, scenarios, outDir });
+    console.log(JSON.stringify({ ok: true, out: outDir, requests: res.requests, matchNeededA: res.matchNeededA, entriesA: res.entriesA, entriesB: res.entriesB, totalRequestBytes: res.totalRequestBytes, corpusDigest: res.corpusDigest, files: res.files.map((f) => f.file) }));
+    return;
+  }
   if (cmd === 'build') {
-    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'annotators', 'out', 'dedup-a', 'dedup-b', 'allow-same-family', 'allow-single-pass'], new Set(['allow-same-family', 'allow-single-pass']));
+    const args = parseSubArgs(rest, ['a', 'b', 'corpus', 'annotators', 'out', 'dedup-a', 'dedup-b', 'allow-same-family', 'allow-single-pass', 'match-decisions', 'judge-family', 'judge-model', 'match-index'], new Set(['allow-same-family', 'allow-single-pass']));
     requireArgs(args, ['a', 'b', 'annotators']);
+    // 两遍语义配对（盲判）：--match-decisions / --judge-family / --judge-model 全给才启用；都不给 → 行为与旧版完全相同
+    const matchFlags = ['match-decisions', 'judge-family', 'judge-model'].filter((k) => args[k] != null);
+    let judgeMap = null;
+    let matchJudge = null;
+    let matchBinding = null;
+    if (matchFlags.length > 0) {
+      if (matchFlags.length !== 3) {
+        fail2('--match-decisions / --judge-family / --judge-model 必须同时给出（语义配对盲判的裁决目录与 judge 元数据；都不给则不做语义配对）');
+      }
+      // F4（审核 I）：judge 族别 / 模型必须是非空字符串（与 annotators 同样校验）
+      if (!String(args['judge-family']).trim() || !String(args['judge-model']).trim()) {
+        fail2('--judge-family / --judge-model 必须是非空字符串（judge 元数据必报）');
+      }
+      // F3（审核 I）：裁决目录必须存在；index.json 自动取 <decisions>/../index.json，或显式 --match-index
+      if (!existsSync(args['match-decisions'])) {
+        fail2(`--match-decisions 目录不存在：${args['match-decisions']}`);
+      }
+      const autoIndex = join(args['match-decisions'], '..', 'index.json');
+      let matchIndexPath = null;
+      if (args['match-index'] != null) {
+        matchIndexPath = args['match-index'];
+        if (!existsSync(matchIndexPath)) fail2(`--match-index 文件不存在：${matchIndexPath}`);
+      } else if (existsSync(autoIndex)) {
+        matchIndexPath = autoIndex;
+      }
+      matchBinding = matchIndexPath != null ? 'fingerprint' : 'none';
+      matchJudge = { family: args['judge-family'], model: args['judge-model'], promptVersion: JUDGE_PROMPT_VERSION, ruleSet: PAIRING_RULESET };
+    }
     const corpusDir = args.corpus ?? 'pilot/p1a/corpus';
     const entriesA = loadJsonlFile(args.a);
     const entriesB = loadJsonlFile(args.b);
     assertSidePass(entriesA, 'A', args.a);
     assertSidePass(entriesB, 'B', args.b);
+    if (matchFlags.length > 0) {
+      judgeMap = applyMatchDecisions({
+        passA: entriesA, passB: entriesB, decisionsDir: args['match-decisions'],
+        matchIndex: matchBinding === 'fingerprint' ? (args['match-index'] ?? join(args['match-decisions'], '..', 'index.json')) : null,
+        judgeFamily: args['judge-family'], judgeModel: args['judge-model'],
+        scenarios: loadCorpus(corpusDir),
+      });
+    }
     const passAClaims = entriesA.filter((e) => e?.kind !== 'scenario-reject').length;
     const passBClaims = entriesB.filter((e) => e?.kind !== 'scenario-reject').length;
     // 单遍为空（一遍零 claim：全无效或全给拒标理由）不是「双盲并集」——产物却会标 model-dual-blinded；显式放行才产出
@@ -995,11 +1665,11 @@ async function main() {
       process.stderr.write(`build 拒绝产出：单遍为空（A ${passAClaims} 条 / B ${passBClaims} 条）——先检查对应遍的 validate 报告；确认要只用一遍时加 --allow-single-pass\n`);
       process.exit(1);
     }
-    const compared = comparePasses(entriesA, entriesB);
+    const compared = judgeMap ? comparePasses(entriesA, entriesB, { judge: judgeMap }) : comparePasses(entriesA, entriesB);
     const dedup = resolveDedup(args.a, args.b, args);
     const adj = adjudicate(compared, dedup);
     const scenarios = loadCorpus(corpusDir);
-    const goldset = buildGoldset({ scenarios, adjudicated: adj, annotators: parseAnnotators(args.annotators), generatedAt: new Date().toISOString(), allowSameFamily: args['allow-same-family'] === true, singlePass: args['allow-single-pass'] === true && (passAClaims === 0 || passBClaims === 0) });
+    const goldset = buildGoldset({ scenarios, adjudicated: adj, annotators: parseAnnotators(args.annotators), generatedAt: new Date().toISOString(), allowSameFamily: args['allow-same-family'] === true, singlePass: args['allow-single-pass'] === true && (passAClaims === 0 || passBClaims === 0), matchJudge, matchBinding });
     if (goldset.stats.gold === 0) {
       process.stderr.write('build 拒绝产出：gold 总数为 0（按文档格式标注的 claim 未盖章 scenarioId 或两遍标注全空）——先检查 validate 的 passX.valid.jsonl\n');
       process.exit(1);
@@ -1028,6 +1698,7 @@ async function main() {
       shouldRejectScenarios: goldset.stats.scenariosWithShouldReject,
       dedup: goldset.stats.dedup,
       dedupSource: goldset.stats.dedupSource,
+      ...(matchJudge ? { matchJudge, matchBinding, matchRequests: goldset.stats.matchRequests, judgeUnmatched: goldset.stats.judgeUnmatched, judgeContest: goldset.stats.judgeContest, judgeUnresolved: goldset.stats.judgeUnresolved, judgeOverridden: goldset.stats.judgeOverridden, judgeUnresolvedScenarios: goldset.stats.judgeUnresolvedScenarios, judgeOnConflictB: goldset.stats.judgeOnConflictB } : {}),
       contentDigest: goldset.contentDigest,
     }));
     return;

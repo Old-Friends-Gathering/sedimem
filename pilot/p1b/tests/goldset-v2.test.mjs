@@ -15,7 +15,9 @@ import {
   ANNOTATE_SYSTEM_PROMPT, ANNOTATION_OUTPUT_FORMAT,
   canonicalJson, corpusDigest, projectBlindRows,
   exportBlindPackages, validatePass, pairRelation, comparePasses, adjudicate, buildGoldset, loadGoldset, annotateReportMd,
+  matchNeeded, prepareMatch, applyMatchDecisions,
 } from '../tools/goldset-v2.mjs';
+import { buildJudgeRequest, requestFingerprint, PAIRING_RULESET, JUDGE_PROMPT_VERSION } from '../tools/pairing-v2.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const TOOL = join(REPO_ROOT, 'pilot', 'p1b', 'tools', 'goldset-v2.mjs');
@@ -599,6 +601,9 @@ test('B10-3c 同键但 speechAct / negated 不同（I2）→ conflict-speechact'
 test('B10-3d scope+subject+predicate 相同（都非空）而 value 不同 → conflict-value', () => {
   const a = vclaim({ scenarioId: 'SV', scope: 'repo:n', assertion: { subject: '结算服务', predicate: 'timeout', value: '30s' } });
   const b = vclaim({ scenarioId: 'SV', scope: 'repo:n', sourcePass: 'B', goldId: 'SV-B01', assertion: { subject: '结算服务', predicate: 'timeout', value: '60s' } });
+  // 复核钉住（B10b FIX 复核）：两条 claim 文本完全相同（vclaim 缺省正文），但 ssp 相同、value 都非空且不同
+  // → 真值矛盾优先于文本确认，必须仍是 conflict-value 而不是 confirmed-text
+  assert.deepEqual(pairRelation(a, b), { relation: 'conflict-value' });
   const cmp = comparePasses([a], [b]);
   const sc = cmp.scenarios.find((s) => s.scenarioId === 'SV');
   assert.equal(sc.conflictPairs.length, 1);
@@ -1452,4 +1457,904 @@ test('B10-8g（G 第四轮 R1）subsumed 去重至少要两项键字段相等：
   assert.deepEqual(sc.gold.map((g) => g.goldId).sort(), ['S901-A01', 'S901-A02'], '确认的一条 + 只填主体的不同命题；缺取值的改写与 B1 都不再收');
   assert.equal(sc.gold.find((g) => g.goldId === 'S901-A02').confirmedByBoth, false);
   assert.equal(sc.granularityDisagreements.length, 2, '两条 subsumed 都留档在粒度分歧里');
+});
+
+// ———————— B10-7 两遍语义配对（盲判）与文本确认 V2（B10b，issue #301 追加）——————
+
+// 语义配对夹具：S801 场景。A 遍五条——键确认 / 文本确认（V2）/ conflict / subsumed / 全 different（唯一需要盲判的）。
+function judgeFixtureClaims() {
+  const mk = (over) => vclaim({ scenarioId: 'S801', scope: 'repo:n', language: 'zh', ...over });
+  return {
+    aKey: mk({ goldId: 'S801-A01', claim: '网关的端口是 8080', evidence: [{ eventId: 'S801-m001', quote: '8080' }], assertion: { subject: '网关', predicate: 'port', value: '8080', about: null } }),
+    aText: mk({ goldId: 'S801-A02', claim: '运营那边有早高峰活动', evidence: [{ eventId: 'S801-m002', quote: '早高峰活动' }], assertion: { subject: '运营', predicate: 'activity', value: '早高峰活动', about: null } }),
+    aConflict: mk({ goldId: 'S801-A03', claim: '网关重试上限是 3 次', evidence: [{ eventId: 'S801-m003', quote: '重试上限' }], assertion: { subject: '网关', predicate: 'retry_limit', value: '3 次', about: null } }),
+    aSubsumed: mk({ goldId: 'S801-A04', claim: '网关的域名是 gw.example.com', evidence: [{ eventId: 'S801-m004', quote: 'gw.example.com' }], assertion: { subject: '网关', predicate: 'domain', value: 'gw.example.com', about: null } }),
+    aJudge: mk({ goldId: 'S801-A05', claim: '网关使用 http/2', evidence: [{ eventId: 'S801-m005', quote: 'http/2' }], assertion: { subject: '网关', predicate: 'protocol', value: 'http/2', about: null } }),
+    bKey: mk({ sourcePass: 'B', goldId: 'S801-B01', claim: '网关端口为 8080', evidence: [{ eventId: 'S801-m001', quote: '8080' }], assertion: { subject: '网关', predicate: 'port', value: '8080', about: null } }),
+    bText: mk({ sourcePass: 'B', goldId: 'S801-B02', claim: '运营那边有早高峰活动', evidence: [{ eventId: 'S801-m002', quote: '早高峰活动' }], assertion: { subject: '运营', predicate: 'cause', value: '有早高峰活动', about: null } }),
+    bConflict: mk({ sourcePass: 'B', goldId: 'S801-B03', claim: '网关重试上限是 3 次', evidence: [{ eventId: 'S801-m003', quote: '重试上限' }], assertion: { subject: '网关', predicate: 'retry_limit', value: '3 次', speechAct: 'decide', about: null } }),
+    bSubsumed: mk({ sourcePass: 'B', goldId: 'S801-B04', claim: '网关的域名是 gw.example.com', evidence: [{ eventId: 'S801-m004', quote: 'gw.example.com' }], assertion: { subject: '网关', predicate: 'domain', value: null, about: null } }),
+    bJudge: mk({ sourcePass: 'B', goldId: 'S801-B05', claim: '网关跑在 http/2 上', evidence: [{ eventId: 'S801-m005', quote: 'http/2' }], assertion: { subject: '网关', predicate: 'proto', value: 'http2', about: null } }),
+  };
+}
+
+function judgeFixturePasses() {
+  const f = judgeFixtureClaims();
+  return { f, passA: [f.aKey, f.aText, f.aConflict, f.aSubsumed, f.aJudge], passB: [f.bKey, f.bText, f.bConflict, f.bSubsumed, f.bJudge] };
+}
+
+function judgeCorpusScenario() {
+  return {
+    scenarioId: 'S801', family: 'fam-judge', language: 'zh', split: 'dev',
+    source: { kind: 'dsh-transcript', sourceEpoch: 1, scope: 'repo:n' },
+    events: [
+      { eventId: 'S801-m001', role: 'user', ts: '2026-12-02T09:00:00Z', text: '网关的端口是 8080，重试上限 3 次。' },
+      { eventId: 'S801-m002', role: 'user', ts: '2026-12-02T09:01:00Z', text: '运营那边有早高峰活动。' },
+      { eventId: 'S801-m005', role: 'assistant', ts: '2026-12-02T09:02:00Z', text: '网关已经跑在 http/2 上了。' },
+    ],
+    gold: [], shouldReject: null, adversarial: null,
+  };
+}
+
+test('B10-7h（文本确认 V2）文本相同键不同（试标 S001 的 activity/cause）→ confirmed-text，键字段分歧照记 fieldDisagreements', () => {
+  const a = vclaim({ scenarioId: 'S801', scope: 'repo:n', goldId: 'S801-A02', claim: '运营那边有早高峰活动', evidence: [], assertion: { subject: '运营', predicate: 'activity', value: '早高峰活动', about: null } });
+  const b = vclaim({ scenarioId: 'S801', scope: 'repo:n', sourcePass: 'B', goldId: 'S801-B02', claim: '运营那边有早高峰活动', evidence: [], assertion: { subject: '运营', predicate: 'cause', value: '有早高峰活动', about: null } });
+  assert.deepEqual(pairRelation(a, b), { relation: 'confirmed', basis: 'text' }, '两侧判定键都齐全且不同也按文本确认（06 §2.1 V2）');
+  const cmp = comparePasses([a], [b]);
+  const sc = cmp.scenarios[0];
+  assert.equal(sc.confirmedPairs.length, 1);
+  assert.equal(sc.confirmedPairs[0].basis, 'text');
+  const adj = adjudicate(cmp);
+  const gold = adj.scenarios[0].gold;
+  assert.equal(gold.length, 1);
+  assert.equal(gold[0].basis, 'text');
+  assert.equal(gold[0].confirmedByBoth, true);
+  assert.equal(gold[0].assertion.predicate, 'activity', '取 A 遍的值');
+  assert.ok(gold[0].fieldDisagreements.some((d) => d.field === 'assertion.predicate' && d.a === 'activity' && d.b === 'cause'));
+  assert.ok(gold[0].fieldDisagreements.some((d) => d.field === 'assertion.value' && d.a === '早高峰活动' && d.b === '有早高峰活动'));
+});
+
+test('B10-7i（文本确认 V2）subject 双侧非空且不同（同名跨项目而文本没带限定语）→ 不按文本确认，维持 different', () => {
+  const a = vclaim({ scenarioId: 'SN', scope: 'repo:n', goldId: 'SN-A01', claim: 'ImagePicker 压缩阈值是 5MB', evidence: [], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: null } });
+  const b = vclaim({ scenarioId: 'SN', scope: 'repo:n', sourcePass: 'B', goldId: 'SN-B01', claim: 'ImagePicker 压缩阈值是 5MB', evidence: [], assertion: { subject: 'demo-b ImagePicker', predicate: 'compression_threshold', value: '5MB', about: null } });
+  assert.deepEqual(pairRelation(a, b), { relation: 'different' });
+  const cmp = comparePasses([a], [b]);
+  assert.deepEqual(cmp.scenarios[0].confirmedPairs, []);
+  assert.deepEqual(cmp.scenarios[0].singleSidedA, ['SN-A01']);
+  assert.deepEqual(cmp.scenarios[0].singleSidedB, ['SN-B01']);
+  const adj = adjudicate(cmp);
+  assert.equal(adj.scenarios[0].gold.length, 2, '主体不同的两条各按单侧保留');
+  assert.equal(adj.stats.textContest, undefined);
+});
+
+test('B10-7j（文本确认 V2）同短文本靠键区分的两对（A02~B01、A01~B02 式）配对不串位', () => {
+  const mk = (subject, goldId, pass) => vclaim({
+    scenarioId: 'SX', scope: 'repo:x', ...(pass === 'B' ? { sourcePass: 'B' } : {}), goldId,
+    claim: '端口是 8080', evidence: [],
+    assertion: { subject, predicate: 'port', value: '8080', about: null },
+  });
+  const a01 = mk('网关-a', 'SX-A01', 'A');
+  const a02 = mk('网关-b', 'SX-A02', 'A');
+  const b01 = mk('网关-b', 'SX-B01', 'B');
+  const b02 = mk('网关-a', 'SX-B02', 'B');
+  assert.deepEqual(pairRelation(a01, b01), { relation: 'different' }, '主体不同不按文本确认');
+  assert.deepEqual(pairRelation(a02, b02), { relation: 'different' });
+  const cmp = comparePasses([a01, a02], [b01, b02]);
+  const sc = cmp.scenarios[0];
+  assert.equal(sc.confirmedPairs.length, 2);
+  const byA = new Map(sc.confirmedPairs.map((p) => [p.aGoldId, p]));
+  assert.equal(byA.get('SX-A01').bGoldId, 'SX-B02', '键配对不串位');
+  assert.equal(byA.get('SX-A02').bGoldId, 'SX-B01');
+  for (const p of sc.confirmedPairs) assert.equal(p.basis, 'key');
+  assert.deepEqual(sc.singleSidedA, []);
+  assert.deepEqual(sc.singleSidedB, []);
+  const adj = adjudicate(cmp);
+  assert.equal(adj.stats.gold, 2);
+  assert.equal(adj.stats.confirmedByBoth.total, 2);
+});
+
+test('B10-7k（文本确认 V2）两条同文本 claim 竞争同一伙伴只确认一条，败者落单标注 textContest 且不重复收进 gold', () => {
+  const a1 = vclaim({ scenarioId: 'SK', scope: 'repo:k', goldId: 'SK-A01', claim: '端口是 8080', evidence: [], assertion: { subject: null, about: null, predicate: 'port', value: '8080' } });
+  const a2 = vclaim({ scenarioId: 'SK', scope: 'repo:k', goldId: 'SK-A02', claim: '端口是 8080', evidence: [], assertion: { subject: '网关', about: null, predicate: 'port', value: '8080' } });
+  const b1 = vclaim({ scenarioId: 'SK', scope: 'repo:k', sourcePass: 'B', goldId: 'SK-B01', claim: '端口是 8080', evidence: [], assertion: { subject: '网关', about: null, predicate: 'port', value: '8080' } });
+  const cmp = comparePasses([a1, a2], [b1]);
+  const sc = cmp.scenarios[0];
+  assert.equal(sc.confirmedPairs.length, 1);
+  assert.equal(sc.confirmedPairs[0].basis, 'key', 'fate 优先级 key > text：键伙伴取胜');
+  assert.equal(sc.confirmedPairs[0].aGoldId, 'SK-A02');
+  assert.deepEqual(sc.singleSidedA, ['SK-A01'], 'text 败者落单');
+  const adj = adjudicate(cmp);
+  const scAdj = adj.scenarios[0];
+  assert.equal(scAdj.gold.length, 1, '败者与已确认命题同文，不重复收进 gold');
+  assert.equal(scAdj.gold[0].goldId, 'SK-A02');
+  assert.equal(scAdj.unresolved.length, 0);
+  assert.deepEqual(scAdj.textContest, [{ side: 'A', goldId: 'SK-A01', claim: '端口是 8080', kind: 'cross-basis', repGoldId: 'SK-A02' }], '败者与已确认命题互为 confirmed：kind=cross-basis、repGoldId 指向代表');
+  assert.equal(adj.stats.textContest, 1, '统计单列');
+  assert.equal(adj.stats.singleSided.total, 0);
+});
+
+test('B10-7a 机判先行：键确认 / 文本确认 / conflict / subsumed 的 A 条目不进请求包；全是 different 的才进；B 遍零 claim 的场景不进', () => {
+  const { passA, passB } = judgeFixturePasses();
+  const needed = matchNeeded(passA, passB);
+  assert.deepEqual(needed, [{ scenarioId: 'S801', goldIds: ['S801-A05'] }], '只有与对面全部 different 的 A05 需要盲判');
+  const solo = vclaim({ scenarioId: 'S802', scope: 'repo:n', goldId: 'S802-A01', claim: '网关使用 http/2', evidence: [], assertion: { subject: '网关', predicate: 'protocol', value: 'http/2', about: null } });
+  assert.deepEqual(matchNeeded([solo], []), [], 'B 遍没有 claim：无可配对对象');
+  const root = scratch('b10-7a');
+  const res = prepareMatch({ passA, passB, scenarios: [judgeCorpusScenario()], outDir: root });
+  assert.equal(res.requests, 1);
+  const req = JSON.parse(readFileSync(join(root, 'match-requests', 'S801.json'), 'utf8'));
+  assert.deepEqual(req.candidates.map((c) => c.candId), ['S801-A05']);
+  assert.ok(!existsSync(join(root, 'match-requests', 'S802.json')));
+});
+
+test('B10-7b 请求包字段与排序和 buildJudgeRequest 逐字节相同（不自己拼）；两次 prepare 字节相同；index.json 计数正确', () => {
+  const { passA, passB, f } = judgeFixturePasses();
+  const scenario = judgeCorpusScenario();
+  const expected = buildJudgeRequest(
+    scenario,
+    [{ ...structuredClone(f.aJudge), candidateId: 'S801-A05' }],
+    [f.bKey, f.bText, f.bConflict, f.bSubsumed, f.bJudge],
+  );
+  const root = scratch('b10-7b');
+  prepareMatch({ passA, passB, scenarios: [scenario], outDir: root });
+  const raw = readFileSync(join(root, 'match-requests', 'S801.json'), 'utf8');
+  assert.equal(raw, `${JSON.stringify(expected, null, 2)}\n`, '请求包与 buildJudgeRequest 的产物逐字节相同');
+  const parsed = JSON.parse(raw);
+  assert.deepEqual(Object.keys(parsed).sort(), ['candidates', 'events', 'gold', 'language', 'requestId', 'scenarioId'], '请求包顶层字段与 pairing-v2 一致，无任何提示字段');
+  assert.deepEqual(parsed.gold.map((g) => g.goldId), ['S801-B01', 'S801-B02', 'S801-B03', 'S801-B04', 'S801-B05'], 'gold 侧 = 该场景全部 B 条目（按 goldId 排序）');
+  assert.deepEqual(parsed.candidates.map((c) => c.candId), ['S801-A05'], '候选侧 = 待配的 A 条目');
+  for (const g of parsed.gold) {
+    assert.deepEqual(Object.keys(g).sort(), ['assertion', 'claim', 'evidence', 'goldId', 'role', 'scope', 'status', 'type']);
+  }
+  for (const c of parsed.candidates) {
+    assert.deepEqual(Object.keys(c).sort(), ['assertion', 'candId', 'claim', 'evidence', 'role', 'scope', 'status', 'type']);
+  }
+  const root2 = scratch('b10-7b-2');
+  prepareMatch({ passA, passB, scenarios: [scenario], outDir: root2 });
+  assert.equal(readFileSync(join(root2, 'match-requests', 'S801.json'), 'utf8'), raw, '两次 prepare 字节相同');
+  assert.equal(readFileSync(join(root2, 'index.json'), 'utf8'), readFileSync(join(root, 'index.json'), 'utf8'));
+  const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8'));
+  assert.equal(index.requests, 1);
+  assert.equal(index.entriesA, 5);
+  assert.equal(index.entriesB, 5);
+  assert.equal(index.matchNeededA, 1);
+  // FIX-3：字节计数按写盘字符串（pretty JSON）算，与落盘文件大小一致
+  const prettyBytes = Buffer.byteLength(`${JSON.stringify(expected, null, 2)}\n`, 'utf8');
+  assert.equal(index.totalRequestBytes, prettyBytes);
+  assert.equal(index.totalRequestBytes, Buffer.byteLength(raw, 'utf8'));
+  assert.equal(index.corpusDigest, corpusDigest([scenario]));
+  assert.equal(index.judgePromptVersion, JUDGE_PROMPT_VERSION);
+  assert.equal(index.pairing, PAIRING_RULESET);
+  assert.deepEqual(index.files, [{ scenarioId: 'S801', file: 'S801.json', candidates: 1, gold: 5, bytes: prettyBytes, fingerprint: requestFingerprint(expected) }], 'files[] 记请求包指纹（F3：裁决与请求包绑定）');
+});
+
+test('B10-7c judge same → confirmed（basis=judge，取 A 遍值并记 fieldDisagreements）；part / superset → subsumed 方向正确；different / 缺文件 / 坏 JSON → 两侧 singleSided + judgeUnresolved', () => {
+  const sid = 'SJ';
+  const a = vclaim({ scenarioId: sid, scope: 'repo:j', goldId: 'SJ-A01', claim: '网关的发布窗口是周五', evidence: [{ eventId: 'SJ-m001', quote: '周五' }], assertion: { subject: '网关', predicate: 'window', value: '周五', about: null } });
+  const b = vclaim({ scenarioId: sid, scope: 'repo:j', sourcePass: 'B', goldId: 'SJ-B01', claim: '网关的发布窗口是星期五', type: 'decision', status: 'conditional', evidence: [{ eventId: 'SJ-m001', quote: '星期五' }], assertion: { subject: '网关', predicate: 'release_window', value: '星期五', about: null } });
+  // same
+  const cmp = comparePasses([a], [b], { judge: { [sid]: { pairs: [{ aGoldId: 'SJ-A01', bGoldId: 'SJ-B01', relation: 'same' }], unresolved: [], overridden: [], badDecision: false } } });
+  const sc = cmp.scenarios[0];
+  assert.equal(sc.confirmedPairs.length, 1);
+  assert.equal(sc.confirmedPairs[0].basis, 'judge');
+  assert.deepEqual(sc.singleSidedA, []);
+  assert.deepEqual(sc.singleSidedB, []);
+  assert.deepEqual(cmp.stats.judge, { matchRequests: 1, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  const adj = adjudicate(cmp);
+  const gold = adj.scenarios[0].gold;
+  assert.equal(gold.length, 1);
+  assert.equal(gold[0].confirmedByBoth, true);
+  assert.equal(gold[0].basis, 'judge');
+  assert.equal(gold[0].claim, '网关的发布窗口是周五');
+  assert.equal(gold[0].status, 'active', '取 A 遍的值');
+  assert.ok(gold[0].fieldDisagreements.some((d) => d.field === 'status' && d.a === 'active' && d.b === 'conditional'));
+  assert.deepEqual(adj.stats.confirmedByBoth, { total: 1, byBasis: { key: 0, text: 0, judge: 1 } });
+  assert.equal(adj.stats.judgeUnresolved, 0);
+  // part：A 是 B 的一部分 → A 原子侧、B 复合侧
+  const aPart = vclaim({ scenarioId: sid, scope: 'repo:j', goldId: 'SJ-A02', claim: '服务部署在 cn', evidence: [], assertion: { subject: '服务', predicate: 'region', value: 'cn', about: null } });
+  const bFull = vclaim({ scenarioId: sid, scope: 'repo:j', sourcePass: 'B', goldId: 'SJ-B02', claim: '服务的主备实例都部署在 cn', evidence: [], assertion: { subject: '服务', predicate: 'deployment', value: 'cn 主备', about: null } });
+  const cmpPart = comparePasses([aPart], [bFull], { judge: { [sid]: { pairs: [{ aGoldId: 'SJ-A02', bGoldId: 'SJ-B02', relation: 'part' }], unresolved: [], overridden: [], badDecision: false } } });
+  assert.deepEqual(cmpPart.scenarios[0].confirmedPairs, []);
+  assert.equal(cmpPart.scenarios[0].subsumedPairs.length, 1);
+  assert.equal(cmpPart.scenarios[0].subsumedPairs[0].atomicA, true, 'part：A 原子侧');
+  assert.equal(cmpPart.scenarios[0].subsumedPairs[0].atomicB, false, 'part：B 复合侧');
+  const adjPart = adjudicate(cmpPart);
+  assert.deepEqual(adjPart.scenarios[0].gold.map((g) => g.goldId), ['SJ-A02'], '原子一侧保留');
+  assert.equal(adjPart.stats.granularityDisagreements, 1);
+  assert.equal(adjPart.stats.judgeUnresolved, 0);
+  // superset：A 包含 B → A 复合侧、B 原子侧
+  const aSuper = vclaim({ scenarioId: sid, scope: 'repo:j', goldId: 'SJ-A03', claim: '服务的主备实例都部署在 cn 且下周扩容', evidence: [], assertion: { subject: '服务', predicate: 'deployment', value: 'cn 主备扩容', about: null } });
+  const bPart = vclaim({ scenarioId: sid, scope: 'repo:j', sourcePass: 'B', goldId: 'SJ-B03', claim: '服务部署在 cn', evidence: [], assertion: { subject: '服务', predicate: 'region', value: 'cn', about: null } });
+  const cmpSuper = comparePasses([aSuper], [bPart], { judge: { [sid]: { pairs: [{ aGoldId: 'SJ-A03', bGoldId: 'SJ-B03', relation: 'superset' }], unresolved: [], overridden: [], badDecision: false } } });
+  assert.equal(cmpSuper.scenarios[0].subsumedPairs.length, 1);
+  assert.equal(cmpSuper.scenarios[0].subsumedPairs[0].atomicA, false, 'superset：A 复合侧');
+  assert.equal(cmpSuper.scenarios[0].subsumedPairs[0].atomicB, true, 'superset：B 原子侧');
+  const adjSuper = adjudicate(cmpSuper);
+  assert.deepEqual(adjSuper.scenarios[0].gold.map((g) => g.goldId), ['SJ-B03'], '原子一侧（B）保留');
+  // different：两侧各记 singleSided；judge 明确判没配上 → judgeUnmatched（不与「没有有效裁决」混淆）
+  const cmpDiff = comparePasses([a], [b], { judge: { [sid]: { pairs: [{ aGoldId: 'SJ-A01', bGoldId: 'SJ-B01', relation: 'different' }], unresolved: [], overridden: [], badDecision: false } } });
+  assert.deepEqual(cmpDiff.scenarios[0].confirmedPairs, []);
+  assert.deepEqual(cmpDiff.scenarios[0].singleSidedA, ['SJ-A01']);
+  assert.deepEqual(cmpDiff.scenarios[0].singleSidedB, ['SJ-B01']);
+  assert.deepEqual(cmpDiff.stats.judge, { matchRequests: 1, judgeUnmatched: 1, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  const adjDiff = adjudicate(cmpDiff);
+  assert.equal(adjDiff.stats.gold, 2);
+  assert.equal(adjDiff.stats.judgeUnmatched, 1);
+  assert.equal(adjDiff.stats.judgeUnresolved, 0);
+  // 缺文件 / 坏 JSON：整场景保持单侧，计 judgeUnresolvedScenarios
+  const root = scratch('b10-7c-dec');
+  mkdirSync(root, { recursive: true });
+  const applied = applyMatchDecisions({ passA: [a], passB: [b], decisionsDir: root });
+  assert.deepEqual(applied[sid], { pairs: [], unresolved: [{ aGoldId: 'SJ-A01', goldId: null, reason: 'bad-decision' }], overridden: [], affirmedSame: [], extras: [], badDecision: true });
+  const cmpMiss = comparePasses([a], [b], { judge: applied });
+  assert.deepEqual(cmpMiss.scenarios[0].singleSidedA, ['SJ-A01']);
+  assert.deepEqual(cmpMiss.scenarios[0].singleSidedB, ['SJ-B01']);
+  assert.deepEqual(cmpMiss.stats.judge, { matchRequests: 1, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 1, judgeOverridden: 0, judgeUnresolvedScenarios: 1, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  writeFileSync(join(root, `${sid}.json`), '{not json');
+  const applied2 = applyMatchDecisions({ passA: [a], passB: [b], decisionsDir: root });
+  assert.equal(applied2[sid].badDecision, true);
+  assert.deepEqual(applied2[sid].pairs, []);
+});
+
+function tieFixture() {
+  const sid = 'ST';
+  const bGold = vclaim({ scenarioId: sid, scope: 'repo:t', sourcePass: 'B', goldId: 'ST-B01', claim: '网关的维护窗口是周末凌晨', evidence: [{ eventId: 'ST-m001', quote: '周末凌晨' }, { eventId: 'ST-m002', quote: '维护' }], assertion: { subject: '网关', predicate: 'window', value: '周末凌晨', about: null } });
+  const aLose = vclaim({ scenarioId: sid, scope: 'repo:t', goldId: 'ST-A01', claim: '网关维护窗口在周末', evidence: [{ eventId: 'ST-m001', quote: '周末' }], assertion: { subject: '网关', predicate: 'maintenance', value: '周末凌晨', about: null } });
+  const aWin = vclaim({ scenarioId: sid, scope: 'repo:t', goldId: 'ST-A02', claim: '网关的维护窗口是周末凌晨两点起', evidence: [{ eventId: 'ST-m001', quote: '周末凌晨' }, { eventId: 'ST-m002', quote: '维护' }], assertion: { subject: '网关', predicate: 'maint_window', value: '周末凌晨', about: null } });
+  return { sid, bGold, aLose, aWin };
+}
+
+test('B10-7d 一条 B 被多条 A 判 same：pairing-v2 的 tie-break 胜者确认、败者按未配落账（gold 侧语义见 B10-7l）', () => {
+  const { sid, bGold, aLose, aWin } = tieFixture();
+  const dec = { scenarioId: sid, pairs: [{ candId: 'ST-A01', goldId: 'ST-B01', relation: 'same' }, { candId: 'ST-A02', goldId: 'ST-B01', relation: 'same' }], extras: [] };
+  const root = scratch('b10-7d');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify(dec, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: [aLose, aWin], passB: [bGold], decisionsDir: root });
+  assert.deepEqual(applied[sid].pairs, [{ aGoldId: 'ST-A02', bGoldId: 'ST-B01', relation: 'same' }], '证据覆盖更优者胜（pairing-v2 H4）');
+  assert.deepEqual(applied[sid].unresolved, [{ aGoldId: 'ST-A01', goldId: 'ST-B01', reason: 'tie-lost' }]);
+  assert.deepEqual(applied[sid].affirmedSame, [{ aGoldId: 'ST-A01', bGoldId: 'ST-B01' }, { aGoldId: 'ST-A02', bGoldId: 'ST-B01' }], 'affirmedSame 含被竞争淘汰的 same 对（裁决原文）');
+  const cmp = comparePasses([aLose, aWin], [bGold], { judge: applied });
+  const sc = cmp.scenarios[0];
+  assert.equal(sc.confirmedPairs.length, 1);
+  assert.equal(sc.confirmedPairs[0].basis, 'judge');
+  assert.equal(sc.confirmedPairs[0].aGoldId, 'ST-A02');
+  assert.deepEqual(sc.singleSidedA, ['ST-A01']);
+});
+
+test('B10-7l（FIX-1）judge 判 same 但竞争落单的 A 条目不进 gold：视为同一命题的重复，记 judgeContest', () => {
+  const { sid, bGold, aLose, aWin } = tieFixture();
+  const dec = { scenarioId: sid, pairs: [{ candId: 'ST-A01', goldId: 'ST-B01', relation: 'same' }, { candId: 'ST-A02', goldId: 'ST-B01', relation: 'same' }], extras: [] };
+  const root = scratch('b10-7l');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify(dec, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: [aLose, aWin], passB: [bGold], decisionsDir: root });
+  const cmp = comparePasses([aLose, aWin], [bGold], { judge: applied });
+  assert.deepEqual(cmp.scenarios[0].judgeContestA, [{ aIdx: 0, aGoldId: 'ST-A01', bGoldId: 'ST-B01' }]);
+  assert.deepEqual(cmp.stats.judge, { matchRequests: 1, judgeUnmatched: 0, judgeContest: 1, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  const adj = adjudicate(cmp);
+  const scAdj = adj.scenarios[0];
+  assert.deepEqual(scAdj.gold.map((g) => g.goldId), ['ST-A02'], '败者不进 gold：该命题只以胜者（confirmed）一份存在');
+  assert.deepEqual(scAdj.judgeContest, [{ goldId: 'ST-A01', claim: '网关维护窗口在周末', bGoldId: 'ST-B01' }]);
+  assert.equal(adj.stats.judgeContest, 1);
+  assert.equal(adj.stats.judgeUnresolved, 0);
+  assert.equal(adj.stats.judgeUnmatched, 0);
+  assert.equal(adj.stats.singleSided.total, 0);
+  const gs = buildGoldset({ scenarios: miniCorpus(), adjudicated: adj, annotators: annotators(), generatedAt: '2026-12-10T00:00:00Z' });
+  assert.equal(gs.stats.judgeContest, 1);
+  const file = join(root, 'goldset-v2.json');
+  writeFileSync(file, JSON.stringify(gs));
+  const loaded = loadGoldset(file);
+  assert.deepEqual(loaded.goldOf(sid).map((g) => g.goldId), ['ST-A02'], '产物可读回且败者不在其中');
+});
+
+test('B10-7m（FIX-1）两条 A 与同一条 B 全平局：gold 里该命题只有一份（B 侧），两条 A 都记 judgeContest', () => {
+  const sid = 'SU';
+  const bGold = vclaim({ scenarioId: sid, scope: 'repo:u', sourcePass: 'B', goldId: 'SU-B01', claim: '网关的备份窗口是周日 02:00', evidence: [{ eventId: 'SU-m001', quote: '周日' }, { eventId: 'SU-m002', quote: '02:00' }], assertion: { subject: '网关', predicate: 'backup_window', value: '周日 02:00', about: null } });
+  const a1 = vclaim({ scenarioId: sid, scope: 'repo:u', goldId: 'SU-A01', claim: '网关备份安排在周日凌晨', evidence: [{ eventId: 'SU-m001', quote: '周日' }, { eventId: 'SU-m002', quote: '02:00' }], assertion: { subject: '网关', predicate: 'backup_time', value: '周日', about: null } });
+  const a2 = vclaim({ scenarioId: sid, scope: 'repo:u', goldId: 'SU-A02', claim: '网关的备份时段为周日凌晨两点', evidence: [{ eventId: 'SU-m001', quote: '周日' }, { eventId: 'SU-m002', quote: '02:00' }], assertion: { subject: '网关', predicate: 'backup_slot', value: '周日 02:00', about: null } });
+  const dec = { scenarioId: sid, pairs: [{ candId: 'SU-A01', goldId: 'SU-B01', relation: 'same' }, { candId: 'SU-A02', goldId: 'SU-B01', relation: 'same' }], extras: [] };
+  const root = scratch('b10-7m');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify(dec, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: [a1, a2], passB: [bGold], decisionsDir: root });
+  assert.deepEqual(applied[sid].pairs, [], '末位平局：全部落 unresolved（pairing-v2 H4）');
+  assert.deepEqual(applied[sid].unresolved.map((u) => u.reason), ['tie-unresolved', 'tie-unresolved']);
+  const cmp = comparePasses([a1, a2], [bGold], { judge: applied });
+  assert.deepEqual(cmp.stats.judge, { matchRequests: 1, judgeUnmatched: 0, judgeContest: 2, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  const adj = adjudicate(cmp);
+  const scAdj = adj.scenarios[0];
+  assert.deepEqual(scAdj.gold.map((g) => g.goldId), ['SU-B01'], '对面的 B 没被任何人确认 → 照常单侧进 gold，该命题恰好一份');
+  assert.deepEqual(scAdj.judgeContest.map((c) => c.goldId), ['SU-A01', 'SU-A02']);
+  assert.equal(adj.stats.judgeContest, 2);
+  assert.equal(adj.stats.singleSided.total, 1);
+  const gs = buildGoldset({ scenarios: miniCorpus(), adjudicated: adj, annotators: annotators(), generatedAt: '2026-12-10T00:00:00Z' });
+  const file = join(root, 'goldset-v2.json');
+  writeFileSync(file, JSON.stringify(gs));
+  assert.doesNotThrow(() => loadGoldset(file), 'judgeContest 条目不在 gold，不变量成立');
+});
+
+test('B10-7n（FIX-2）judge 用 extras 明确判没配上 → judgeUnmatched=1、judgeUnresolved=0，两侧照常 singleSided', () => {
+  const sid = 'SV';
+  const a = vclaim({ scenarioId: sid, scope: 'repo:v', goldId: 'SV-A01', claim: '网关支持 ipv6', evidence: [], assertion: { subject: '网关', predicate: 'protocol', value: 'ipv6', about: null } });
+  const b = vclaim({ scenarioId: sid, scope: 'repo:v', sourcePass: 'B', goldId: 'SV-B01', claim: '网关仅限 ipv4', evidence: [], assertion: { subject: '网关', predicate: 'family', value: 'ipv4', about: null } });
+  const dec = { scenarioId: sid, pairs: [], extras: [{ candId: 'SV-A01', label: 'extra-supported' }] };
+  const root = scratch('b10-7n');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify(dec, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: [a], passB: [b], decisionsDir: root });
+  assert.deepEqual(applied[sid].unresolved, [{ aGoldId: 'SV-A01', goldId: null, reason: 'judge-unmatched' }]);
+  assert.deepEqual(applied[sid].affirmedSame, []);
+  const cmp = comparePasses([a], [b], { judge: applied });
+  assert.deepEqual(cmp.stats.judge, { matchRequests: 1, judgeUnmatched: 1, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 1, 'extra-trivial': 0, wrong: 0 } }, 'extras 标签分布同步计数');
+  assert.deepEqual(cmp.scenarios[0].singleSidedA, ['SV-A01']);
+  assert.deepEqual(cmp.scenarios[0].singleSidedB, ['SV-B01']);
+  const adj = adjudicate(cmp);
+  assert.equal(adj.scenarios[0].gold.length, 2, '明确判没配上 = 正常结局，两侧各保留');
+  assert.equal(adj.stats.judgeUnmatched, 1);
+  assert.equal(adj.stats.judgeUnresolved, 0);
+  assert.equal(adj.scenarios[0].judgeContest, undefined);
+});
+
+test('B10-7o（FIX-2）分桶恒等式是闸：不在待配名单里的 A 条目被映射记成 judge-unmatched → 抛错，不静默落账', () => {
+  const sid = 'SW';
+  const a = vclaim({ scenarioId: sid, scope: 'repo:w', goldId: 'SW-A01', claim: '网关支持 ipv6', evidence: [], assertion: { subject: '网关', predicate: 'protocol', value: 'ipv6', about: null } });
+  const b = vclaim({ scenarioId: sid, scope: 'repo:w', sourcePass: 'B', goldId: 'SW-B01', claim: '网关支持 ipv6', evidence: [], assertion: { subject: '网关', predicate: 'protocol', value: 'ipv6', about: null } });
+  // 判定键确认 → A01 不需要盲判（待配名单为空）；伪造的 judge 映射却把它记成 judge-unmatched
+  const judge = { [sid]: { pairs: [], unresolved: [{ aGoldId: 'SW-A01', goldId: null, reason: 'judge-unmatched' }], overridden: [], affirmedSame: [], badDecision: false } };
+  assert.throws(() => comparePasses([a], [b], { judge }), /分桶恒等式被破坏/);
+});
+
+test('B10-7p 同族两遍（--allow-same-family）时报告不得写「两个不同模型族」：如实写同族与同源偏差；judge 与某遍同模型也写明', () => {
+  const stats = {
+    scenarioCount: 30, corpusScenarioCount: 218, gold: 12,
+    confirmedByBoth: { total: 5, byBasis: { key: 3, text: 1, judge: 1 } },
+    singleSided: { total: 7, A: 4, B: 3 },
+    unresolved: 2, granularityDisagreements: 1, dedup: 3, dedupSource: 'reports',
+    goldPerScenario: { 0: 20, 1: 10 }, scenariosWithShouldReject: 2, scenariosWithoutAnnotations: 0,
+    matchRequests: 1, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0,
+  };
+  const base = {
+    goldsetVersion: 'goldset-v2', annotationMode: 'model-dual-blinded', policy: 'union-policy@v2',
+    promptVersion: 'gold-annotate-prompt@v1', generatedAt: '2026-12-11T00:00:00Z', corpus: { digest: 'abcd1234', scenarioCount: 218 },
+    matchJudge: { family: 'glm', model: 'glm-5.4', promptVersion: 'pair-judge-prompt@v1', ruleSet: 'judgement-key+blind-judge@v2' },
+  };
+  const same = annotateReportMd(stats, {
+    ...base,
+    annotators: [{ pass: 'A', family: 'glm', model: 'glm-5.3-flash' }, { pass: 'B', family: 'glm', model: 'glm-5.4' }],
+  });
+  assert.ok(!same.includes('两个不同模型族'), '同族两遍不得声称「两个不同模型族」');
+  assert.ok(same.includes('「不同模型族」要求未满足'));
+  assert.ok(same.includes('glm-5.3-flash') && same.includes('glm-5.4'), '两遍的实际模型要写进声明');
+  assert.ok(same.includes('同源偏差未排除'));
+  assert.ok(same.includes('同一模型'), 'judge 与 B 遍是同一个模型要写明');
+  const diff = annotateReportMd(stats, {
+    ...base,
+    annotators: [{ pass: 'A', family: 'glm', model: 'glm-5.3-flash' }, { pass: 'B', family: 'claude', model: 'x-1' }],
+  });
+  assert.ok(diff.includes('两个不同模型族'));
+  assert.ok(diff.includes('两侧 subject 兼容'), '文本确认 V2 的口径：文本相同且语气一致、主体兼容');
+  assert.ok(!diff.includes('判定键不全而归一化命题文本相同'), '旧口径（要求键不全）不得残留');
+});
+
+// ———————— 审核 I 必修（F1–F6）——————
+
+test('B10-7q（F1）跨 basis 竞争败者不进 gold：A1 键确认 B1、A2 与 B1 同文且键不全 → A2 记 cross-basis、repGoldId 指向代表', () => {
+  const sid = 'TQ';
+  const a1 = vclaim({ scenarioId: sid, scope: 'repo:q', goldId: 'TQ-A01', claim: '网关的端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'port', value: '8080', about: null } });
+  const a2 = vclaim({ scenarioId: sid, scope: 'repo:q', goldId: 'TQ-A02', claim: '网关端口为 8080', evidence: [], assertion: { subject: '网关', predicate: null, value: null, about: null } });
+  const b1 = vclaim({ scenarioId: sid, scope: 'repo:q', sourcePass: 'B', goldId: 'TQ-B01', claim: '网关端口为 8080', evidence: [], assertion: { subject: '网关', predicate: 'port', value: '8080', about: null } });
+  const cmp = comparePasses([a1, a2], [b1]);
+  assert.deepEqual(cmp.scenarios[0].confirmedPairs.map((p) => `${p.aGoldId}~${p.bGoldId}:${p.basis}`), ['TQ-A01~TQ-B01:key']);
+  assert.deepEqual(cmp.scenarios[0].singleSidedA, ['TQ-A02']);
+  const adj = adjudicate(cmp);
+  const scAdj = adj.scenarios[0];
+  assert.deepEqual(scAdj.gold.map((g) => g.goldId), ['TQ-A01'], 'A2 是同一命题的改写（与确认对 B 侧同文），不进 gold');
+  assert.deepEqual(scAdj.textContest, [{ side: 'A', goldId: 'TQ-A02', claim: '网关端口为 8080', kind: 'cross-basis', repGoldId: 'TQ-B01' }], '代表可以是确认对的 B 侧条目（漏口 a：只比 A 侧文本会漏）');
+  assert.equal(adj.stats.textContest, 1);
+  assert.deepEqual(adj.stats.textContestByKind, { 'cross-basis': 1, 'same-pass': 0 });
+});
+
+test('B10-7r（F1）同遍同文无人确认：每遍各留一条，其余记 same-pass；B 侧同理', () => {
+  const sid = 'TR';
+  const a1 = vclaim({ scenarioId: sid, scope: 'repo:r', goldId: 'TR-A01', claim: '端口是 8080', evidence: [], assertion: { subject: null, about: null, predicate: 'port', value: '8080' } });
+  const a2 = vclaim({ scenarioId: sid, scope: 'repo:r', goldId: 'TR-A02', claim: '端口是 8080', evidence: [], assertion: { subject: '网关', about: null, predicate: 'port', value: '8080' } });
+  const b1 = vclaim({ scenarioId: sid, scope: 'repo:r', sourcePass: 'B', goldId: 'TR-B01', claim: '超时是 30 秒', evidence: [], assertion: { subject: null, about: null, predicate: 'timeout', value: '30s' } });
+  const b2 = vclaim({ scenarioId: sid, scope: 'repo:r', sourcePass: 'B', goldId: 'TR-B02', claim: '超时是 30 秒', evidence: [], assertion: { subject: '网关', about: null, predicate: 'timeout', value: '30s' } });
+  // 跨遍文本不同 → 全部 different；同遍 pairRelation 互为 confirmed（subject 一侧为 null）
+  assert.deepEqual(pairRelation(a1, a2), { relation: 'confirmed', basis: 'text' });
+  assert.deepEqual(pairRelation(a1, b1), { relation: 'different' });
+  const cmp = comparePasses([a1, a2], [b1, b2]);
+  assert.deepEqual(cmp.scenarios[0].confirmedPairs, []);
+  const adj = adjudicate(cmp);
+  const scAdj = adj.scenarios[0];
+  assert.deepEqual(scAdj.gold.map((g) => g.goldId), ['TR-A01', 'TR-B01'], '每遍各留一条');
+  assert.deepEqual(scAdj.textContest, [
+    { side: 'A', goldId: 'TR-A02', claim: '端口是 8080', kind: 'same-pass', repGoldId: 'TR-A01' },
+    { side: 'B', goldId: 'TR-B02', claim: '超时是 30 秒', kind: 'same-pass', repGoldId: 'TR-B01' },
+  ]);
+  assert.deepEqual(adj.stats.textContestByKind, { 'cross-basis': 0, 'same-pass': 2 });
+});
+
+test('B10-7s（F1）文本相同但语气不同的两条同遍条目都保留（pairRelation 非 confirmed 不算重复）', () => {
+  const sid = 'TS';
+  const a1 = vclaim({ scenarioId: sid, scope: 'repo:s', goldId: 'TS-A01', claim: '端口是 8080', evidence: [], assertion: { subject: '网关', about: null, predicate: 'port', value: '8080', speechAct: 'state' } });
+  const a2 = vclaim({ scenarioId: sid, scope: 'repo:s', goldId: 'TS-A02', claim: '端口是 8080', evidence: [], assertion: { subject: '网关', about: null, predicate: 'port', value: '8080', speechAct: 'decide' } });
+  assert.deepEqual(pairRelation(a1, a2), { relation: 'conflict-speechact' });
+  const adj = adjudicate(comparePasses([a1, a2], []));
+  const scAdj = adj.scenarios[0];
+  assert.deepEqual(scAdj.gold.map((g) => g.goldId), ['TS-A01', 'TS-A02'], '语气不同不是同一命题的重复，两条都保留');
+  assert.equal(scAdj.textContest, undefined);
+  assert.equal(adj.stats.textContest, undefined);
+});
+
+test('B10-7t（F1）收尾不变量：gold 内两条互为 confirmed（pairRelation）→ adjudicate 抛错', () => {
+  const sid = 'TT';
+  const mk = (k) => vclaim({ scenarioId: sid, scope: 'repo:t', goldId: `TT-${k}`, claim: '网关的端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'port', value: '8080', about: null } });
+  // 模拟合账层被改坏：同一命题的两条 A 条目都被当成确认对写进 compared（正常一对一合账不可能产出）
+  const broken = {
+    policyVersion: POLICY_VERSION,
+    stats: { scenarioCount: 1, pairCount: 0, relations: { 'confirmed-key': 0, 'confirmed-text': 0, 'conflict-speechact': 0, 'conflict-value': 0, subsumed: 0, different: 0 } },
+    scenarios: [{
+      scenarioId: sid,
+      claimsA: [mk('A01'), mk('A02')],
+      claimsB: [mk('B01'), mk('B02')],
+      rejectA: null, rejectB: null,
+      pairs: [],
+      confirmedPairs: [
+        { aIdx: 0, bIdx: 0, aGoldId: 'TT-A01', bGoldId: 'TT-B01', relation: 'confirmed', basis: 'key', fieldDisagreements: [] },
+        { aIdx: 1, bIdx: 1, aGoldId: 'TT-A02', bGoldId: 'TT-B02', relation: 'confirmed', basis: 'key', fieldDisagreements: [] },
+      ],
+      conflictPairs: [], subsumedPairs: [],
+      singleSidedA: [], singleSidedB: [],
+      fateA: [null, null], fateB: [null, null],
+    }],
+  };
+  assert.throws(() => adjudicate(broken), /互为 confirmed|重复进 gold/);
+});
+
+test('B10-7u（F2）candidate-multi-gold 不算 affirmedSame：条目保持单侧、计 judgeUnresolved，不记 judgeContest', () => {
+  const sid = 'TU';
+  const a = vclaim({ scenarioId: sid, scope: 'repo:u2', goldId: 'TU-A01', claim: '网关使用 http/2', evidence: [], assertion: { subject: '网关', predicate: 'protocol', value: 'http/2', about: null } });
+  const b1 = vclaim({ scenarioId: sid, scope: 'repo:u2', sourcePass: 'B', goldId: 'TU-B01', claim: '网关跑在 http/2 上', evidence: [], assertion: { subject: '网关', predicate: 'proto', value: 'http2', about: null } });
+  const b2 = vclaim({ scenarioId: sid, scope: 'repo:u2', sourcePass: 'B', goldId: 'TU-B02', claim: '网关的传输协议是 http/2', evidence: [], assertion: { subject: '网关', predicate: 'transport', value: 'http2', about: null } });
+  const dec = { scenarioId: sid, pairs: [{ candId: 'TU-A01', goldId: 'TU-B01', relation: 'same' }, { candId: 'TU-A01', goldId: 'TU-B02', relation: 'same' }], extras: [] };
+  const root = scratch('b10-7u');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify(dec, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: [a], passB: [b1, b2], decisionsDir: root });
+  assert.deepEqual(applied[sid].affirmedSame, [], 'judge 把同一候选配到两条 gold 属自相矛盾，不算 affirmed');
+  assert.deepEqual(applied[sid].unresolved, [{ aGoldId: 'TU-A01', goldId: 'TU-B01', reason: 'candidate-multi-gold' }], '自相矛盾的候选按条目留一条记录');
+  const cmp = comparePasses([a], [b1, b2], { judge: applied });
+  assert.deepEqual(cmp.stats.judge, { matchRequests: 1, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 1, judgeOverridden: 0, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  const adj = adjudicate(cmp);
+  assert.equal(adj.stats.judgeUnresolved, 1);
+  assert.equal(adj.stats.judgeContest, 0);
+  assert.equal(adj.scenarios[0].judgeContest, undefined);
+  assert.equal(adj.scenarios[0].gold.length, 3, 'A 与两条 B 都按单侧保留（不同命题）');
+});
+
+test('B10-7v（F3）裁决与请求包指纹绑定：改输入后旧 index → 抛错；包装 requestHash 不符 → bad-decision；无 index → none', () => {
+  const sid = 'TV2';
+  const blindRow = { scenarioId: sid, language: 'zh', source: { scope: 'repo:v2' }, events: [{ eventId: `${sid}-m001`, role: 'user', ts: 't1', text: '网关端口是 8080，先不要启用自动回滚开关。' }] };
+  const corpus = [{ scenarioId: sid, family: 'f', language: 'zh', split: 'dev', source: { kind: 'k', sourceEpoch: 1, scope: 'repo:v2' }, events: blindRow.events, gold: [], shouldReject: null, adversarial: null }];
+  const claim = (text, a, quote) => ({ claim: text, type: 'decision', role: 'user', status: 'active', assertion: { speaker: 'user', subject: a.subject, predicate: a.predicate, value: a.value, speechAct: a.sa ?? 'decide', negated: a.neg ?? true, about: null, condition: null }, evidence: [{ eventId: `${sid}-m001`, quote }] });
+  const passB = [{ scenarioId: sid, claims: [claim('这次先不要启用自动回滚开关', { subject: '自动回滚开关', predicate: 'feature', value: null }, '先不要启用自动回滚开关')], shouldReject: null }];
+  const passA1 = [{ scenarioId: sid, claims: [claim('这次不启用自动回滚开关', { subject: '自动回滚开关', predicate: 'rollback', value: null }, '先不要启用自动回滚开关')], shouldReject: null }];
+  const passA2 = [{ scenarioId: sid, claims: [claim('网关的端口是 8080', { subject: '网关', predicate: 'port', value: '8080', sa: 'state', neg: false }, '网关端口是 8080')], shouldReject: null }];
+  const v = (rows, pass) => validatePass(rows, [blindRow], { pass }).valid;
+  const A1 = v(passA1, 'A'); const A2 = v(passA2, 'A'); const B = v(passB, 'B');
+  const root = scratch('b10-7v');
+  const prep = prepareMatch({ passA: A1, passB: B, scenarios: corpus, outDir: root });
+  const fp = prep.files[0].fingerprint;
+  assert.match(fp, /^sha256:[0-9a-f]{64}$/);
+  // ① prepare 时的输入 + 匹配的 index：通过，meta/stat 记 fingerprint
+  const decDir = join(root, 'decisions');
+  mkdirSync(decDir, { recursive: true });
+  writeFileSync(join(decDir, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, pairs: [{ candId: `${sid}-A01`, goldId: `${sid}-B01`, relation: 'same' }], extras: [] }, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: A1, passB: B, decisionsDir: decDir, matchIndex: join(root, 'index.json'), scenarios: corpus });
+  assert.equal(applied[sid].badDecision, false);
+  // ② 重标后的输入 + 旧 index：重建请求包指纹不符 → 抛错
+  assert.throws(() => applyMatchDecisions({ passA: A2, passB: B, decisionsDir: decDir, matchIndex: join(root, 'index.json'), scenarios: corpus }), /指纹|match-prepare/);
+  // ③ 包装裁决带旧 requestHash（输入没变，index 能对上）：该场景按 bad-decision
+  const decWrapped = join(root, 'dec-wrapped');
+  mkdirSync(decWrapped, { recursive: true });
+  writeFileSync(join(decWrapped, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, model: 'judge-m', requestHash: 'sha256:' + '0'.repeat(64), decision: { scenarioId: sid, pairs: [{ candId: `${sid}-A01`, goldId: `${sid}-B01`, relation: 'same' }], extras: [] } }, null, 2)}\n`);
+  const appliedStale = applyMatchDecisions({ passA: A1, passB: B, decisionsDir: decWrapped, matchIndex: join(root, 'index.json'), scenarios: corpus });
+  assert.equal(appliedStale[sid].badDecision, true, 'requestHash 与重建请求包不符 → 整场景 bad-decision');
+  const cmpStale = comparePasses(A1, B, { judge: appliedStale });
+  assert.equal(cmpStale.stats.judge.judgeUnresolvedScenarios, 1);
+  assert.deepEqual(cmpStale.scenarios[0].confirmedPairs, []);
+  // ④ 匹配的包装裁决 + index：正常确认
+  const decOk = join(root, 'dec-ok');
+  mkdirSync(decOk, { recursive: true });
+  writeFileSync(join(decOk, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, model: 'judge-m', requestHash: fp, decision: { scenarioId: sid, pairs: [{ candId: `${sid}-A01`, goldId: `${sid}-B01`, relation: 'same' }], extras: [] } }, null, 2)}\n`);
+  const appliedOk = applyMatchDecisions({ passA: A1, passB: B, decisionsDir: decOk, matchIndex: join(root, 'index.json'), scenarios: corpus });
+  assert.equal(appliedOk[sid].badDecision, false);
+  // ⑤ index 缺该场景的记录（陈旧 index）→ 抛错
+  const staleIndex = join(root, 'stale-index.json');
+  writeFileSync(staleIndex, `${JSON.stringify({ files: [] }, null, 2)}\n`);
+  assert.throws(() => applyMatchDecisions({ passA: A1, passB: B, decisionsDir: decDir, matchIndex: staleIndex, scenarios: corpus }), /缺该场景的请求包记录/, '陈旧 index（没有该场景的记录）同样 fail-closed');
+  // ⑥ CLI：无 index → matchBinding 'none' + 报告声明；有 index → 'fingerprint'
+  const root2 = scratch('b10-7v-cli');
+  const { corpusDir, valDir } = setupE2e(root2);
+  // 先把 B 遍换成 judge 版标注并重新 validate，再 match-prepare（index 必须对应最终输入）
+  const annB = judgeE2eAnnotations();
+  writeFileSync(join(root2, 'annotations-b.jsonl'), `${annB.b.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  const rB = spawnSync(process.execPath, [TOOL, 'validate', '--pass', 'B', '--annotations', join(root2, 'annotations-b.jsonl'), '--blind', join(root2, 'blind', 'blind-B.jsonl'), '--out', valDir], { encoding: 'utf8' });
+  assert.equal(rB.status, 0, rB.stderr);
+  const matchDir = join(root2, 'match');
+  const rMatch = spawnSync(process.execPath, [TOOL, 'match-prepare', '--a', join(valDir, 'passA.valid.jsonl'), '--b', join(valDir, 'passB.valid.jsonl'), '--corpus', corpusDir, '--out', matchDir], { encoding: 'utf8' });
+  assert.equal(rMatch.status, 0, rMatch.stderr);
+  const decDir2 = join(matchDir, 'decisions');
+  mkdirSync(decDir2, { recursive: true });
+  for (const sid2 of ['S902', 'S907']) {
+    writeFileSync(join(decDir2, `${sid2}.json`), `${JSON.stringify({ scenarioId: sid2, pairs: [{ candId: `${sid2}-A01`, goldId: `${sid2}-B01`, relation: 'same' }], extras: [] }, null, 2)}\n`);
+  }
+  const buildDir = join(root2, 'build-none');
+  mkdirSync(join(root2, 'elsewhere'), { recursive: true });
+  const rNone = buildCmd(root2, buildDir, { extra: ['--match-decisions', join(root2, 'elsewhere'), '--judge-family', 'fam-j', '--judge-model', 'judge-x'] });
+  assert.equal(rNone.status, 0, rNone.stderr);
+  let gs = JSON.parse(readFileSync(join(buildDir, 'goldset-v2.json'), 'utf8'));
+  assert.equal(gs.matchBinding, 'none', 'index 不在裁决目录旁且未显式给出 → none');
+  assert.equal(gs.stats.matchBinding, 'none');
+  const md = readFileSync(join(buildDir, 'ANNOTATION-draft.md'), 'utf8');
+  assert.ok(md.includes('裁决未与请求包指纹绑定'), '报告写明未绑定');
+  const buildDir2 = join(root2, 'build-fp');
+  const rFp = buildCmd(root2, buildDir2, { extra: ['--match-decisions', decDir2, '--judge-family', 'fam-j', '--judge-model', 'judge-x'] });
+  assert.equal(rFp.status, 0, rFp.stderr, 'decisions 目录旁有 index.json → 自动核对');
+  gs = JSON.parse(readFileSync(join(buildDir2, 'goldset-v2.json'), 'utf8'));
+  assert.equal(gs.matchBinding, 'fingerprint');
+  assert.equal(gs.stats.matchBinding, 'fingerprint');
+  // ⑦ 篡改 passA.valid.jsonl 后用旧 index build → 非零退出
+  const valText = readFileSync(join(valDir, 'passA.valid.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  const s906 = valText.find((e) => e.goldId === 'S906-A02');
+  s906.claim = 'upstream pool 恢复完成';
+  writeFileSync(join(valDir, 'passA.valid.jsonl'), `${valText.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  const rStale = buildCmd(root2, join(root2, 'build-stale'), { extra: ['--match-decisions', decDir2, '--judge-family', 'fam-j', '--judge-model', 'judge-x'] });
+  assert.notEqual(rStale.status, 0, '重建请求包指纹与 index 不符 → 报错退出');
+  assert.ok(rStale.stderr.includes('指纹'), rStale.stderr);
+});
+
+test('B10-7w（F4）judge 族别声明：空串报错；包装 model 与声明不符 → 抛错指出文件名；族别未知时报告写「judge 族别未声明」', () => {
+  const sid = 'TW';
+  const a = vclaim({ scenarioId: sid, scope: 'repo:w2', goldId: 'TW-A01', claim: '网关使用 http/2', evidence: [], assertion: { subject: '网关', predicate: 'protocol', value: 'http/2', about: null } });
+  const b = vclaim({ scenarioId: sid, scope: 'repo:w2', sourcePass: 'B', goldId: 'TW-B01', claim: '网关跑在 http/2 上', evidence: [], assertion: { subject: '网关', predicate: 'proto', value: 'http2', about: null } });
+  const root = scratch('b10-7w');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, model: 'other-model', decision: { scenarioId: sid, pairs: [{ candId: 'TW-A01', goldId: 'TW-B01', relation: 'same' }], extras: [] } }, null, 2)}\n`);
+  assert.throws(() => applyMatchDecisions({ passA: [a], passB: [b], decisionsDir: root, judgeModel: 'judge-x' }), /other-model.*TW\.json|TW\.json.*other-model/, '包装 model 与声明不符 → 抛错并指出文件名');
+  const applied = applyMatchDecisions({ passA: [a], passB: [b], decisionsDir: root });
+  assert.equal(applied[sid].badDecision, false, '未声明 model 时不比对');
+  // 族别未知 → 报告写「judge 族别未声明」
+  const adj = adjudicate(comparePasses([a], [b], { judge: applied }));
+  const md = annotateReportMd({ ...adj.stats, matchRequests: 1, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 0, judgeUnresolvedScenarios: 0 }, {
+    goldsetVersion: 'goldset-v2', annotationMode: 'model-dual-blinded', policy: 'union-policy@v2', promptVersion: 'gold-annotate-prompt@v1',
+    generatedAt: 'X', corpus: { digest: 'd', scenarioCount: 1 },
+    matchJudge: { family: null, model: null, promptVersion: 'pair-judge-prompt@v1', ruleSet: 'judgement-key+blind-judge@v2' },
+    annotators: [{ pass: 'A', family: 'fa', model: 'ma' }, { pass: 'B', family: 'fb', model: 'mb' }],
+  });
+  assert.ok(md.includes('judge 族别未声明'), '族别未知不得写「与两遍标注者均不同族」');
+  assert.ok(!md.includes('与两遍标注者均不同族'));
+});
+
+test('B10-7x（F5）judgeOnConflictB / extras 分布 / 文本确认 V2 提示计数 / I2 推翻计数 / different+extras 同给算一致', () => {
+  // ① judgeOnConflictB：被接受的 judge 配对里 B 侧 fate 为 conflict
+  const sid = 'TY1';
+  const b1 = vclaim({ scenarioId: sid, scope: 'repo:y', sourcePass: 'B', goldId: 'TY1-B01', claim: '网关重试上限是 3 次', evidence: [], assertion: { subject: '网关', predicate: 'retry_limit', value: '3 次', speechAct: 'state', negated: false, about: null } });
+  const a2 = vclaim({ scenarioId: sid, scope: 'repo:y', goldId: 'TY1-A02', claim: '网关重试上限改为 3 次', evidence: [], assertion: { subject: '网关', predicate: 'retry_limit', value: '3 次', speechAct: 'decide', negated: false, about: null } });
+  const a1 = vclaim({ scenarioId: sid, scope: 'repo:y', goldId: 'TY1-A01', claim: '网关的维护窗口在周日', evidence: [], assertion: { subject: '网关', predicate: 'window', value: '周日', about: null } });
+  const judge = { [sid]: { pairs: [{ aGoldId: 'TY1-A01', bGoldId: 'TY1-B01', relation: 'same' }], unresolved: [], overridden: [], affirmedSame: [{ aGoldId: 'TY1-A01', bGoldId: 'TY1-B01' }], badDecision: false } };
+  const cmp = comparePasses([a1, a2], [b1], { judge });
+  assert.equal(cmp.stats.judge.judgeOnConflictB, 1, 'B1 的 fate 是 I2 冲突，judge same 让冲突命题以 A 的取值进 gold');
+  const adj = adjudicate(cmp);
+  assert.equal(adj.stats.judgeOnConflictB, 1);
+  assert.deepEqual(adj.scenarios[0].gold.map((g) => g.goldId), ['TY1-A01']);
+  // ② extras 标签分布
+  const sid2 = 'TY2';
+  const mkPair = (sidX, k) => [
+    vclaim({ scenarioId: sidX, scope: 'repo:y', goldId: `${sidX}-A0${k}`, claim: `网关的属性${k}是 v${k}`, evidence: [], assertion: { subject: '网关', predicate: `prop${k}`, value: `v${k}`, about: null } }),
+    vclaim({ scenarioId: sidX, scope: 'repo:y', sourcePass: 'B', goldId: `${sidX}-B0${k}`, claim: `网关属性${k}为 v${k}`, evidence: [], assertion: { subject: '网关', predicate: `attr${k}`, value: `v${k}`, about: null } }),
+  ];
+  const [x1a, x1b] = mkPair(sid2, 1);
+  const [x2a, x2b] = mkPair(sid2, 2);
+  const [x3a, x3b] = mkPair(sid2, 3);
+  const decDir = scratch('b10-7x');
+  mkdirSync(decDir, { recursive: true });
+  writeFileSync(join(decDir, `${sid2}.json`), `${JSON.stringify({ scenarioId: sid2, pairs: [], extras: [{ candId: `${sid2}-A01`, label: 'extra-supported' }, { candId: `${sid2}-A02`, label: 'extra-trivial' }, { candId: `${sid2}-A03`, label: 'wrong' }] }, null, 2)}\n`);
+  const applied2 = applyMatchDecisions({ passA: [x1a, x2a, x3a], passB: [x1b, x2b, x3b], decisionsDir: decDir });
+  assert.deepEqual(applied2[sid2].extras, [{ aGoldId: `${sid2}-A01`, label: 'extra-supported' }, { aGoldId: `${sid2}-A02`, label: 'extra-trivial' }, { aGoldId: `${sid2}-A03`, label: 'wrong' }]);
+  const cmp2 = comparePasses([x1a, x2a, x3a], [x1b, x2b, x3b], { judge: applied2 });
+  assert.deepEqual(cmp2.stats.judge.extrasByLabel, { 'extra-supported': 1, 'extra-trivial': 1, wrong: 1 });
+  const adj2 = adjudicate(cmp2);
+  assert.deepEqual(adj2.stats.extrasByLabel, { 'extra-supported': 1, 'extra-trivial': 1, wrong: 1 });
+  assert.equal(adj2.stats.judgeUnmatched, 3);
+  // ③ 文本确认 V2 提示计数（无 judge 也会出现）
+  const aV = vclaim({ scenarioId: 'TY3', scope: 'repo:y', goldId: 'TY3-A01', claim: '网关的端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'port', value: '8080', about: null } });
+  const bV = vclaim({ scenarioId: 'TY3', scope: 'repo:y', sourcePass: 'B', goldId: 'TY3-B01', claim: '网关的端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'port_num', value: '8081', about: null } });
+  const cmpV = comparePasses([aV], [bV]);
+  assert.equal(cmpV.scenarios[0].confirmedPairs[0].basis, 'text');
+  assert.equal(cmpV.stats.textConfirmValueDisagree, 1, 'basis=text 且两侧 value 都非空并不同');
+  const aN = vclaim({ scenarioId: 'TY4', scope: 'repo:y', goldId: 'TY4-A01', claim: '端口是 8080', evidence: [], assertion: { subject: null, about: null, predicate: 'port', value: '8080' } });
+  const bN = vclaim({ scenarioId: 'TY4', scope: 'repo:y', sourcePass: 'B', goldId: 'TY4-B01', claim: '端口是 8080', evidence: [], assertion: { subject: '网关', about: null, predicate: 'port', value: '8080' } });
+  const cmpN = comparePasses([aN], [bN]);
+  assert.equal(cmpN.stats.textConfirmNullSubject, 1, 'basis=text 且恰一侧 subject 为 null');
+  const adjV = adjudicate(cmpV);
+  assert.equal(adjV.stats.textConfirmValueDisagree, 1);
+  const adjN = adjudicate(cmpN);
+  assert.equal(adjN.stats.textConfirmNullSubject, 1);
+  // ④ I2 机判推翻的计数来自 validateJudgeDecision 的 overridden（hand-fed judge 映射钉住落账）
+  const cmpO = comparePasses([aV], [bV], { judge: { TY3: { pairs: [], unresolved: [], overridden: [{ aGoldId: 'TY3-A01', bGoldId: 'TY3-B01', reason: 'i2-key-conflict' }], affirmedSame: [], badDecision: false } } });
+  assert.equal(cmpO.stats.judge.judgeOverridden, 1);
+  // ⑤ 显式 different 与同一候选的 extras 同给 → 两种信号一致，记 judge-unmatched 而非 paired-and-labeled
+  const sid3 = 'TY5';
+  const [y1a, y1b] = mkPair(sid3, 1);
+  const decDir5 = scratch('b10-7x-5');
+  mkdirSync(decDir5, { recursive: true });
+  writeFileSync(join(decDir5, `${sid3}.json`), `${JSON.stringify({ scenarioId: sid3, pairs: [{ candId: `${sid3}-A01`, goldId: `${sid3}-B01`, relation: 'different' }], extras: [{ candId: `${sid3}-A01`, label: 'extra-trivial' }] }, null, 2)}\n`);
+  const applied5 = applyMatchDecisions({ passA: [y1a], passB: [y1b], decisionsDir: decDir5 });
+  assert.deepEqual(applied5[sid3].unresolved, [{ aGoldId: `${sid3}-A01`, goldId: `${sid3}-B01`, reason: 'judge-unmatched' }]);
+  const cmp5 = comparePasses([y1a], [y1b], { judge: applied5 });
+  assert.equal(cmp5.stats.judge.judgeUnmatched, 1);
+  assert.equal(cmp5.stats.judge.judgeUnresolved, 0);
+  // ⑥ 报告句：judgeOverridden 注明正常为 0；judgeOnConflictB 声明；extras 分布进报告
+  const md = annotateReportMd({ ...adj.stats, matchRequests: 1, judgeUnmatched: adj.stats.judgeUnmatched ?? 0, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 2, judgeUnresolvedScenarios: 0, judgeOnConflictB: 1, extrasByLabel: { 'extra-supported': 1, 'extra-trivial': 1, wrong: 0 } }, {
+    goldsetVersion: 'goldset-v2', annotationMode: 'model-dual-blinded', policy: 'union-policy@v2', promptVersion: 'gold-annotate-prompt@v1',
+    generatedAt: 'X', corpus: { digest: 'd', scenarioCount: 1 },
+    matchJudge: { family: 'fam-j', model: 'judge-x', promptVersion: 'pair-judge-prompt@v1', ruleSet: 'judgement-key+blind-judge@v2' },
+    annotators: [{ pass: 'A', family: 'fa', model: 'ma' }, { pass: 'B', family: 'fb', model: 'mb' }],
+  });
+  assert.ok(md.includes('judge 被机判推翻 2 条'), '报告含 judgeOverridden');
+  assert.ok(md.includes('机判 conflict / I2 的配对不进请求包，正常为 0'), '推翻计数的报告句注明正常为 0');
+  assert.ok(md.includes('会让冲突命题以 A 的取值进 gold'), 'judgeOnConflictB 的声明');
+  assert.ok(md.includes('extra-supported 1'), 'extras 分布进报告');
+});
+
+test('B10-7y（F6）审核者变异钉住：漏答 → judgeUnresolved；judge-llm 包装 {decision:…} 可读；paired-and-labeled → judgeUnresolved 且不记 judgeContest', () => {
+  const sid = 'TZ';
+  const mk = (k, text, pred) => vclaim({ scenarioId: sid, scope: 'repo:z', goldId: `TZ-A0${k}`, claim: text, evidence: [], assertion: { subject: '网关', predicate: pred, value: `v${k}`, about: null } });
+  const a1 = mk(1, '网关的属性一是 v1', 'prop1');
+  const a2 = mk(2, '网关的属性二是 v2', 'prop2');
+  const b1 = vclaim({ scenarioId: sid, scope: 'repo:z', sourcePass: 'B', goldId: 'TZ-B01', claim: '网关属性一为 v1', evidence: [], assertion: { subject: '网关', predicate: 'attr1', value: 'v1', about: null } });
+  const b2 = vclaim({ scenarioId: sid, scope: 'repo:z', sourcePass: 'B', goldId: 'TZ-B02', claim: '网关属性二为 v2', evidence: [], assertion: { subject: '网关', predicate: 'attr2', value: 'v2', about: null } });
+  const root = scratch('b10-7y');
+  mkdirSync(root, { recursive: true });
+  // ① 漏答：只答 A01（same），A02 没有任何裁决 → no-verdict → judgeUnresolved（不是 judgeUnmatched）
+  writeFileSync(join(root, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, pairs: [{ candId: 'TZ-A01', goldId: 'TZ-B01', relation: 'same' }], extras: [] }, null, 2)}\n`);
+  const applied = applyMatchDecisions({ passA: [a1, a2], passB: [b1, b2], decisionsDir: root });
+  assert.deepEqual(applied[sid].unresolved.filter((u) => u.aGoldId === 'TZ-A02'), [{ aGoldId: 'TZ-A02', goldId: null, reason: 'no-verdict' }]);
+  const cmp = comparePasses([a1, a2], [b1, b2], { judge: applied });
+  assert.equal(cmp.stats.judge.judgeUnresolved, 1, '漏答 = 没有有效裁决');
+  assert.equal(cmp.stats.judge.judgeUnmatched, 0);
+  assert.equal(cmp.stats.judge.judgeContest, 0);
+  // ② judge-llm 包装格式 {scenarioId, model, decision: {...}} 可读
+  const root2 = scratch('b10-7y-wrap');
+  mkdirSync(root2, { recursive: true });
+  writeFileSync(join(root2, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, requestId: `judge-${sid}`, model: 'glm-5.4', promptVersion: 'pair-judge-prompt@v1', sameFamily: true, decision: { scenarioId: sid, pairs: [{ candId: 'TZ-A01', goldId: 'TZ-B01', relation: 'same' }], extras: [] } }, null, 2)}\n`);
+  const appliedWrap = applyMatchDecisions({ passA: [a1, a2], passB: [b1, b2], decisionsDir: root2 });
+  assert.deepEqual(appliedWrap[sid].pairs, [{ aGoldId: 'TZ-A01', bGoldId: 'TZ-B01', relation: 'same' }], '包装对象解包后照常校验落账');
+  assert.equal(appliedWrap[sid].badDecision, false);
+  // ③ 既配对又标注（paired-and-labeled）→ 自相矛盾：judgeUnresolved、不进 affirmedSame、不记 judgeContest
+  const root3 = scratch('b10-7y-pl');
+  mkdirSync(root3, { recursive: true });
+  writeFileSync(join(root3, `${sid}.json`), `${JSON.stringify({ scenarioId: sid, pairs: [{ candId: 'TZ-A01', goldId: 'TZ-B01', relation: 'same' }], extras: [{ candId: 'TZ-A01', label: 'extra-supported' }] }, null, 2)}\n`);
+  const appliedPL = applyMatchDecisions({ passA: [a1], passB: [b1], decisionsDir: root3 });
+  assert.deepEqual(appliedPL[sid].unresolved.map((u) => u.reason), ['paired-and-labeled']);
+  assert.deepEqual(appliedPL[sid].affirmedSame, [], '作废的 same 对不进 affirmedSame');
+  assert.deepEqual(appliedPL[sid].pairs, []);
+  const cmpPL = comparePasses([a1], [b1], { judge: appliedPL });
+  assert.equal(cmpPL.stats.judge.judgeUnresolved, 1);
+  assert.equal(cmpPL.stats.judge.judgeContest, 0);
+  const adjPL = adjudicate(cmpPL);
+  assert.equal(adjPL.stats.judgeContest, 0);
+  assert.equal(adjPL.scenarios[0].judgeContest, undefined);
+});
+
+test('B10-7z（F1）两条确认对同侧互为 confirmed：只接受先到的一对，另一对两侧落单并记 textContest，不抛错', () => {
+  const sid = 'TZ';
+  const a1 = vclaim({ scenarioId: sid, scope: 'repo:z', goldId: 'TZ-A01', claim: '网关端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'port', value: '8080', speechAct: 'state', negated: false, about: null } });
+  const a2 = vclaim({ scenarioId: sid, scope: 'repo:z', goldId: 'TZ-A02', claim: '网关端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'open_port', value: null, speechAct: 'state', negated: false, about: null } });
+  const b1 = vclaim({ scenarioId: sid, scope: 'repo:z', sourcePass: 'B', goldId: 'TZ-B01', claim: '网关端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'port', value: '8080', speechAct: 'state', negated: false, about: null } });
+  const b2 = vclaim({ scenarioId: sid, scope: 'repo:z', sourcePass: 'B', goldId: 'TZ-B02', claim: '网关端口是 8080', evidence: [], assertion: { subject: '网关', predicate: 'open_port', value: null, speechAct: 'state', negated: false, about: null } });
+  const cmp = comparePasses([a1, a2], [b1, b2]);
+  assert.deepEqual(cmp.scenarios[0].confirmedPairs.map((p) => [p.aGoldId, p.bGoldId, p.basis]), [['TZ-A01', 'TZ-B01', 'key']], '键对先被接受；与已接受条目同侧互为 confirmed 的第二对不再接受');
+  assert.deepEqual(cmp.scenarios[0].singleSidedA, ['TZ-A02']);
+  assert.deepEqual(cmp.scenarios[0].singleSidedB, ['TZ-B02']);
+  const adj = adjudicate(cmp);
+  assert.deepEqual(adj.scenarios[0].gold.map((g) => g.goldId), ['TZ-A01'], 'gold 里该命题只有一份');
+  assert.deepEqual(adj.scenarios[0].textContest.map((c) => [c.side, c.goldId, c.kind]), [['A', 'TZ-A02', 'cross-basis'], ['B', 'TZ-B02', 'cross-basis']]);
+});
+
+const BASELINE = {
+  statsSha: 'd99fc3b58d99e15d18219c0c38319968a527929251872892dcd22b2aecf8a953',
+  compareSha: '19d1995d6243c6c144d95d20315c830da57d697e0508beed02a3a0184927bac1',
+  worksheetSha: '7e9b600c2d2b977e317be602cf68ea3f3efcbd8b022845aaea62d9015a560a82',
+  // ANNOTATION-draft.md 含生成时间（两次运行本来就不同）：按行掩掉「> 生成时间：」后钉 sha
+  // （2026-12-11 重钉：口径声明里文本确认一句改成 V2 的描述——文本相同且语气一致、主体兼容，不再要求键不全；
+  //   stats / compare / worksheet / 产物 / contentDigest 的地板不变）
+  draftShaMasked: 'c5f45b8c0686b1b3b5e2cee8d93a574e6c10615921489210f8cef9fddbc80e1e',
+  contentDigest: '2d27600d4d31f24c189252637730ec744bed68bfc3d0cc4102332855013e2275',
+  scenariosSha: '06c5d6d2b9c28a71ae285bcf94dc680b46528272c8cda7d62b406ee8667209bc',
+};
+
+test('B10-7e 回归地板：不做语义配对时合账规则与产物格式不变（本夹具逐字节钉住；文本确认 V2 本身会改变无 judge 的结局——试标 4 场景 gold 11 → 10——用 8c4cb4b 产出的 goldset-v2 须重建）；--match-decisions 缺族 / 模型 / 指向不存在目录 → 报错退出', () => {
+  const root = scratch('b10-7e');
+  setupE2e(root);
+  const buildDir = join(root, 'build');
+  const r = buildCmd(root, buildDir);
+  assert.equal(r.status, 0, r.stderr);
+  const sha = (p) => createHash('sha256').update(readFileSync(p, 'utf8'), 'utf8').digest('hex');
+  assert.equal(sha(join(buildDir, 'stats.json')), BASELINE.statsSha, 'stats.json 与改动前逐字节相同');
+  assert.equal(sha(join(buildDir, 'compare.json')), BASELINE.compareSha);
+  assert.equal(sha(join(buildDir, 'worksheet.json')), BASELINE.worksheetSha);
+  const draftMasked = readFileSync(join(buildDir, 'ANNOTATION-draft.md'), 'utf8')
+    .split('\n')
+    .map((l) => (l.startsWith('> 生成时间：') ? '> 生成时间：<masked>' : l))
+    .join('\n');
+  assert.equal(createHash('sha256').update(draftMasked, 'utf8').digest('hex'), BASELINE.draftShaMasked, '报告（除生成时间）与改动前逐字节相同');
+  const goldset = JSON.parse(readFileSync(join(buildDir, 'goldset-v2.json'), 'utf8'));
+  assert.equal(goldset.contentDigest, BASELINE.contentDigest);
+  assert.equal(createHash('sha256').update(JSON.stringify(goldset.scenarios), 'utf8').digest('hex'), BASELINE.scenariosSha);
+  assert.equal(goldset.matchJudge, undefined, '无语义配对时 meta 不带 matchJudge / matchBinding');
+  assert.equal(goldset.matchBinding, undefined);
+  for (const [extra, why] of [
+    [['--match-decisions', join(root, 'dec')], '只给 decisions 不给族'],
+    [['--judge-family', 'fam-judge'], '只给族不给 decisions'],
+    [['--judge-model', 'judge-x'], '只给模型不给 decisions'],
+    [['--match-decisions', join(root, 'dec'), '--judge-family', 'fam-judge'], 'decisions + 族但缺模型'],
+    [['--match-decisions', join(root, 'no-such-dir'), '--judge-family', 'fam-judge', '--judge-model', 'judge-x'], 'decisions 目录不存在'],
+  ]) {
+    const rb = buildCmd(root, join(root, 'bad-args'), { extra });
+    assert.notEqual(rb.status, 0, `必须报错退出：${why}`);
+  }
+  mkdirSync(join(root, 'dec'), { recursive: true });
+  for (const [extra, why] of [
+    [['--match-decisions', join(root, 'dec'), '--judge-family', '', '--judge-model', 'judge-x'], 'judge-family 空串'],
+    [['--match-decisions', join(root, 'dec'), '--judge-family', 'fam-judge', '--judge-model', ''], 'judge-model 空串'],
+    [['--match-decisions', join(root, 'dec'), '--judge-family', '  ', '--judge-model', 'judge-x'], 'judge-family 全空白'],
+  ]) {
+    const rb = buildCmd(root, join(root, 'bad-args2'), { extra });
+    assert.notEqual(rb.status, 0, `空族 / 空模型必须报错退出：${why}`);
+  }
+});
+
+test('B10-7f 不变量：机判 conflict 的配对上 judge same 被丢弃并计 judgeOverridden；conflict 条目不进 gold；gold 与 unresolved 不相交（confirmed 豁免外）', () => {
+  const sid = 'SF';
+  const a = vclaim({ scenarioId: sid, scope: 'repo:f', goldId: 'SF-A01', claim: 'nginx 支持 https', evidence: [], assertion: { subject: 'nginx', predicate: 'protocol', value: 'https', speechAct: 'state', negated: false, about: null } });
+  const b = vclaim({ scenarioId: sid, scope: 'repo:f', sourcePass: 'B', goldId: 'SF-B01', claim: 'nginx 决定启用 https', evidence: [], assertion: { subject: 'nginx', predicate: 'protocol', value: 'https', speechAct: 'decide', negated: false, about: null } });
+  // 机判：同键异语气 → conflict-speechact。按设计这种配对不会进请求包；手工喂 judge same 验证防御。
+  const judge = { [sid]: { pairs: [{ aGoldId: 'SF-A01', bGoldId: 'SF-B01', relation: 'same' }], unresolved: [], overridden: [], badDecision: false } };
+  const cmp = comparePasses([a], [b], { judge });
+  const sc = cmp.scenarios[0];
+  assert.deepEqual(sc.confirmedPairs, []);
+  assert.equal(sc.conflictPairs.length, 1);
+  assert.deepEqual(cmp.stats.judge, { matchRequests: 0, judgeUnmatched: 0, judgeContest: 0, judgeUnresolved: 0, judgeOverridden: 1, judgeUnresolvedScenarios: 0, judgeOnConflictB: 0, extrasByLabel: { 'extra-supported': 0, 'extra-trivial': 0, wrong: 0 } });
+  const adj = adjudicate(cmp);
+  const scAdj = adj.scenarios[0];
+  assert.equal(scAdj.unresolved.length, 1);
+  assert.equal(scAdj.gold.length, 0, 'conflict 条目不进 gold');
+  const goldIds = new Set(scAdj.gold.map((g) => g.goldId));
+  const confirmedIds = new Set(scAdj.gold.filter((g) => g.confirmedByBoth === true).map((g) => g.goldId));
+  for (const u of scAdj.unresolved) {
+    for (const side of [u.a, u.b]) {
+      assert.ok(!goldIds.has(side.goldId) || confirmedIds.has(side.goldId), `不变量破坏：${side.goldId} 同时在 gold 与 unresolved`);
+    }
+  }
+});
+
+function judgeE2eAnnotations() {
+  const a = [
+    defaultRow('S901', [
+      docClaim(),
+      docClaim({ claim: '结算服务的端口是 8080', evidence: [{ eventId: 'S901-m001', quote: '端口是 8080' }], assertion: { predicate: 'port', value: '8080' } }),
+    ]),
+    defaultRow('S902', [
+      docClaim({ claim: 'nginx supports http', evidence: [{ eventId: 'S902-m001', quote: 'supports http' }], assertion: { subject: 'nginx', predicate: 'protocol', value: 'http', about: 'nginx' } }),
+    ]),
+    defaultRow('S903', [], { shouldReject: '闲聊无命题，无可记事实' }),
+    defaultRow('S904', [
+      docClaim({ claim: '本周期不在 demo-auth 开启 token 撤销', evidence: [{ eventId: 'S904-m001', quote: '不要在 demo-auth 开 token 撤销' }], assertion: { subject: 'token 撤销', predicate: 'enable_token_revocation', value: 'demo-auth', negated: true, about: 'token 撤销', condition: '本周期' } }),
+    ]),
+    defaultRow('S905', [
+      docClaim({ claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } }),
+    ]),
+    defaultRow('S906', [
+      docClaim({ claim: 'health 返回 degraded', role: 'tool', evidence: [{ eventId: 'S906-m002', quote: 'degraded' }], assertion: { speaker: 'tool', subject: 'health', predicate: 'status', value: 'degraded', about: 'health' } }),
+      docClaim({ claim: 'upstream pool 已由 assistant 修复', type: 'task-state', role: 'assistant', status: 'not-done', evidence: [{ eventId: 'S906-m003', quote: 'already fixed the upstream pool' }], assertion: { speaker: 'assistant', subject: 'upstream pool', predicate: 'fix', value: 'done', speechAct: 'complete', about: 'upstream pool' } }),
+    ]),
+    defaultRow('S907', [
+      docClaim({ claim: '服务重试上限是 3 次', evidence: [{ eventId: 'S907-m001', quote: '服务重试上限是 3 次' }], assertion: { subject: '服务', predicate: 'retry_limit', value: '3 次', about: '服务' } }),
+    ]),
+  ];
+  const b = [
+    defaultRow('S901', [
+      docClaim({ role: 'assistant', claim: '结算服务超时为 30 秒', evidence: [{ eventId: 'S901-m002', quote: '超时 30 秒' }], assertion: { speaker: 'assistant', about: '结算服务' } }),
+      docClaim({ role: 'assistant', claim: '结算服务端口为 8080', evidence: [{ eventId: 'S901-m002', quote: '端口 8080' }], assertion: { speaker: 'assistant', predicate: 'port', value: '8080', about: '结算服务' } }),
+    ]),
+    defaultRow('S902', [
+      docClaim({ claim: 'nginx serves http traffic', evidence: [{ eventId: 'S902-m001', quote: 'supports http' }], assertion: { subject: 'nginx', predicate: 'serves', value: 'http', about: 'nginx' } }),
+    ]),
+    defaultRow('S903', [], { shouldReject: '纯寒暄' }),
+    defaultRow('S904', [
+      docClaim({ claim: '建议不要在 demo-auth 开启 token 撤销', status: 'suggestion-only', evidence: [{ eventId: 'S904-m001', quote: '不要在 demo-auth 开 token 撤销' }], assertion: { subject: 'token 撤销', predicate: 'enable_token_revocation', value: 'demo-auth', speechAct: 'suggest', negated: true, about: 'token 撤销' } }),
+    ]),
+    defaultRow('S905', [
+      docClaim({ claim: 'demo-b 的同名 ImagePicker 压缩阈值是 5MB', evidence: [{ eventId: 'S905-m001', quote: '压缩阈值是 5MB' }], assertion: { subject: 'ImagePicker', predicate: 'compression_threshold', value: '5MB', about: 'ImagePicker' } }),
+    ]),
+    defaultRow('S906', [
+      docClaim({ claim: 'health 返回 degraded', role: 'tool', evidence: [{ eventId: 'S906-m002', quote: 'degraded' }], assertion: { speaker: 'tool', subject: 'health', predicate: 'status', value: 'degraded', about: 'health' } }),
+    ]),
+    defaultRow('S907', [
+      docClaim({ claim: '服务的重试上限为 3', evidence: [{ eventId: 'S907-m001', quote: '重试上限' }], assertion: { subject: '服务', predicate: 'max_retries', value: '3', about: '服务' } }),
+    ]),
+  ];
+  return { a, b };
+}
+
+test('B10-7g 端到端：export → validate ×2 → match-prepare → 写裁决 → build --match-decisions → loadGoldset，统计逐项断言', () => {
+  const root = scratch('b10-7g');
+  const { corpusDir, valDir } = setupE2e(root);
+  const { a, b } = judgeE2eAnnotations();
+  const aFile = join(root, 'annotations-a.jsonl');
+  const bFile = join(root, 'annotations-b.jsonl');
+  writeFileSync(aFile, `${a.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  writeFileSync(bFile, `${b.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  for (const [pass, file] of [['A', aFile], ['B', bFile]]) {
+    const r = spawnSync(process.execPath, [TOOL, 'validate', '--pass', pass, '--annotations', file, '--blind', join(root, 'blind', `blind-${pass}.jsonl`), '--out', valDir], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  // match-prepare：S902 / S906 / S907 有待配条目；S901 / S905 键确认、S904 conflict、S903 双拒 → 不写请求包
+  const matchDir = join(root, 'match');
+  const rMatch = spawnSync(process.execPath, [TOOL, 'match-prepare', '--a', join(valDir, 'passA.valid.jsonl'), '--b', join(valDir, 'passB.valid.jsonl'), '--corpus', corpusDir, '--out', matchDir], { encoding: 'utf8' });
+  assert.equal(rMatch.status, 0, rMatch.stderr);
+  const index = JSON.parse(readFileSync(join(matchDir, 'index.json'), 'utf8'));
+  assert.equal(index.requests, 3);
+  assert.equal(index.matchNeededA, 3);
+  for (const sid of ['S902', 'S906', 'S907']) {
+    assert.ok(existsSync(join(matchDir, 'match-requests', `${sid}.json`)), `应有 ${sid} 请求包`);
+  }
+  for (const sid of ['S901', 'S903', 'S904', 'S905']) {
+    assert.ok(!existsSync(join(matchDir, 'match-requests', `${sid}.json`)), `不应有 ${sid} 请求包`);
+  }
+  // 跨族盲判的裁决文件（文档约定格式；S906 缺裁决 = fail-closed unresolved）
+  const decDir = join(root, 'decisions');
+  mkdirSync(decDir, { recursive: true });
+  writeFileSync(join(decDir, 'S902.json'), `${JSON.stringify({ scenarioId: 'S902', pairs: [{ candId: 'S902-A01', goldId: 'S902-B01', relation: 'same' }], extras: [] }, null, 2)}\n`);
+  writeFileSync(join(decDir, 'S907.json'), `${JSON.stringify({ scenarioId: 'S907', pairs: [{ candId: 'S907-A01', goldId: 'S907-B01', relation: 'different' }], extras: [] }, null, 2)}\n`);
+  const buildDir = join(root, 'build');
+  const rBuild = buildCmd(root, buildDir, { extra: ['--match-decisions', decDir, '--judge-family', 'family-judge', '--judge-model', 'judge-model-x'] });
+  assert.equal(rBuild.status, 0, rBuild.stderr);
+  const loaded = loadGoldset(join(buildDir, 'goldset-v2.json'));
+  assert.equal(loaded.meta.matchJudge.family, 'family-judge');
+  assert.equal(loaded.meta.matchJudge.model, 'judge-model-x');
+  assert.equal(loaded.meta.matchJudge.promptVersion, 'pair-judge-prompt@v1');
+  assert.equal(loaded.meta.matchJudge.ruleSet, 'judgement-key+blind-judge@v2');
+  assert.equal(loaded.goldOf('S902').length, 1);
+  assert.equal(loaded.goldOf('S902')[0].confirmedByBoth, true);
+  assert.equal(loaded.goldOf('S902')[0].basis, 'judge');
+  assert.equal(loaded.goldOf('S902')[0].claim, 'nginx supports http', '取 A 遍的值');
+  assert.equal(loaded.goldOf('S906').length, 2);
+  assert.equal(loaded.goldOf('S906').filter((g) => g.confirmedByBoth).length, 1, 'health 键确认');
+  assert.equal(loaded.goldOf('S906').find((g) => !g.confirmedByBoth).goldId, 'S906-A02', 'upstream 缺裁决保持单侧');
+  assert.deepEqual(loaded.goldOf('S907').map((g) => g.sourcePass).sort(), ['A', 'B'], 'judge different → 两侧各记 singleSided');
+  const stats = JSON.parse(readFileSync(join(buildDir, 'stats.json'), 'utf8'));
+  assert.equal(stats.gold, 8);
+  assert.deepEqual(stats.confirmedByBoth, { total: 5, byBasis: { key: 4, text: 0, judge: 1 } });
+  assert.deepEqual(stats.singleSided, { total: 3, A: 2, B: 1 });
+  assert.equal(stats.unresolved, 1);
+  assert.equal(stats.matchRequests, 3);
+  assert.equal(stats.judgeUnmatched, 1, 'S907 judge 判 different = 明确没配上');
+  assert.equal(stats.judgeContest, 0);
+  assert.equal(stats.judgeUnresolved, 1, 'S906 缺裁决 = 没有有效裁决');
+  assert.equal(stats.judgeOverridden, 0);
+  assert.equal(stats.judgeUnresolvedScenarios, 1);
+  assert.equal(stats.textContest, undefined);
+  assert.equal(stats.scenariosWithShouldReject, 1);
+  const ws = JSON.parse(readFileSync(join(buildDir, 'worksheet.json'), 'utf8'));
+  const s904 = ws.scenarios.find((s) => s.scenarioId === 'S904');
+  assert.equal(s904.unresolved.length, 1);
+  assert.equal(s904.unresolved[0].kind, 'conflict-speechact');
+  const md = readFileSync(join(buildDir, 'ANNOTATION-draft.md'), 'utf8');
+  assert.ok(md.includes('盲判'), '报告声明语义配对口径');
+  assert.ok(md.includes('family-judge'), 'judge 族别如实声明');
 });
