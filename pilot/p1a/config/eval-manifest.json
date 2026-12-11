@@ -1,7 +1,7 @@
 {
-  "manifestVersion": 11,
-  "frozenAt": "2026-12-10T02:50:00Z",
-  "revisionNote": "v11（2026-12-10，评测口径 v2，维护者裁决「配对口径 v2 与参考集 v2 一起做」）：新增 `thresholds.pairingRuleSet`（pairing@v2 = judgement-key+blind-judge@v2）、`thresholds.goldset`（goldset-v2，双族盲标）、`thresholds.reportedMetrics`（描述性、不设阈值：typeAgreement / statusAgreement / unresolved / judgeOverridden / holdRate / 未匹配三类标注）；配对从逐字全等换成判定键 + 盲判、参考集从 goldset-v1 换成 goldset-v2，是看 v2 结果之前定的口径；阈值数值均未变，v1 资产保留只读。v10（2026-12-07，B7.7 r3.4）：工具版本 b7.7-gate-r3.4（r3.4 只修 r3.3 的回退，判据版本 negation@v5 与 policy auto-memory-r2/4 不变）；重跑结果与 v9 逐位相同；阈值数值均未变。v9（2026-12-07，B7.7 r3.3）：`thresholds.assertionLexicon` 升 negation@v5、`gateBaseline` 的策略版本升 policy:auto-memory-r2/3 之后的 /4、工具版本 b7.7-gate-r3.3；重跑结果与 v8 逐位相同（accept 344 / hold 0 / reject 9）；阈值数值均未变。v8（2026-12-07，B7.7 r3.2）：`thresholds.assertionLexicon` 升 negation@v4；`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（accept 344 / hold 0 / reject 9，policy auto-memory-r2/3，pipeline b7.7-gate-r3.2），仍标 `regression`；阈值数值均未变。v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
+  "manifestVersion": 12,
+  "frozenAt": "2026-12-11T08:20:00Z",
+  "revisionNote": "v12（2026-12-11，B12 闸门 r5）：`thresholds.gateBaseline.pipelineVersion` → `pipeline@b12-gate-r5`、`policyVersion` → `policy:auto-memory-r2/5`（冲突对象收窄 + quote-value-mismatch 数值归一）；参考集重跑数字与 v11 逐位相同（accept 344 / hold 0 / reject 9，B8 真实候选回放 hold 39 → 10）。v11（2026-12-10，评测口径 v2，维护者裁决「配对口径 v2 与参考集 v2 一起做」）：新增 `thresholds.pairingRuleSet`（pairing@v2 = judgement-key+blind-judge@v2）、`thresholds.goldset`（goldset-v2，双族盲标）、`thresholds.reportedMetrics`（描述性、不设阈值：typeAgreement / statusAgreement / unresolved / judgeOverridden / holdRate / 未匹配三类标注）；配对从逐字全等换成判定键 + 盲判、参考集从 goldset-v1 换成 goldset-v2，是看 v2 结果之前定的口径；阈值数值均未变，v1 资产保留只读。v10（2026-12-07，B7.7 r3.4）：工具版本 b7.7-gate-r3.4（r3.4 只修 r3.3 的回退，判据版本 negation@v5 与 policy auto-memory-r2/4 不变）；重跑结果与 v9 逐位相同；阈值数值均未变。v9（2026-12-07，B7.7 r3.3）：`thresholds.assertionLexicon` 升 negation@v5、`gateBaseline` 的策略版本升 policy:auto-memory-r2/3 之后的 /4、工具版本 b7.7-gate-r3.3；重跑结果与 v8 逐位相同（accept 344 / hold 0 / reject 9）；阈值数值均未变。v8（2026-12-07，B7.7 r3.2）：`thresholds.assertionLexicon` 升 negation@v4；`thresholds.gateBaseline` 更新为 r3.2 闸门重跑结果（accept 344 / hold 0 / reject 9，policy auto-memory-r2/3，pipeline b7.7-gate-r3.2），仍标 `regression`；阈值数值均未变。v7（2026-12-07，B7.7）：新增 `thresholds.assertionLexicon`（negation@v3）；`thresholds.gateBaseline` 更新为 r3.1 闸门重跑结果并标注 `regression`；语料修订 `corpus-r3-2026-12-07`（218 场景补 `source.scope`，14 条同名跨项目 gold 改到会话绑定 scope）。阈值数值均未变。",
   "spec": "docs/design/v2.0/05-threshold-manifest.md",
   "stage": "pilot",
   "thresholds": {
@@ -227,8 +227,8 @@
     },
     "gateBaseline": {
       "source": "docs/reviews/v2.0-p1b-b77-2026-12-07/BASELINE.md",
-      "pipelineVersion": "pipeline@b7.7-gate-r3.4",
-      "policyVersion": "policy:auto-memory-r2/4",
+      "pipelineVersion": "pipeline@b12-gate-r5",
+      "policyVersion": "policy:auto-memory-r2/5",
       "lexicon": "negation@v5",
       "evaluationLabel": "regression",
       "evaluationNote": "test 集已暴露（04 §6），本结果只能作为 regression，不得当作泛化结论",
