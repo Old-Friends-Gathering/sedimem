@@ -17,7 +17,7 @@ import {
   exportBlindPackages, validatePass, pairRelation, comparePasses, adjudicate, buildGoldset, loadGoldset, annotateReportMd,
   matchNeeded, prepareMatch, applyMatchDecisions,
 } from '../tools/goldset-v2.mjs';
-import { buildJudgeRequest, requestFingerprint, PAIRING_RULESET, JUDGE_PROMPT_VERSION, EXTRA_LABELS } from '../tools/pairing-v2.mjs';
+import { buildJudgeRequest, requestFingerprint, PAIRING_RULESET, JUDGE_PROMPT_VERSION } from '../tools/pairing-v2.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const TOOL = join(REPO_ROOT, 'pilot', 'p1b', 'tools', 'goldset-v2.mjs');
