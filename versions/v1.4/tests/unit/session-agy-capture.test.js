@@ -1052,8 +1052,8 @@ test('B10·m5b 枚举内但全部正文步非 DONE → 仍返回 0 条 turn 不�
   const dir = tmpDir('b10-alldone');
   const file = path.join(dir, `${SID}.db`);
   createStepsDb(file, [
-    { stepType: 14, status: 5, payload: stepPayload({ type: 14, text: '还在生成的提问', status: 5 }) },
-    { stepType: 15, status: 5, payload: stepPayload({ type: 15, text: '还在生成的回答', status: 5 }) },
+    { stepType: 14, status: 8, payload: stepPayload({ type: 14, text: '还在生成的提问', status: 8 }) },
+    { stepType: 15, status: 11, payload: stepPayload({ type: 15, text: '还在排队的回答', status: 11 }) },
   ]);
   const tx = readAgyConversation({ file });
   assert.deepEqual(tx.turns, [], '枚举内非 DONE → 跳过，0 条 turn');
@@ -1066,6 +1066,33 @@ test('B10·m5b 枚举内但全部正文步非 DONE → 仍返回 0 条 turn 不�
   });
   assert.equal(r.created, 0);
   assert.deepEqual(r.sourceStats, { incompleteSteps: 2, systemSteps: 0, unknownTypes: [], badPayloads: 0 });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// #313（agy 1.6.0 二进制里的枚举描述符）：DONE=3、CLEARED=5、CANCELED=6、ERROR=7、GENERATING=8、QUEUED=11、
+// INTERRUPTED=12。上下文被清空后旧步整批改成 CLEARED——正文完整、已经写完，必须照常成 turn（否则重采丢历史）；
+// INTERRUPTED=12 在枚举内，不能再按「越界」整份抛。
+test('#313 CLEARED(5) 的正文步照常成 turn；INTERRUPTED(12) 在枚举内、跳过不抛；13 仍越界', () => {
+  const dir = tmpDir('313-cleared');
+  const file = path.join(dir, `${SID}.db`);
+  createStepsDb(file, [
+    { stepType: 14, status: 5, payload: stepPayload({ type: 14, text: '清空前的提问', status: 5 }) },
+    { stepType: 132, status: 5, payload: stepPayload({ type: 132 }) },
+    { stepType: 15, status: 5, payload: stepPayload({ type: 15, text: '清空前的回答', status: 5 }) },
+    { stepType: 15, status: 12, payload: stepPayload({ type: 15, text: '被打断的半句', status: 12 }) },
+    { stepType: 14, status: 3, payload: stepPayload({ type: 14, text: '清空后的提问' }) },
+  ]);
+  const tx = readAgyConversation({ file });
+  assert.deepEqual(tx.turns.map((t) => [t.role, t.text, t.seq]), [
+    ['user', '清空前的提问', 2], ['assistant', '清空前的回答', 4], ['user', '清空后的提问', 6],
+  ]);
+  assert.equal(tx.incompleteSteps, 1, '只有 INTERRUPTED 那步算未完成');
+  const f13 = path.join(dir, 'status-13.db');
+  createStepsDb(f13, [
+    { stepType: 14, payload: stepPayload({ type: 14, text: '正常' }) },
+    { stepType: 15, status: 13, payload: stepPayload({ type: 15, text: 'x', status: 13 }) },
+  ]);
+  assert.throws(() => readAgyConversation({ file: f13 }), (e) => e.code === 'E_AGY_FORMAT_UNSUPPORTED');
   rmSync(dir, { recursive: true, force: true });
 });
 

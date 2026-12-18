@@ -31,7 +31,7 @@ import {
   agySummariesDb as defaultAgySummariesDb,
 } from './transcript-agy.js';
 import { detectHarnessEnv, AMBIGUOUS_HARNESS, sessionIdFromCallMeta } from './harnesses.js';
-import { createLlmPort } from '../llm/port.js';
+import { createLlmPort, withLlmEnvOverrides } from '../llm/port.js';
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -386,7 +386,7 @@ function scanHostCwdTranscript(kind, {
 export async function maybeAutoCapture({
   memoHome, taskId, cwd = CAPTURE_CWD, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
   captureTaskImpl, probe, force = false, requireLedger = true, captureOnClose = false, llmPort, harnessKind,
-  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now,
+  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now, env = process.env,
 } = {}) {
   try {
     if (captureOnClose && !captureOnCloseEnabled(policy)) return { ran: false, reason: 'capture-on-close-disabled' };
@@ -453,7 +453,8 @@ export async function maybeAutoCapture({
     const mode = ledgerPolicy.llmMode === 'llm' ? 'llm' : 'rules';
     let port;
     if (mode === 'llm') {
-      port = llmPort ?? globalThis.__memoLlmPort ?? createLlmPort({ policy });
+      // #313：与 service 同一口径套 MEMO_LLM_* 覆盖（仓库 policy 的 provider 是 none，本机靠环境变量开启）
+      port = llmPort ?? globalThis.__memoLlmPort ?? createLlmPort({ policy: withLlmEnvOverrides(policy, env), memoHome });
       const ready = typeof port?.ready === 'function' ? port.ready() : port?.ready;
       if (ready === false) port = undefined;
     }

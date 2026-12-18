@@ -358,7 +358,8 @@ export function planSegments({ turns, covered = [], maxTurnsPerSegment = 120 } =
     .map((r) => [Number(r[0]), Number(r[1])]);
   const isCovered = (seq) => ranges.some(([from, to]) => seq >= from && seq < to);
 
-  // 1) 过滤 covered + 去重，按 seq 形成「连续 run」（run 内 seq 严格 +1）
+  // 1) 过滤 covered + 去重，按 seq 切 run：只有相邻两条之间夹着 covered 区间才断开（#313：agy 的
+  //    seq = idx+1，正文步之间夹工具步，序号天然有洞；按「不连续即断」会把每轮对话切成一段）
   const free = [];
   const seen = new Set();
   for (const { turn, seq } of turnsWithSeq(list)) {
@@ -370,7 +371,7 @@ export function planSegments({ turns, covered = [], maxTurnsPerSegment = 120 } =
   let run = [];
   for (const item of free) {
     const prev = run[run.length - 1];
-    if (prev && item.seq !== prev.seq + 1) {
+    if (prev && ranges.some(([from, to]) => from < item.seq && to > prev.seq + 1)) {
       runs.push(run);
       run = [];
     }

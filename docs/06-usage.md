@@ -986,7 +986,7 @@ memo audit anchor --git      # 额外 git add/commit 两个本地文件（永不
 | DSH | `cordis.patch.yml`（`configs/dsh-cordis.patch.yml`，经入口脚本） | ✅ | ✅ 实测（registered） |
 | Codex CLI | `~/.codex/config.toml`（`configs/codex-config.toml`，经入口脚本） | ✅ | 手工命令实测过（manual）；**本机当前未注册**（`codex mcp list` 里没有 memo） |
 | Claude Code | `claude mcp add`（`configs/claude-mcp.sh`，经入口脚本） | ✅ | ✅ 实测（registered）；注册脚本带桩实跑通过（三种模式） |
-| Antigravity CLI（agy / Gemini） | `agy mcp add`（`configs/agy-mcp.sh`，经入口脚本） | ✅ | 实测（registered）：agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用、挂车捕获、收官捕获全部走通；测完已注销（本机当前未注册）。范围与已知局限见 §24.2 |
+| Antigravity CLI（agy / Gemini） | `agy mcp add`（`configs/agy-mcp.sh`，经入口脚本） | ✅ | 实测（registered）：agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用、挂车捕获、收官捕获全部走通；2026-12-14 起本机常驻注册（agy 1.5.30 → 1.6.0），交互式长会话已实测（v1.4.7 修正碎段与规则回落）。范围与已知局限见 §24.2 |
 | Gemini CLI | `~/.gemini/settings.json`（`configs/gemini-settings.snippet.json`） | — | 按公开文档整理，未实测（docs） |
 | Qwen Code | `~/.qwen/settings.json`（同上 snippet） | — | 按公开文档整理，未实测（docs） |
 | OpenCode | `opencode.json`（`configs/opencode.snippet.json`） | — | 按公开文档整理，未实测（docs） |
@@ -1070,6 +1070,8 @@ agy 1.5.23（样本有限），1.5.25 写入的会话库经实测可读；格式
 捕获已覆盖）。在此之下，读取器与宿主判定的行为是：
 
 - turn 的序号 = 步骤在库里的主键 + 1（可能有洞，不像其它三家连续）；段区间与覆盖判定都按这个序号口径。
+  序号空洞本身不断段——只有两条相邻 turn 之间夹着已覆盖区间才断开（v1.4.7 修正：此前按「不连续即断」，
+  一轮对话一段）。
 - 按工作区 URI 匹配 cwd 时，宿主把 `#` 编成 `%23`，读取器按同样方式补编后再比。
 - **会话 id 随每次工具调用的 `_meta` 下发，不在环境变量里（B14 实测）**：agy 1.5.25 不给 MCP server 传
   任何 `ANTIGRAVITY_*` / `AGY_*` / `GEMINI_*` 环境变量，而是每次 `tools/call` 都带
@@ -1093,8 +1095,14 @@ agy 1.5.23（样本有限），1.5.25 写入的会话库经实测可读；格式
   来源为系统的用户步跳过。B10 起状态取值收紧：DB 的 `status` 列为 SQL NULL 时回退读载荷顶层 `f4`
   （此前 `Number(null)===0` 被当成「未指定」静默按未完成跳过）；两者都缺按「已写完」处理。
 - **格式漂移 fail-loud（B10 收紧）**：`status`（列或载荷 f4）或来源 `f5.f3` 的取值**不在已知枚举集合内**
-  （状态 0–11、来源 0–5）→ 整份抛 `E_AGY_FORMAT_UNSUPPORTED`，绝不静默跳过；单条载荷解不开是另一档——
+  （状态 0–12、来源 0–5）→ 整份抛 `E_AGY_FORMAT_UNSUPPORTED`，绝不静默跳过；单条载荷解不开是另一档——
   只计 `badPayloads` 跳过该步，不抛。取值都在枚举内但全部正文步非完成 → 仍返回 0 条 turn 不抛
   （可能真在生成中），但 `captureTask` 在 `created: 0` 时经 `sourceStats` 带回来源统计
   （`incompleteSteps / systemSteps / unknownTypes / badPayloads`），让调用方看得见「为什么零段」。
+- **状态枚举（v1.4.7 按 agy 1.6.0 二进制里的枚举描述符核实）**：DONE=3、CLEARED=5、CANCELED=6、ERROR=7、
+  GENERATING=8、QUEUED=11、INTERRUPTED=12。DONE 与 CLEARED 按已写完读——清空上下文后宿主把旧步整批改成
+  CLEARED，正文完整；其余非完成状态跳过并计入 `incompleteSteps`。
+- **自动捕获的 LLM 模式靠环境变量开启（v1.4.7 修正）**：仓库 policy 的 `llm.provider` 是 `none`；
+  `policy.session.ledger.llmMode=llm` 时，自动捕获与 service 一样按 `MEMO_LLM_*` 覆盖建端口。注册 agy 时
+  要把 `MEMO_LLM_PROVIDER` / `MEMO_LLM_BASE_URL` / `MEMO_LLM_MODEL` 一并 `--env` 传进去，否则落规则段。
 - 只读打开 SQLite 库会在 agy 的会话目录留下 `-wal` / `-shm` 文件（SQLite 正常行为，会话结束后由宿主清理）。
