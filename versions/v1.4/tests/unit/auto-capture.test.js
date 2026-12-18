@@ -332,6 +332,32 @@ test('maybeAutoCapture: llmPort 未 ready → 不透传（captureTask 内部回�
   assert.equal(f.calls[0].llmPort, undefined, '未就绪的 llmPort 不得透传');
 });
 
+// #313：仓库 policy 的 llm.provider=none，本机靠 MEMO_LLM_* 环境变量开启——自动捕获必须与 service 一样
+// 套环境变量覆盖再建端口（曾直接用仓库 policy 建端口 → 恒未就绪 → 全部回落 rules）。
+// 密钥用 env 哨兵，不读真实 ~/.config/sedimem/llm-key（经端口的测试一律如此）。
+test('maybeAutoCapture: 未注入端口时按 MEMO_LLM_* 环境变量建端口（#313）', async () => {
+  const f = makeFixture();
+  const policy = JSON.parse(JSON.stringify(f.base.policy));
+  policy.session.ledger.llmMode = 'llm';
+  policy.llm = { ...policy.llm, provider: 'none', egress: 'local-only', apiKey: '' };
+  const env = {
+    MEMO_LLM_PROVIDER: 'openai-compatible', MEMO_LLM_BASE_URL: 'https://llm.invalid/v4',
+    MEMO_LLM_MODEL: 'm-313', MEMO_LLM_API_KEY: 'sentinel-313',
+  };
+  const r = await maybeAutoCapture({ ...f.base, policy, sessionId: 'sess-1', env });
+  assert.equal(r.ran, true);
+  assert.equal(f.calls[0].mode, 'llm');
+  const port = f.calls[0].llmPort;
+  assert.ok(port, '环境变量开启了 LLM，端口必须就绪并透传');
+  assert.equal(port.ready, true);
+  assert.equal(port.provider, 'openai-compatible');
+  assert.equal(port.model, 'm-313');
+  // 没有环境变量 → 仍按仓库 policy（provider=none）不透传，回落 rules 的行为不变
+  const g = makeFixture();
+  await maybeAutoCapture({ ...g.base, policy, sessionId: 'sess-1', env: {} });
+  assert.equal(g.calls[0].llmPort, undefined);
+});
+
 // —— 未知宿主兜底链的末位：DSH cwd slug（docs/06 绑定顺序 ③，v1.4.x 起就有，不得被 cwd 兜底改写删掉）——
 // 与 Codex / Claude / agy 兜底同受两道限制：mtime 必须在 now - cwdFallbackMaxAgeMs 之后；猜测不登记。
 const NOW_MS = 1_000_000; // makeFixture 的 clock 固定值

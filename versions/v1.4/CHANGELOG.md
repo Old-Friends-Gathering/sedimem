@@ -1,5 +1,28 @@
 # CHANGELOG · v1.4
 
+## 1.4.7
+
+> agy 会话捕获的三处缺陷（关闭 issue #313）。2026-12-14 维护者发现 agy 会话没进记忆，补注册 agy 的 memo MCP
+> 并补录时实测暴露；每处先写「修复前必红」的用例，再改代码。
+
+- **修 ①：agy 会话被切成碎段**（`src/session/capture.js` 的 `planSegments`）。相邻 turn 的 seq 只要不是 +1
+  就断成新 run；agy 的 seq = `steps.idx + 1`，正文步之间夹着工具步（132），序号天然有洞——实测一个 173 轮的
+  会话被切成 130 段、一个任务库攒到 558 段。原意是「区间不跨 covered」，判据写成了「不跨任何洞」。修正：
+  只有两条相邻 turn 之间夹着 covered 区间时才断开。DSH / Codex / Claude 的 seq 连续，行为不变。用例两条
+  （`session-capture.test.js`），含 covered 在前 / 在后 / 夹中间三种位置的变异自检。
+- **修 ②：自动捕获恒回落规则模式**（`src/session/auto-capture.js`）。`maybeAutoCapture` 直接用仓库 policy
+  建 LLM 端口，没套 `MEMO_LLM_*` 环境变量覆盖；policy 的 `llm.provider` 自 2026-12-07 改回 `none` 后，watcher
+  与挂车捕获写出的段全是 `mode=rules`、`fallbackReason=未提供 llmPort`（`policy.session.ledger.llmMode=llm`
+  形同虚设）。修正：覆盖函数 `withLlmEnvOverrides` 从 `api/service.js` 私有挪到 `src/llm/port.js` 导出，
+  service 与自动捕获共用；`maybeAutoCapture` 新增可注入的 `env`（缺省 `process.env`）。用例：未注入端口时
+  按环境变量建出就绪端口并透传；没有环境变量时照旧不透传（`auto-capture.test.js`）。手动
+  `memo session capture --llm` 一直走 service 的端口，不受影响。
+- **修 ③：agy 状态枚举按 1.5.23 样本猜错**（`src/session/transcript-agy.js`）。按 agy 1.6.0 二进制里的枚举
+  描述符核实：DONE=3、CLEARED=5、CANCELED=6、ERROR=7、GENERATING=8、QUEUED=11、INTERRUPTED=12。上下文被清空后
+  旧步整批改成 CLEARED——正文完整，读取器却当「未完成」跳过（实测一个会话 2649 步历史读不出）；
+  INTERRUPTED=12 落在旧的「0–11」之外，遇到就整份抛 `E_AGY_FORMAT_UNSUPPORTED`。修正：DONE 与 CLEARED 都按
+  已写完读，合法范围改为 0–12。旧用例 B10·m5b 把 5 当「生成中」，改用 8 / 11；新增用例一条。
+
 ## 1.4.6
 
 > 两处既有行为缺陷修正 + 三条日历依赖用例修正 + 一轮小去重（关闭 issue #295）。行为缺陷是 v1.4.5 合并后的

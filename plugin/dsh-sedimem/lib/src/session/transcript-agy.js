@@ -13,8 +13,7 @@
 // （B10：status 列为 NULL 时回退读 f4，两者都缺按已写完；取值不在枚举内 → 整份抛
 // E_AGY_FORMAT_UNSUPPORTED，绝不静默跳过）。
 // step_payload 字段路径（agy 1.5.23 真实样本）：
-//   顶层 f1 = step_type；f4 = 状态（varint，DONE=3；状态枚举 12 值 UNSPECIFIED/PENDING/QUEUED/
-//     GENERATING/RUNNING/DONE/ERROR/CANCELED/CLEARED/HALTED/INTERRUPTED/INVALID）；
+//   顶层 f1 = step_type；f4 = 状态（varint，取值见下方 AGY_READABLE_STATUSES 注释，#313 按 1.6.0 核实）；
 //     f5 = 元数据（其中 f5.f1.f1 = 创建秒、f5.f1.f2 = 纳秒、f5.f3 = 来源：用户步=4、模型步=2）。
 //   14 用户消息正文：f19.f2 → f19.f1 → f19.f3.f1 取第一个非空（真实样本正文在 f2 与 f3.f1；
 //     只有 f1 有正文的步曾被漏读，B9 起补上）。15 模型回复：f20.f1（空退 f20.f8）。
@@ -40,11 +39,13 @@ function loadSqliteMod() {
   try { return require('node:sqlite'); } catch { return null; }
 }
 
-/** 状态枚举里「已完成」的值（DONE）。宿主对生成中的步会原地 UPDATE 到 DONE。 */
+/** 状态枚举（#313，取自 agy 1.6.0 二进制里的枚举描述符 CORTEX_STEP_STATUS_*）：UNSPECIFIED=0 PENDING=1
+ *  RUNNING=2 DONE=3 INVALID=4 CLEARED=5 CANCELED=6 ERROR=7 GENERATING=8 WAITING=9 QUEUED=11 INTERRUPTED=12。
+ *  可读正文 = DONE 与 CLEARED（上下文被清空后旧步整批改成 CLEARED，正文完整、早已写完；跳过会丢历史）。 */
 const AGY_STEP_STATUS_DONE = 3;
-/** 状态枚举的合法范围：12 个值 UNSPECIFIED/PENDING/QUEUED/GENERATING/RUNNING/DONE/ERROR/
- * CANCELED/CLEARED/HALTED/INTERRUPTED/INVALID → 0–11。越界即格式漂移，fail-loud（B10 m5）。 */
-const AGY_STATUS_ENUM_MAX = 11;
+const AGY_READABLE_STATUSES = new Set([AGY_STEP_STATUS_DONE, 5]);
+/** 状态枚举的合法范围 0–12（含未见实例的 10）。越界即格式漂移，fail-loud（B10 m5）。 */
+const AGY_STATUS_ENUM_MAX = 12;
 /** 来源枚举里「系统」的值。主控对「用户步 = 4」有真实样本佐证；系统 = 5 取自宿主枚举
  * （用户隐式 / 用户显式 / 系统三类），无真实样本直证——按已知事实实现，若日后观察到
  * 系统步未被过滤，优先复核此值。 */
@@ -185,7 +186,7 @@ function agyStepTs(fields) {
 /**
  * agy 单步解析（B9；B10 m4/m5 收紧状态与来源的取值）。返回 { kind, turn }，kind ∈：
  *   'turn'       — 解出 { role, text, ts }（text 去首尾空白后非空）
- *   'incomplete' — 状态存在且非 DONE（宿主还在生成/排队等），跳过
+ *   'incomplete' — 状态存在且不是 DONE / CLEARED（宿主还在生成/排队，或被取消/打断），跳过
  *   'system'     — 14 步且来源 = 系统（宿主注入的伪用户步），跳过
  *   'unknown'    — 14/15 之外的 step_type（工具调用、错误消息、通知……），跳过
  *   'empty'      — DONE 的已知正文步但正文为空（真空或格式漂移，由调用方参与 fail-loud 判定）
@@ -195,7 +196,7 @@ function agyStepTs(fields) {
  * 传 idx（数据库主键）时解出的 turn 带 seq = idx + 1（与 DSH / Codex / Claude 一样从 1 起）。
  * 状态取值（B10 m4）：status 列为 null / undefined 时回退读载荷顶层 f4；两者都缺按已写完处理
  * （与「状态字段缺失 → 按已写完」一致）。此前 Number(null)===0 会被当成 UNSPECIFIED 静默按
- * 「未完成」跳过。状态取值不在 0–11 → 抛（m5a）。来源读 f5.f3，仅对 14 步生效，不在 0–5 → 抛。
+ * 「未完成」跳过。状态取值不在 0–12 → 抛（m5a）。来源读 f5.f3，仅对 14 步生效，不在 0–5 → 抛。
  */
 function agyParseStep({ stepType, payload, status, idx } = {}) {
   const fields = decodeProtobuf(payload);
@@ -208,7 +209,7 @@ function agyParseStep({ stepType, payload, status, idx } = {}) {
     if (!Number.isInteger(effective) || effective < 0 || effective > AGY_STATUS_ENUM_MAX) {
       throw agyEnumErr(`status 枚举越界: ${String(status)}（已知枚举 0–${AGY_STATUS_ENUM_MAX}）`);
     }
-    if (effective !== AGY_STEP_STATUS_DONE) return { kind: 'incomplete' };
+    if (!AGY_READABLE_STATUSES.has(effective)) return { kind: 'incomplete' };
   }
   if (type === 14) {
     const f5 = pbField(fields, 5);

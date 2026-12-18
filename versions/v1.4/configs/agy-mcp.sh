@@ -19,7 +19,8 @@
 #
 # 核实状态：registered——命令形态经 `agy mcp add --help` 核对（agy 1.5.23）并带桩实跑，随后在
 # agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用 / 挂车捕获 / 收官捕获端到端实测
-# （测完已注销，本机当前未注册）。注册后请先跑
+# （2026-12-14 起本机常驻注册，agy 1.5.30 → 1.6.0）。自动捕获要用 LLM 模式时，注册命令里再加
+# --env MEMO_LLM_PROVIDER=… --env MEMO_LLM_BASE_URL=… --env MEMO_LLM_MODEL=…（v1.4.7）。注册后请先跑
 # `bash configs/verify-mcp-clients.sh` 体检（或手工 `agy mcp list`）确认。
 set -euo pipefail
 

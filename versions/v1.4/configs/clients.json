@@ -32,7 +32,7 @@
     { "id": "agy", "label": "Antigravity CLI（Gemini）", "binary": ["agy"], "capture": true, "configFile": "agy-mcp.sh",
       "configPath": "agy mcp add --env MEMO_HOME=<home>/.memo --env MEMO_NODE=<node 绝对路径> memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp",
       "listCommand": ["agy", "mcp", "list"], "verified": true, "verifiedLevel": "registered",
-      "note": "agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用 / 挂车捕获 / 收官捕获端到端实测；测完已注销（本机当前未注册）；交互式长会话未测" },
+      "note": "agy 1.5.25（macOS，print 模式）真实注册并连通，工具调用 / 挂车捕获 / 收官捕获端到端实测；2026-12-14 起本机常驻注册（agy 1.5.30 → 1.6.0），交互式长会话的挂车 / 周期捕获已实测（v1.4.7 修正碎段与规则回落）" },
     { "id": "gemini-cli", "label": "Gemini CLI", "binary": ["gemini"], "capture": false, "configFile": "gemini-settings.snippet.json",
       "configPath": "~/.gemini/settings.json → mcpServers.memo", "listCommand": ["gemini", "mcp", "list"],
       "verified": false, "verifiedLevel": "docs", "note": "按公开文档整理，未实测" },

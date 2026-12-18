@@ -998,7 +998,7 @@ v1.0 是重构版本，**行为不改，只改结构与文档**。以下五条�
 
 | 模块 | 导出 | 说明 |
 |---|---|---|
-| `src/llm/port.js` | `PURPOSES` `createLlmPort` | LLM 端口（四用途 token 上限、openai-compatible 调用、永不抛） |
+| `src/llm/port.js` | `PURPOSES` `createLlmPort` `withLlmEnvOverrides` | LLM 端口（四用途 token 上限、openai-compatible 调用、永不抛）；`withLlmEnvOverrides` 用 `MEMO_LLM_*` 环境变量覆盖 policy.llm，service 与自动捕获共用（v1.4.7） |
 | `src/llm/budget.js` | `readBudget` `isBlocked` `chargeBudget` | 跨进程日预算（CNY，跨日重置） |
 | `src/llm/cache.js` | `cacheKey` `readCache` `writeCache` | 结果缓存（append-only + compact） |
 | `src/llm/derive.js` | `DERIVE_PROMPT_VERSION` `buildDerivePrompt` `applyDerivation` `deriveFingerprint` | 派生提示与输出守卫 |

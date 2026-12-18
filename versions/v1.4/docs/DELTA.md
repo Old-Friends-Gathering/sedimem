@@ -95,6 +95,17 @@ v0.6 之后的补记（本文主体仍是 v0.6 版本说明，随版本目录快
    补上后暴露退出编排的双重进入（SIGTERM / SIGINT 时 `rl.close()` 同步触发 `'close'`，两路各进一次
    收尾，后者立刻 `process.exit(0)` 截断前者的 flush）→ `drainAndExit` 改成单飞。
 
+## v1.4.7 附记（agy 捕获缺陷修正，2026-12）
+
+issue #313，三处缺陷都在补注册 agy 的 memo MCP、补录 agy 会话时实测暴露：
+
+1. `planSegments` 按「seq 不连续即断」切 run——agy 的 seq 是步骤主键 + 1、天然有洞，几乎每轮对话单独成段。
+   改为只有夹着 covered 区间才断开；seq 连续的三家行为不变。
+2. `maybeAutoCapture` 建 LLM 端口没套 `MEMO_LLM_*` 覆盖——仓库 policy 的 provider 是 none，自动捕获恒回落
+   规则模式。覆盖函数挪到 `src/llm/port.js` 导出（`withLlmEnvOverrides`），service 与自动捕获共用。
+3. agy 状态枚举按 1.6.0 二进制核实：CLEARED=5（清空上下文后的旧步，正文完整）照常读；合法范围 0–12
+   （INTERRUPTED=12 此前会让整份会话抛格式错误）。
+
 ## v1.4.6 附记（缺陷修正 + 去重，2026-12）
 
 两处**既有**行为缺陷（v1.4.5 合并后的独立审核指出、当时刻意没动，issue #295）+ 三条日历依赖用例

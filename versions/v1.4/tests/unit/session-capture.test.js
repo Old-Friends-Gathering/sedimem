@@ -121,6 +121,28 @@ describe('capture: planSegments', () => {
     assert.deepEqual(planSegments({ turns, covered: [[10, 12]] }), []);
     assert.deepEqual(planSegments({ turns: [] }), []);
   });
+
+  // #313：agy 的 seq = steps.idx + 1，正文步之间夹工具步，序号天然有洞——空洞本身不断段
+  test('seq 有洞但洞里没有 covered → 不断段（agy 工具步夹在正文步之间）', () => {
+    const turns = [1, 4, 5, 9, 15, 16].map((seq) => ({ seq, role: seq % 2 ? 'user' : 'assistant', text: `t${seq}` }));
+    const plans = planSegments({ turns });
+    assert.deepEqual(plans.map((p) => [p.fromSeq, p.toSeq]), [[1, 17]]);
+    assert.equal(plans[0].turns.length, 6);
+    // 按 turn 数切块仍生效
+    assert.deepEqual(planSegments({ turns, maxTurnsPerSegment: 4 }).map((p) => [p.fromSeq, p.toSeq]), [[1, 10], [15, 17]]);
+  });
+
+  test('seq 有洞且洞里有 covered → 在 covered 两侧断开，区间不与 covered 相交', () => {
+    const turns = [1, 4, 8, 12, 20].map((seq) => ({ seq, text: `t${seq}` }));
+    // covered [6, 7) 落在 4 与 8 之间（洞里没有 turn）；[12, 13) 覆盖 turn 12
+    const plans = planSegments({ turns, covered: [[6, 7], [12, 13]] });
+    assert.deepEqual(plans.map((p) => [p.fromSeq, p.toSeq]), [[1, 5], [8, 9], [20, 21]]);
+    // covered 整段在前 / 整段在后都不算「夹在中间」：判据两侧都要成立（变异自检）
+    const pair = [4, 6].map((seq) => ({ seq, text: `t${seq}` }));
+    assert.deepEqual(planSegments({ turns: pair, covered: [[1, 3]] }).map((p) => [p.fromSeq, p.toSeq]), [[4, 7]]);
+    assert.deepEqual(planSegments({ turns: pair, covered: [[30, 31]] }).map((p) => [p.fromSeq, p.toSeq]), [[4, 7]]);
+    assert.deepEqual(planSegments({ turns: pair, covered: [[5, 6]] }).map((p) => [p.fromSeq, p.toSeq]), [[4, 5], [6, 7]]);
+  });
 });
 
 describe('capture: extractSegment 规则模式', () => {
