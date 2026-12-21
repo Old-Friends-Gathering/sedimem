@@ -427,6 +427,9 @@ export async function archiveTask({ memoHome, taskId, clock = systemClock } = {}
   requireTaskId(taskId);
 
   return withLock(memoHome, async () => {
+    if (readUnifiedTaskMeta(memoHome, taskId)?.meta.status === 'closing') {
+      throw coded('E_SESSION_CLOSING', '任务正在关闭，不能归档');
+    }
     const dir = taskDir(memoHome, taskId);
     const metaFile = path.join(memoHome, 'sessions', `${taskId}.json`);
     const hasDir = existsSync(dir);

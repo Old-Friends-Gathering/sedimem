@@ -37,54 +37,62 @@ export async function runCloseCapture({
   timeoutMs = 15_000, maybeImpl = maybeAutoCapture,
 }) {
   const task = readUnifiedTaskMeta(memoHome, taskId)?.meta;
-  if (task?.status === 'closing') return { autoCapture: { ran: false, reason: 'closing' }, partialErrors: [] };
-  let autoCapture;
-  try {
-    autoCapture = await withCaptureTimeout(async signal => {
-      const harness = detectHarnessEnv(env);
-      // 已有物化快照（包括人工墓碑）不是待补写项。新段有独立来源，仍由写门禁合并。
-      await service.refreshView();
-      const existing = new Set();
-      const key = (tag, r) => JSON.stringify([tag, r.kind, r.text]);
-      for (const r of service._records.values()) {
-        if (r.source?.agent !== 'capture') continue;
-        for (const tag of r.tags) if (tag.startsWith('from-segment:')) existing.add(key(tag, r));
-      }
-      const writeSessionRecord = ({ record, checkActive }) => {
-        if (record.tags.some(tag => existing.has(key(tag, record)))) return { action: 'noop_duplicate' };
-        for (const tag of record.tags) if (tag.startsWith('from-segment:')) existing.add(key(tag, record));
-        return service.write(record, { checkActive });
+  if (task?.status === 'closing') {
+    return { autoCapture: { ran: false, reason: 'closing' }, partialErrors: [], staleIds: task.closingExcludedSegmentIds ?? [] };
+  }
+  // 每轮从刷新后的快照重建去重集合，保留用户主动遗忘的墓碑。
+  const writer = signal => {
+    const existing = new Set();
+    const key = (tag, r) => JSON.stringify([tag, r.kind, r.text]);
+    const remember = r => {
+      for (const tag of r.tags) if (tag.startsWith('from-segment:')) existing.add(key(tag, r));
+    };
+    for (const r of service._records.values()) if (r.source?.agent === 'capture') remember(r);
+    return ({ record, checkActive }) => {
+      const guard = () => {
+        if (signal?.aborted) throw coded('E_ABORTED', '捕获已取消');
+        checkActive?.();
       };
-      let result = { ran: false, reason: 'ambiguous-harness' };
-      try {
-        if (harness?.kind !== AMBIGUOUS_HARNESS) result = await maybeImpl({
-          memoHome, taskId, captureOnClose: true, force: true, signal, policy, env,
-          writeSessionRecord, forgetStaleRecords: args => forgetStaleRecords(service, args),
-          ...(resolveCallMetaSource(callMeta, harness) ?? { sessionId: harness?.sessionId || undefined }),
-          ...(harness ? { harnessKind: harness.kind } : {}),
-        });
-      } catch (e) {
-        result = { ran: false, reason: 'error', code: e.code ?? 'E_CAPTURE_FAILED', message: e.message };
-      }
-      // 外部转录是否可用不影响本任务的补写。已尝试的记录（含失败和人工墓碑）不重复提交。
-      if (!signal.aborted && task?.status === 'open') {
-        const checkActive = () => {
-          const live = readUnifiedTaskMeta(memoHome, taskId)?.meta;
-          if (signal.aborted || live?.status !== 'open' || live.startedAt !== task.startedAt) {
-            throw coded('E_ABORTED', '补写已取消');
-          }
-        };
-        for (const segment of readSegments({ memoHome, taskId }).segments) {
-          if (!usableSegment(segment, policy)) continue;
-          const { written, errors } = await materializeSegment({ segment, taskId, writeSessionRecord, signal, checkActive, policy });
-          result.materialized = (result.materialized ?? 0) + written;
-          (result.materializeErrors ??= []).push(...errors);
-        }
-      }
-      return result;
-    }, timeoutMs);
+      guard();
+      if (record.tags.some(tag => existing.has(key(tag, record)))) return { action: 'noop_duplicate' };
+      remember(record);
+      return service.write(record, { checkActive: guard });
+    };
+  };
+  let autoCapture = { ran: false, reason: 'ambiguous-harness' };
+  try {
+    const harness = detectHarnessEnv(env);
+    if (harness?.kind !== AMBIGUOUS_HARNESS) {
+      await service.refreshView();
+      autoCapture = await withCaptureTimeout(signal => maybeImpl({
+        memoHome, taskId, captureOnClose: true, force: true, signal, policy, env,
+        writeSessionRecord: writer(signal), forgetStaleRecords: args => forgetStaleRecords(service, args),
+        ...(resolveCallMetaSource(callMeta, harness) ?? { sessionId: harness?.sessionId || undefined }),
+        ...(harness ? { harnessKind: harness.kind } : {}),
+      }), timeoutMs);
+    }
   } catch (e) {
     autoCapture = { ran: false, reason: 'error', code: e.code ?? 'E_CAPTURE_FAILED', message: e.message };
+  }
+  const staleIds = [...new Set(autoCapture.staleIds ?? [])];
+  if (task?.status === 'open') {
+    const checkActive = () => {
+      const live = readUnifiedTaskMeta(memoHome, taskId)?.meta;
+      if (live?.status !== 'open' || live.startedAt !== task.startedAt) throw coded('E_ABORTED', '补写已取消');
+    };
+    try {
+      await service.refreshView();
+      checkActive();
+      const writeSessionRecord = writer();
+      for (const segment of readSegments({ memoHome, taskId }).segments) {
+        if (staleIds.includes(segment.id) || !usableSegment(segment, policy)) continue;
+        const { written, errors } = await materializeSegment({ segment, taskId, writeSessionRecord, checkActive, policy });
+        autoCapture.materialized = (autoCapture.materialized ?? 0) + written;
+        (autoCapture.materializeErrors ??= []).push(...errors);
+      }
+    } catch (e) {
+      (autoCapture.materializeErrors ??= []).push({ code: e.code ?? 'E_MATERIALIZE', message: e.message });
+    }
   }
   const partialErrors = [...(autoCapture.materializeErrors ?? []), ...(autoCapture.staleTombstoneErrors ?? [])];
   const required = policy?.session?.ledger?.requireCapture === true;
@@ -93,17 +101,17 @@ export async function runCloseCapture({
   if (required && partialErrors.length) {
     throw coded('E_CAPTURE_REQUIRED', '收官捕获未完成，任务保持打开：' + (partialErrors[0].code ?? autoCapture.reason));
   }
-  return { autoCapture, partialErrors };
+  return { autoCapture, partialErrors, staleIds };
 }
 
-function handoffInput(memoHome, sessionId, meta, policy) {
-  let { checkpoint } = readLatestSessionCheckpoint(memoHome, sessionId, { policy });
+function handoffInput(memoHome, sessionId, meta, policy, excludeIds) {
+  let { checkpoint } = readLatestSessionCheckpoint(memoHome, sessionId, { policy, excludeIds });
   const fromLedger = !checkpoint;
   if (fromLedger) {
-    const brief = briefJson({ memoHome, taskId: sessionId, policy, maxChars: Number.MAX_SAFE_INTEGER });
+    const brief = briefJson({ memoHome, taskId: sessionId, policy, excludeIds, maxChars: Number.MAX_SAFE_INTEGER });
     if (!brief.summary && !brief.nextSteps.length) return { checkpoint: null };
     const segments = readSegments({ memoHome, taskId: sessionId }).segments
-      .filter(seg => usableSegment(seg, policy) && Date.parse(seg.createdAt) <= Date.parse(brief.generatedAt));
+      .filter(seg => !excludeIds.has(seg.id) && usableSegment(seg, policy) && Date.parse(seg.createdAt) <= Date.parse(brief.generatedAt));
     checkpoint = {
       intent: safeTaskText(meta.title), currentState: safeTaskText(brief.summary),
       nextSteps: brief.nextSteps.map(x => safeTaskText(x.text)), files: brief.references.map(x => safeTaskText(x.file)),
@@ -150,7 +158,7 @@ async function promote(main, records, sessionId, liveIds) {
   return promoted;
 }
 
-export async function closeSessionWithPromotion({ service, main, memoHome, scope, meta, closedAt, policy = main?.policy }) {
+export async function closeSessionWithPromotion({ service, main, memoHome, scope, meta, closedAt, policy = main?.policy, excludeSegmentIds = [] }) {
   const sessionId = scope.slice(SESSION_PREFIX.length);
   const meta0 = meta ?? { id: sessionId };
   const sync = patch => syncTaskMeta({ memoHome, taskId: sessionId, patch, writeRegistry: true });
@@ -162,14 +170,15 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
       throw coded('E_SESSION_CLOSED', '收官任务已更换');
     }
     if (current.status === 'closed') return null;
-    const { startedAt } = sync({ status: 'closing' }).meta;
+    const excludedIds = new Set([...(current.closingExcludedSegmentIds ?? []), ...excludeSegmentIds]);
+    const { startedAt } = sync({ status: 'closing', closingExcludedSegmentIds: [...excludedIds] }).meta;
     await service._reload();
     service._ensureOpen();
     const active = [...service._records.values()].filter(r => r.status === 'active');
     const ids = current?.closingIds ?? active.map(r => r.id);
     const snapshotIds = new Set(ids);
     if (!current?.closingIds) sync({ closingIds: ids });
-    return { startedAt, snapshotIds, records: active.filter(r => snapshotIds.has(r.id)), cleanupReady: current?.cleanupReady };
+    return { startedAt, snapshotIds, excludedIds, records: active.filter(r => snapshotIds.has(r.id)), cleanupReady: current?.cleanupReady };
   });
   const handoffPath = path.join(memoHome, 'handoffs', sessionId + '.md');
   if (!snapshot) return { promoted: [], checkpoint: null, handoffPath, forgotten: 0 };
@@ -184,9 +193,9 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
   let checkpoint = null;
   let promoted = [];
   if (!snapshot.cleanupReady) {
-    const input = handoffInput(memoHome, sessionId, meta0, policy);
+    const input = handoffInput(memoHome, sessionId, meta0, policy, snapshot.excludedIds);
     checkpoint = input.checkpoint;
-    promoted = await promote(main, snapshot.records, sessionId, liveSegmentIds(memoHome, sessionId, null, policy));
+    promoted = await promote(main, snapshot.records, sessionId, liveSegmentIds(memoHome, sessionId, null, policy, snapshot.excludedIds));
     if (input.state) await main.write(input.state);
     const safeMeta = { title: safeTaskText(meta0.title), repo: safeTaskText(meta0.repo), startedAt: safeTaskText(meta0.startedAt) };
     const markdown = renderHandoff({ sessionId, meta: safeMeta, checkpoint, promoted, pending: [] });
@@ -206,6 +215,6 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
     text: 'session ' + sessionId + ' 关闭', kind: 'state', subject: 'session', predicate: 'meta',
     value: JSON.stringify({ ...meta0, ...patch }), source: { agent: 'cli' }, _sessionInternal: true,
   }, { checkActive: checkClosing });
-  await updateClosing({ ...patch, closingIds: undefined, cleanupReady: undefined });
+  await updateClosing({ ...patch, closingIds: undefined, closingExcludedSegmentIds: undefined, cleanupReady: undefined });
   return { promoted, checkpoint, handoffPath, forgotten };
 }

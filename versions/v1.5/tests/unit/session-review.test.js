@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { itemsFileName, briefFileName } from '../../src/config/paths.js';
@@ -9,7 +9,7 @@ import { buildInjection } from '../../src/render/inject.js';
 import { listOpenTaskSummaries, syncTaskMeta } from '../../src/session/task-meta.js';
 import { briefJson } from '../../src/session/ledger-brief.js';
 import { sessionCli } from '../../src/cli/session.js';
-import { appendSegment } from '../../src/session/ledger.js';
+import { appendSegment, archiveTask } from '../../src/session/ledger.js';
 
 const taskId = 'demo';
 const scope = 'repo:test';
@@ -147,7 +147,7 @@ test('B4a checkpoint 在锁内刷新时进入 closing，拒绝提交', async t =
   assert.equal(service._records.size, 0);
 });
 
-test('M7 重命名历史按生效时间还原，旧任务无历史时隐藏后来标题', async t => {
+test('R3 M7 按历史回放标题，旧任务仅显示当前标题', async t => {
   const { memoHome } = setup(t, { updatedAt: '2026-03-01' });
   const service = await serviceFactory({ memoHome, scope });
   t.after(() => service.close());
@@ -161,7 +161,26 @@ test('M7 重命名历史按生效时间还原，旧任务无历史时隐藏后�
   assert.equal(at('2026-01-20'), '初版');
   assert.equal(at('2026-02-01'), '第二版');
   assert.equal(at('2026-03-02'), '第三版');
-  assert.equal(at('2026-01-20', taskId), null);
-  assert.equal(at('2026-03-01', taskId), null);
-  assert.equal(at('2026-03-02', taskId), '测试');
+  syncTaskMeta({ memoHome, taskId: 'legacy', patch: { startedAt, title: '三月改名' } });
+  for (const [id, title] of [[taskId, '测试'], ['legacy', '三月改名']]) {
+    for (const date of ['2026-02-01', '2026-03-01', '2026-03-02']) assert.equal(at(date, id), null);
+    assert.equal(at(undefined, id), title);
+  }
+});
+
+test('R3 B4b 关闭期拒绝归档并能继续收尾', async t => {
+  const { closeSessionWithPromotion } = await import('../../src/session/cli-support.js');
+  const { memoHome } = setup(t);
+  const { meta, ledgerMetaFile, registryFile } = syncTaskMeta({
+    memoHome, taskId, patch: { status: 'closing' }, writeRegistry: true,
+  });
+  const readBoth = () => [ledgerMetaFile, registryFile].map(file => readFileSync(file, 'utf8'));
+  const before = readBoth();
+  await assert.rejects(archiveTask({ memoHome, taskId }), { code: 'E_SESSION_CLOSING' });
+  assert.deepEqual(readBoth(), before);
+  const service = await serviceFactory({ memoHome, scope: 'session:demo' });
+  const main = await serviceFactory({ memoHome, scope });
+  t.after(() => Promise.all([service.close(), main.close()]));
+  await closeSessionWithPromotion({ service, main, memoHome, scope: service.scope, meta, closedAt: () => new Date().toISOString() });
+  assert.deepEqual(readBoth().map(raw => JSON.parse(raw).status), ['closed', 'closed']);
 });

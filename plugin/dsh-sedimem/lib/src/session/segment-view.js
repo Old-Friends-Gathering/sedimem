@@ -50,10 +50,10 @@ export function usableSegment(seg, policy = defaultPolicy) {
     [seg[key]].flat().every(text => typeof text !== 'string' || !detectSuspicious(text, patterns, { heuristics }).suspicious));
 }
 
-export function liveSegmentIds(memoHome, taskId, asOfMs = null, policy) {
+export function liveSegmentIds(memoHome, taskId, asOfMs = null, policy, excludeIds) {
   const file = path.join(memoHome, 'sessions', taskId, 'segments.jsonl');
-  if (!existsSync(file)) return null;
-  return new Set(readSegmentFile(file).segments.filter(seg => usableSegment(seg, policy)
+  if (!existsSync(file)) return excludeIds?.size ? new Set() : null;
+  return new Set(readSegmentFile(file).segments.filter(seg => !excludeIds?.has(seg.id) && usableSegment(seg, policy)
     && (asOfMs === null || !seg.createdAt || Date.parse(seg.createdAt) <= asOfMs)).map(seg => seg.id));
 }
 

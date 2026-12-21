@@ -81,7 +81,7 @@ export function probeTranscript({ cwd, sessionsRoot, sessionId }) {
         const st = statSync(file);
         if (st.isFile() && (!best || st.mtimeMs > best.mtimeMs)) {
           if (!sessionId && !matchesTranscript(file, 'dsh', cwd)) continue;
-          best = { mtimeMs: st.mtimeMs, size: st.size, sessionId: id };
+          best = { file, mtimeMs: st.mtimeMs, size: st.size, sessionId: id };
           if (sessionId) return best;
         }
       } catch { /* 不存在或刚移走 */ }
@@ -152,7 +152,7 @@ export function resolveSessionSource({ sessionId, cwd, lookbackDays = 2, now = D
   const roots = transcriptRoots(options);
   const { sessionsRoot, codexRoot, claudeRoot, agyRoot } = roots;
   const dsh = sessionsRoot && probeTranscript({ cwd, sessionsRoot, sessionId });
-  if (dsh) return { kind: 'dsh', probe: dsh };
+  if (dsh) return { kind: 'dsh', file: dsh.file, probe: dsh };
   const byId = {
     codex: () => codexRoot && findCodexRolloutById(codexRoot, sessionId),
     claude: () => claudeRoot && findClaudeTranscriptById(claudeRoot, sessionId),
@@ -243,7 +243,6 @@ export async function maybeAutoCapture({
     const resolvedNow = Number.isFinite(now) ? now : nowMs(clock);
     if (signal?.aborted) return { ran: false, reason: 'error', code: 'E_ABORTED' };
     const sid = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
-    const owned = id => isSessionOwnedByOtherTask(memoHome, taskId, id);
     const initial = readUnifiedTaskMeta(memoHome, taskId)?.meta;
     if (captureOnClose && !sid && !cwd && !initial?.repo && !initial?.cwd && !env.MEMO_CAPTURE_CWD) {
       return { ran: false, reason: 'no-transcript' };
@@ -251,9 +250,10 @@ export async function maybeAutoCapture({
     cwd ??= initial?.repo || env.MEMO_CAPTURE_CWD || initial?.cwd || CAPTURE_CWD;
     const roots = transcriptRoots({ sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb });
     const lookup = { sessionId: sid, cwd, ...roots, now: resolvedNow };
+    const files = { __proto__: null, claude: claudeFile, agy: agyFile, codex: codexFile };
     let resolved;
     if (sourceKind) {
-      resolved = { kind: sourceKind, file: sourceKind === 'claude' ? claudeFile : sourceKind === 'agy' ? agyFile : codexFile };
+      resolved = { kind: sourceKind, file: files[sourceKind] };
     } else if (!sid && harnessKind) {
       const found = scanHostCwdTranscript(harnessKind, {
         cwd, now: resolvedNow, maxAgeMs: autoCapturePolicy(policy).cwdFallbackMaxAgeMs,
@@ -270,10 +270,13 @@ export async function maybeAutoCapture({
       if (found && found.kind === sourceKind) resolved = found;
     }
     const kind = resolved?.kind ?? 'dsh';
-    const resolvedFile = resolved?.file ?? (kind === 'claude' ? claudeFile : kind === 'agy' ? agyFile : codexFile);
-    const tx = probe ?? resolved?.probe ?? probeHostTranscript(kind, { file: resolvedFile, cwd, sessionsRoot: roots.sessionsRoot ?? null, sessionId: sid });
+    const file = resolved?.file ?? files[kind];
+    const tx = probe ?? resolved?.probe ?? probeHostTranscript(kind, { file, cwd, sessionsRoot: roots.sessionsRoot ?? null, sessionId: sid });
+    const resolvedFile = resolved?.file ?? tx?.file ?? file;
+    const canonicalFile = resolvedFile ? normPath(resolvedFile) : undefined;
     const targetId = sid ?? tx?.sessionId;
-    if (owned(targetId)) return { ran: false, reason: 'session-owned-by-other-task' };
+    const owned = () => isSessionOwnedByOtherTask(memoHome, taskId, targetId, canonicalFile);
+    if (owned()) return { ran: false, reason: 'session-owned-by-other-task', created: 0 };
     if (tx?.sessionId && tx.sessionId !== targetId) return { ran: false, reason: 'session-id-mismatch' };
     const state = readAutoCaptureState(memoHome, taskId, targetId);
     const checkActive = () => {
@@ -288,8 +291,8 @@ export async function maybeAutoCapture({
     // 先在锁内排他登记，再释放锁读取转录和调用模型。追加段时由账本在锁内复核任务代际。
     const saveState = patch => withLock(memoHome, () => {
       checkActive();
-      if (owned(targetId)) throw coded('E_SESSION_OWNED', '会话已属于其他任务');
-      writeAutoCaptureState(memoHome, taskId, patch, targetId);
+      if (owned()) throw coded('E_SESSION_OWNED', '会话已属于其他任务');
+      writeAutoCaptureState(memoHome, taskId, { ...patch, ...(canonicalFile ? { file: canonicalFile } : {}) }, targetId);
     });
     const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx && { ...tx, kind }, state, force, requireLedger });
     if (d.migrate) await saveState({ metricVersion: 2, size: 0 });
@@ -322,25 +325,16 @@ export async function maybeAutoCapture({
       ...(port ? { llmPort: port } : {}),
     });
     await saveState({
-      metricVersion: 2,
-      mtimeMs: tx.mtimeMs,
-      size: tx.size,
-      sessionId: targetId,
-      lastSuccessAt: resolvedNow,
+      metricVersion: 2, mtimeMs: tx.mtimeMs, size: tx.size, sessionId: targetId, lastSuccessAt: resolvedNow,
     });
     return {
-      ran: true,
-      reason: d.reason,
-      created: res?.created ?? 0,
-      skipped: res?.skipped ?? 0,
-      segments: res?.segments?.length ?? 0,
+      ran: true, reason: d.reason, created: res?.created ?? 0, skipped: res?.skipped ?? 0, segments: res?.segments?.length ?? 0,
       ...(res?.materialized !== undefined ? { materialized: res.materialized, materializeErrors: res.materializeErrors } : {}),
-      ...(Array.isArray(res?.staleTombstoneErrors) && res.staleTombstoneErrors.length > 0
-        ? { staleTombstoneErrors: res.staleTombstoneErrors }
-        : {}),
+      ...(res?.staleIds?.length ? { staleIds: res.staleIds } : {}),
+      ...(Array.isArray(res?.staleTombstoneErrors) && res.staleTombstoneErrors.length ? { staleTombstoneErrors: res.staleTombstoneErrors } : {}),
     };
   } catch (e) {
-    if (e?.code === 'E_SESSION_OWNED') return { ran: false, reason: 'session-owned-by-other-task' };
+    if (e?.code === 'E_SESSION_OWNED') return { ran: false, reason: 'session-owned-by-other-task', created: 0 };
     return { ran: false, reason: 'error', code: e?.code ?? 'E_CAPTURE_FAILED', message: e?.message ?? String(e) };
   }
 }
@@ -404,8 +398,10 @@ export async function postToolAutoCapture({ state, toolName, args, meta, result,
     sid ??= readBoundSessionId(memoHome, taskId);
     if (!sid && !cwd) return null;
     if (sid) {
+      const file = source.agyFile ?? overrides.claudeFile ?? overrides.codexFile ?? overrides.agyFile
+        ?? overrides.probe?.file ?? resolveSessionSource({ ...roots, cwd, sessionId: sid })?.file;
       const registered = await withLock(memoHome, () => {
-        if (isSessionOwnedByOtherTask(memoHome, taskId, sid)) return false;
+        if (isSessionOwnedByOtherTask(memoHome, taskId, sid, file)) return false;
         const latest = readUnifiedTaskMeta(memoHome, taskId)?.meta;
         if (latest?.status !== 'open' || latest.startedAt !== task.startedAt) return false;
         return rememberSession({ memoHome, taskId, hostSessionId: sid, expectedStartedAt: task.startedAt }).ids.includes(sid);
@@ -514,7 +510,6 @@ export function startAutoCaptureWatcher({
           });
           for (const e of r?.materializeErrors ?? []) log(`[autocapture] ${taskId}: 物化失败 code=${e.code}`);
           if (r?.ran) log(`[autocapture] ${taskId}${sid ? ` (${sid.slice(-6)})` : ''}: ${r.reason} created=${r.created ?? 0}`);
-          // B12（终审 R3-5）：失效段打墓碑失败不静默——日志带段 id 与错误码
           if (r?.ran && Array.isArray(r.staleTombstoneErrors)) {
             for (const t of r.staleTombstoneErrors) {
               log(`[autocapture] ${taskId}: 失效段打墓碑失败 id=${t.id} code=${t.code ?? 'E_TOMBSTONE_FAILED'} ${t.message ?? ''}`);
@@ -541,7 +536,7 @@ export function startAutoCaptureWatcher({
               || latest.parentScope !== task.parentScope || (latest.repo || latest.cwd) !== cwd) return false;
           const group = keys(task);
           if (current.some(t => t.id !== taskId && t.status === 'open' && keys(t).some(k => group.includes(k)))) return false;
-          if (claimedSessionIds(memoHome).has(sessionId)) return false;
+          if (isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file)) return false;
           return rememberSession({ memoHome, taskId, hostSessionId: sessionId, expectedStartedAt: task.startedAt }).added;
         });
         if (!added) continue;

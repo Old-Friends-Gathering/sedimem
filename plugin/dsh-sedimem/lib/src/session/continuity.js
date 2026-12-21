@@ -4,7 +4,7 @@ import path from 'node:path';
 import { parseJsonl } from '../core/jsonl.js';
 import { readTaskObject, listTaskMetas } from './task-meta.js';
 import { harnessByKind } from './harnesses.js';
-import { codexIdFromPath, codexRollouts, cwdToSessionSlug, matchesTranscript, safeDirs } from './transcript.js';
+import { codexIdFromPath, codexRollouts, cwdToSessionSlug, matchesTranscript, normPath, safeDirs } from './transcript.js';
 import { findLatestClaudeTranscript } from './transcript-claude.js';
 import { agyActivityTime, agyContentBytes, agySummariesDb, agyWorkspaceFiles, hasAgyUserTurn } from './transcript-agy.js';
 
@@ -19,43 +19,52 @@ export function readAutoCaptureState(memoHome, taskId, sessionId) {
   return state.sessionId === sessionId ? state : null;
 }
 
-function* sourceIds(entry) {
+function* sourceIds(entry, files) {
   yield entry?.sessionId;
   yield entry?.source?.sessionId;
-  const file = entry?.anchor?.path;
-  if (typeof file !== 'string') return;
-  if (path.basename(file) === 'session.v4.jsonl.zstd') yield path.basename(path.dirname(file));
-  else if (file.endsWith('.db')) yield path.basename(file, '.db');
-  else if (file.endsWith('.jsonl')) yield codexIdFromPath(file);
+  for (const raw of [entry?.file, entry?.source?.path, entry?.anchor?.path]) {
+    if (typeof raw !== 'string' || !raw || raw.includes('\0')) continue;
+    const file = normPath(raw);
+    if (files && !files.has(file)) {
+      files.add(file);
+      const st = statSync(file, { bigint: true, throwIfNoEntry: false });
+      if (st) files.add(`${st.dev}:${st.ino}`);
+    }
+    if (path.basename(file) === 'session.v4.jsonl.zstd') yield path.basename(path.dirname(file));
+    else if (file.endsWith('.db')) yield path.basename(file, '.db');
+    else if (file.endsWith('.jsonl')) yield codexIdFromPath(file);
+  }
 }
 
 // 一次性捕获不改变主绑定。旧任务可能只剩基线或段，撤回正文也不转让转录。
-function* claimedIds(memoHome, except) {
+function* claimedIds(memoHome, except, files) {
   for (const task of listTaskMetas(memoHome)) if (task.id !== except) yield* task.hostSessionIds;
   const root = path.join(memoHome, 'sessions');
   for (const id of safeDirs(root)) {
     if (id === except) continue;
     const state = readAutoCaptureState(memoHome, id);
-    yield* sourceIds(state);
+    yield* sourceIds(state, files);
     for (const [key, baseline] of Object.entries(state?.sessions ?? {})) {
       yield key;
-      yield* sourceIds(baseline);
+      yield* sourceIds(baseline, files);
     }
     let raw;
     try { raw = readFileSync(path.join(root, id, 'segments.jsonl'), 'utf8'); }
     catch (e) { if (e.code === 'ENOENT') continue; throw e; }
-    for (const seg of parseJsonl(raw).records) yield* sourceIds(seg);
+    for (const seg of parseJsonl(raw).records) yield* sourceIds(seg, files);
   }
 }
 
-export function claimedSessionIds(memoHome, except) {
-  return new Set([...claimedIds(memoHome, except)].filter(validId).map(id => id.trim()));
+export function claimedSessionIds(memoHome, except, files) {
+  return new Set([...claimedIds(memoHome, except, files)].filter(validId).map(id => id.trim()));
 }
 
-export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId) {
-  if (!validId(sessionId)) return false;
-  for (const id of claimedIds(memoHome, taskId)) if (validId(id) && id.trim() === sessionId.trim()) return true;
-  return false;
+export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file) {
+  if (!file) return !!validId(sessionId) && claimedSessionIds(memoHome, taskId).has(sessionId.trim());
+  const files = new Set(), target = new Set();
+  const ids = claimedSessionIds(memoHome, taskId, files);
+  for (const id of sourceIds({ sessionId, file }, target)) if (validId(id) && ids.has(id.trim())) return true;
+  return [...target].some(key => files.has(key));
 }
 
 export function resolveAutoAttachTask({ memoHome, scope, toolName, result, sessionId }) {
@@ -123,9 +132,7 @@ export function discoverUnboundRepoSession({ task, allBoundIds = new Set(), now 
     if (kind === 'agy' && !hasAgyUserTurn(file)) continue;
     const bytes = kind === 'agy' ? agyContentBytes(file) : size;
     if (bytes === null) continue;
-    const probe = { sessionId, mtimeMs, size: bytes };
-    if (kind === 'dsh') return { kind, sessionId, probe };
-    return { kind, sessionId, file, probe: { ...probe, kind, file } };
+    return { kind, sessionId, file, probe: { sessionId, mtimeMs, size: bytes, kind, file } };
   }
   return null;
 }

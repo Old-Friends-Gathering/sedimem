@@ -450,3 +450,40 @@ test('M6 自定义正文与值上限约束交接，晋升后正常关库', async
   assert.deepEqual(JSON.parse(state.value).nextSteps, ['短步骤']);
   assert.equal(readUnifiedTaskMeta(memoHome, taskId).meta.status, 'closed');
 });
+
+test('R3 M1 正负温度分别物化与撤回', async t => {
+  const { memoHome, service, close } = await fixture(t);
+  const texts = ['冷库温度设定为 -10 度', '冷库温度设定为 +10 度'];
+  for (const [i, text] of texts.entries()) {
+    const patch = { id: 's' + (i + 1), mode: 'llm', decisions: [text], gotchas: [] };
+    await addLedger(memoHome, i + 1, patch);
+    const result = await materialize(async ({ record }) => {
+      const write = await service.write(record);
+      assert.equal(write.action, 'created');
+      return write;
+    }, patch);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.written, 1);
+  }
+  const records = [...service._records.values()];
+  assert.deepEqual(records.map(r => r.text), texts);
+  assert.deepEqual(records.map(r => r.tags.filter(tag => tag.startsWith('from-segment:'))),
+    [['from-segment:s1'], ['from-segment:s2']]);
+  await deleteSegment({ memoHome, taskId, id: 's1' });
+  await forgetStaleRecords(service, { scope, segmentIds: ['s1'] });
+  assert.deepEqual([...service._records.values()].filter(r => r.status === 'active').map(r => r.text), [texts[1]]);
+  assert.deepEqual((await close()).promoted.map(r => r.text), [texts[1]]);
+});
+
+test('R3 M5 真实超时后补写安全段并拒绝迟到写入', async t => {
+  const { memoHome, service } = await fixture(t);
+  await addLedger(memoHome, 1, { mode: 'llm', decisions: ['本地安全决定'] });
+  let late;
+  const { autoCapture } = await runCloseCapture({ memoHome, taskId, service, env: {}, timeoutMs: 10,
+    maybeImpl: args => { late = args.writeSessionRecord; return new Promise(() => {}); } });
+  assert.equal(autoCapture.reason, 'timeout');
+  assert.equal(autoCapture.materialized, 1);
+  await assert.rejects(async () => late({ record: { kind: 'decision', text: '迟到决定', tags: ['from-segment:late'],
+    source: { agent: 'capture' } } }), { code: 'E_ABORTED' });
+  assert.deepEqual([...service._records.values()].map(r => r.text), ['本地安全决定']);
+});

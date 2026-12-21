@@ -3,7 +3,6 @@
 
 import { createRecord, validateRecord, withPatch, recordWarnings } from '../core/record.js';
 import { withLock } from '../storage/lock.js';
-import { normalizeText } from '../core/text.js';
 import { decideWrite } from '../hygiene/write-gate.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
@@ -19,6 +18,7 @@ import {
   isTrustLevel, taintError, normalizeTaint,
 } from '../core/trust.js';
 
+const strictCaptureText = s => String(s ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ');
 
 /**
  * 统一脱敏入口（对抗审核 B1）：text / value / title / source.quote **四个面**都要过一遍，
@@ -137,8 +137,8 @@ export async function writeRecord(svc, input, { checkActive } = {}) {
       if (!gate || !gate.action) throw invalid('write: decideWrite returned no action');
       // 相似度不能证明两个段支持同一决定，尤其是只改了一个数值的改写。
       if (candidate.source.agent === 'capture' && candidate.tags.some(tag => tag.startsWith('from-segment:'))
-          && gate.action === 'noop_same_value'
-          && normalizeText(candidate.text) !== normalizeText(gate.record.text)) {
+          && ['noop_same_value', 'noop_duplicate'].includes(gate.action)
+          && strictCaptureText(candidate.text) !== strictCaptureText(gate.record.text)) {
         gate = { action: 'created', record: candidate, reason: 'distinct capture text' };
       }
       let record = gate.record ?? candidate;
@@ -177,7 +177,7 @@ export async function writeRecord(svc, input, { checkActive } = {}) {
           let outRecord = record;
           // 同一决定可能由多个段共同支持。撤回一个段不能撤回另一个段的证据。
           const captured = isSessionScope(svc.scope) && candidate.source.agent === 'capture'
-            && record.source?.agent === 'capture';
+            && record.source?.agent === 'capture' && strictCaptureText(candidate.text) === strictCaptureText(record.text);
           const mergedTags = captured ? [...new Set([...record.tags, ...candidate.tags])] : record.tags;
           const trust = captured ? weakestTrust(record.trust, candidate.trust) : record.trust;
           if (!sameTaint(mergedTaint, record.taint) || mergedTags.length !== record.tags.length || trust !== record.trust) {

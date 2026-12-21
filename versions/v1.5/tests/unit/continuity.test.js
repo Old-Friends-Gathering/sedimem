@@ -1,5 +1,5 @@
 import { zstdCompressSync } from 'node:zlib';
-import { existsSync, symlinkSync } from 'node:fs';
+import { existsSync, linkSync, symlinkSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { createClock } from '../../src/core/clock.js';
 import { postToolAutoCapture, startAutoCaptureWatcher } from '../../src/session/auto-capture.js';
-import { readBoundSessionIds, readSegments } from '../../src/session/ledger.js';
+import { bindSession, readBoundSessionIds, readSegments } from '../../src/session/ledger.js';
 import { writeSessionRegistry } from '../../src/session/lifecycle.js';
 import { cwdToSessionSlug } from '../../src/session/transcript.js';
 import { cwdToClaudeSlug } from '../../src/session/transcript-claude.js';
@@ -254,7 +254,7 @@ test('B2 显式查询、start、cwd 兜底与强制收官均拒绝跨任务', as
   const args = { memoHome: f.memoHome, sessionId: codexId, scope: 'session:demo' };
   assert.equal(resolveAutoAttachTask(args), null);
   assert.equal(resolveAutoAttachTask({ ...args, scope, toolName: 'memory_session_start', result: { scope: args.scope } }), null);
-  const blocked = { ran: false, reason: 'session-owned-by-other-task' };
+  const blocked = { ran: false, reason: 'session-owned-by-other-task', created: 0 };
   assert.deepEqual(await maybeAutoCapture({ ...args, taskId: task.id, ...f.roots, force: true, captureOnClose: true }), blocked);
   const opts = { toolName: 'memory_session_brief', args: { task: 'demo' }, state: { scope },
     overrides: { memoHome: f.memoHome, ...f.roots, now, env: {}, ancestry: [] } };
@@ -490,4 +490,62 @@ test('B2 未落段的旧转录不可用不同显式 id 借同一文件绕过排�
   assert.equal((await run('demo', 'alias')).ran, false);
   assert.equal((await run('other', codexId)).ran, true);
   assert.deepEqual(calls, ['other']);
+});
+
+for (const alias of ['大小写', '软链', '硬链', '仅绑定']) test('R3 B2 转录别名排他 ' + alias, async t => {
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  const { memoHome } = f;
+  f.register('demo');
+  f.register('other');
+  const file = f.put(join(memoHome, 'a.jsonl'), 0, JSON.stringify({
+    type: 'user', cwd: task.repo, message: { role: 'user', content: '执行检查' },
+  }) + '\n');
+  const id = ['大小写', '仅绑定'].includes(alias) ? 'A' : 'link';
+  const second = join(memoHome, id + '.jsonl');
+  // 大小写敏感卷上用软链模拟同一文件的另一种拼写。
+  if (!existsSync(second)) (alias === '硬链' ? linkSync : symlinkSync)(file, second);
+  const run = (taskId, sessionId, claudeFile) => maybeAutoCapture({
+    ...f.roots, memoHome, taskId, sessionId, sourceKind: 'claude', claudeFile, clock, force: true,
+  });
+  if (alias === '仅绑定') bindSession({ memoHome, taskId: 'demo', hostSessionId: 'a' });
+  else assert.equal((await run('demo', 'a', file)).created, 1);
+  const result = await run('other', id, second);
+  assert.equal(result.reason, 'session-owned-by-other-task');
+  assert.equal(result.created, 0);
+  assert.deepEqual(readSegments({ memoHome, taskId: 'other' }).segments, []);
+});
+
+test('R3 B2 硬链并发首捕未落段也只能登记一次', async t => {
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  const file = f.put(join(f.memoHome, 'one.jsonl'), 0);
+  linkSync(file, join(f.memoHome, 'two.jsonl'));
+  const calls = [];
+  for (const id of ['one', 'two']) f.register(id);
+  const results = await Promise.all(['one', 'two'].map(id => maybeAutoCapture({
+    ...f.roots, memoHome: f.memoHome, taskId: id, sessionId: id, sourceKind: 'claude', force: true,
+    claudeFile: join(f.memoHome, id + '.jsonl'),
+    captureTaskImpl: async () => { calls.push(id); await setImmediate(); return { created: 0 }; },
+  })));
+  assert.equal(calls.length, 1);
+  assert.equal(results.find(r => !r.ran)?.reason, 'session-owned-by-other-task');
+});
+
+test('R3 B2 挂车和 watcher 登记前核对旧段的 DSH 硬链', async t => {
+  const f = fixture(t);
+  f.register('demo');
+  const file = f.dsh('alias', 0);
+  const old = join(f.memoHome, 'old-source');
+  linkSync(file, old);
+  f.put(join(f.memoHome, 'sessions', 'old', 'segments.jsonl'), 0,
+    JSON.stringify({ fromSeq: 1, toSeq: 2, source: { path: old } }) + '\n');
+  const result = await postToolAutoCapture({
+    toolName: 'memory_session_brief', state: { scope: 'session:demo', sessionId: 'alias' },
+    overrides: { ...f.roots, memoHome: f.memoHome, now, env: {}, ancestry: [] },
+  });
+  assert.equal(result, null);
+  assert.deepEqual(readBoundSessionIds(f.memoHome, 'demo'), []);
+  assert.deepEqual(await tick(f), []);
+  assert.deepEqual(readBoundSessionIds(f.memoHome, 'demo'), []);
 });

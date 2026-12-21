@@ -143,7 +143,7 @@ function parseCheckpoint(record) {
 }
 
 /** 先折叠再筛选，避免旧行因新版本被删、失效或可疑而重新出现。 */
-export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null, policy } = {}) {
+export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null, policy, excludeIds } = {}) {
   checkTaskId(taskId);
   const result = { checkpoint: null, decisions: [], gotchas: [] };
   const file = path.join(memoHome, 'items', itemsFileName('session:' + taskId));
@@ -167,7 +167,7 @@ export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null, p
     }
     byId.set(r.id, r);
   }
-  const liveIds = liveSegmentIds(memoHome, taskId, asOfMs, policy);
+  const liveIds = liveSegmentIds(memoHome, taskId, asOfMs, policy, excludeIds);
   let latest = -Infinity;
   for (const record of byId.values()) {
     if (unsupportedCapture(record, liveIds) || record.status !== 'active' || record.tombstone || record.kind === 'tombstone'

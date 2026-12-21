@@ -515,7 +515,7 @@ export async function captureTask({
     segments.push(segment);
   }
   const staleTombstoneErrors = !dryRun && staleIds.length ? await retire() : [];
-  const result = { created, skipped: plans.length ? 0 : 1, segments, staleTombstoneErrors, ...materialization };
+  const result = { created, skipped: plans.length ? 0 : 1, segments, staleTombstoneErrors, ...(staleIds.length ? { staleIds } : {}), ...materialization };
   if (!plans.length && sourceKind === 'agy') {
     const { incompleteSteps = 0, systemSteps = 0, unknownTypes = [], badPayloads = 0 } = tx;
     result.sourceStats = { incompleteSteps, systemSteps, unknownTypes, badPayloads };
