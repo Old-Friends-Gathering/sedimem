@@ -424,11 +424,17 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
       }
       const taskId = scope.slice(SESSION_PREFIX.length);
       const { bindSession } = await import('../session/ledger.js');
-      const { file, previous } = bindSession({ memoHome, taskId, hostSessionId: String(opts['session-id']) });
+      const hostSessionId = String(opts['session-id']).trim();
+      let hostFile;
+      if (hostSessionId && !/[\r\n\0]/.test(hostSessionId)) {
+        const { resolveSessionSource } = await import('../session/auto-capture.js');
+        try { hostFile = resolveSessionSource({ sessionId: hostSessionId })?.file; } catch {}
+      }
+      const { file, previous } = bindSession({ memoHome, taskId, hostSessionId, file: hostFile });
       return emit(
-        `session ${taskId} 已绑定宿主会话: ${JSON.stringify(previous)} → ${JSON.stringify(String(opts['session-id']).trim())}\n` +
+        `session ${taskId} 已绑定宿主会话: ${JSON.stringify(previous)} → ${JSON.stringify(hostSessionId)}\n` +
           `自动入账将按此 id 精确定位转录（${path.basename(file)}）。\n`,
-        { scope, hostSessionId: String(opts['session-id']).trim(), previous, file },
+        { scope, hostSessionId, previous, file },
       );
     }
 

@@ -1,5 +1,5 @@
 import { zstdCompressSync } from 'node:zlib';
-import { existsSync, linkSync, symlinkSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, realpathSync, statSync, symlinkSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -576,6 +576,40 @@ for (const mode of ['同目录 claudeRoot', '仅 claudeFile', '跨项目 claudeR
     assert.equal(existsSync(join(memoHome, 'sessions', 'second', 'autocapture.json')), false);
   });
 }
+
+test('R5 CLI bind 持久化 inode，删除原名后仍拒绝其它任务强制捕获硬链接', async t => {
+  const { sessionCli } = await import('../../src/cli/session.js');
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const { isSessionOwnedByOtherTask } = await load();
+  const { memoHome, register, put } = fixture(t);
+  for (const key of ['HOME', 'CLAUDE_CONFIG_DIR']) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = memoHome;
+  }
+  register('first');
+  register('second');
+  const claudeRoot = join(memoHome, 'projects');
+  const aFile = put(join(claudeRoot, 'proj', 'a.jsonl'), 0, JSON.stringify({
+    type: 'user', cwd: task.repo, message: { role: 'user', content: '检查硬链接' },
+  }) + '\n');
+  const bFile = join(claudeRoot, 'proj', 'b.jsonl');
+  linkSync(aFile, bFile);
+  await sessionCli(['bind', '--scope', 'session:first', '--session-id', 'a'],
+    { memoHome, service: {}, out: () => {} });
+  const meta = JSON.parse(readFileSync(join(memoHome, 'sessions', 'first', 'meta.json'), 'utf8'));
+  const { dev, ino } = statSync(bFile, { bigint: true });
+  assert.deepEqual(meta.hostSessionFiles, { [realpathSync.native(aFile)]: `${dev}:${ino}` });
+  rmSync(aFile);
+  assert.equal(isSessionOwnedByOtherTask(memoHome, 'second', 'b', bFile, { claudeRoot }), true);
+  const result = await maybeAutoCapture({
+    memoHome, taskId: 'second', sessionId: 'b', sourceKind: 'claude', claudeRoot, clock, force: true,
+  });
+  assert.deepEqual(result, { ran: false, reason: 'session-owned-by-other-task', created: 0 });
+});
 
 for (const host of ['codex', 'dsh', 'agy']) test('R4 B2 仅绑定近邻和跨目录硬链接 ' + host, async t => {
   const { isSessionOwnedByOtherTask } = await load();
