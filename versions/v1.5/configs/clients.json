@@ -2,7 +2,7 @@
   "version": 2,
   "_comment": [
     "memo MCP 接入的机读事实源（v1.4.4）：每个客户端一行，字段与 docs/06「多 CLI 接入」表格一致。",
-    "capture=true 表示「会话能自动记进任务账本」，必须与 versions/v1.4/src/session/harnesses.js 的 SOURCE_KINDS 一致。",
+    "capture=true 表示「会话能自动记进任务账本」，必须与 versions/v1.5/src/session/harnesses.js 的 SOURCE_KINDS 一致。",
     "verified=true 只标本机实测过：registered（本机已注册并连通）或 manual（手工命令在本机实测过）；false=未在本机实测。",
     "verifiedLevel 是核实等级闭集：registered=本机已注册并连通 / manual=手工命令在本机实测过（当前可能未注册）",
     "/ help-only=只核对过命令行帮助（可带桩验证注册命令形态） / docs=按公开文档整理，未实测。",

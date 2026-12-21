@@ -1,11 +1,11 @@
 # 02 · 数据模型与实现契约（唯一权威）
 
 > doc-kind: contract
-> doc-version: 1.4
-> verified-at: 2026-11-15
-> verified-against: versions/CURRENT（v1.4 / 1.4.0）
+> doc-version: 1.5
+> verified-at: 2026-12-21
+> verified-against: versions/CURRENT（v1.5 / 1.5.0）
 
-> 本文件是 v1.4 的**编码契约**。任何实现不得偏离导出的名字与签名；如需变更，先改本文件 + 写 ADR（`docs/adr-*.md`）。
+> 本文件是 v1.5 的**编码契约**。任何实现不得偏离导出的名字与签名；如需变更，先改本文件 + 写 ADR（`docs/adr-*.md`）。
 
 技术基线：**Node ≥ 22.15，ESM，零第三方运行时依赖**，只用 `node:fs` / `node:path` / `node:crypto` / `node:os` / `node:process` / `node:test`。
 目录根：`MEMO_HOME`（默认 `~/.memo`）。
@@ -238,9 +238,9 @@ memo migrate dsh-memory [--db path]
 stdio JSON-RPC 2.0（**换行分隔**，非 Content-Length 分帧）。
 - `initialize` → `{protocolVersion: <客户端请求值，若不在支持列表则 '2025-06-18'>, capabilities:{tools:{}}, serverInfo:{name:'memo',version:'0.1.0'}, instructions: <见下>}`
 - 通知 `notifications/initialized` 忽略；`ping` 返回 `{}`。
-- `tools/list` → 17 个工具：
+- `tools/list` → 18 个工具：
   - 长期记忆 10 个：`memory_write` / `memory_search` / `memory_brief` / `memory_get` / `memory_supersede` / `memory_forget` / `memory_curate` / `memory_stats` / `memory_dedupe_scan` / `memory_scope`；
-  - 任务库 5 个：`memory_session_start` / `memory_session_checkpoint` / `memory_session_status` / `memory_session_close` / `memory_session_sweep`；
+  - 任务库 6 个：`memory_session_start` / `memory_session_checkpoint` / `memory_session_status` / `memory_session_close` / `memory_session_sweep` / `memory_session_list`；
   - 任务账本 2 个：`memory_session_brief` / `memory_session_segments`。
   每个工具带 `inputSchema` JSON Schema，`additionalProperties:false`。
 - `memory_write.scope`（v1.3.1）：可选，只接受 `^session:[a-z0-9][a-z0-9._-]{0,63}$`；给了就写到该任务库且不切换当前 scope；任务库不存在 → `E_SESSION_NOT_FOUND`，`repo:`/`dir:` → `E_INVALID_ARGS`（schema fail-closed）。
@@ -980,7 +980,7 @@ v1.0 是重构版本，**行为不改，只改结构与文档**。以下五条�
    `E_SCOPE_MISMATCH`（跨库写入 fail-loud，不允许静默写歪）。
 2. `forgetRecord` / `supersedeRecord` 打快照时显式把 `scope` 归一到 `svc.scope`
    —— 这是对遗留行的自愈，不改变记录的语义与 id。
-3. 由 `versions/v1.4/tests/unit/legacy-scope.test.js` 的 I1/I2/I3 守住；
+3. 由 `versions/v1.5/tests/unit/legacy-scope.test.js` 的 I1/I2/I3 守住；
    修数据用 `items/<scope>.jsonl` 的显式迁移，不允许靠「再 forget 一次」蒙混。
 
 ## §3.19 v1.0 LLM 派生层契约（裁决 83–88）与导出登记
@@ -1089,7 +1089,7 @@ Q5 契约覆盖按「导出名必须出现在 docs/」判定，这里逐模块�
 
 ## §3.23 任务账本（v1.2，裁决 118–123）
 
-完整契约见 [`versions/v1.4/docs/SEGMENT-SPEC.md`](../versions/v1.4/docs/SEGMENT-SPEC.md)（磁盘布局、段字段、导出签名、错误码）。
+完整契约见 [`versions/v1.5/docs/SEGMENT-SPEC.md`](../versions/v1.5/docs/SEGMENT-SPEC.md)（磁盘布局、段字段、导出签名、错误码）。
 这里只固化六条不可协商的裁决：
 
 **裁决 118（账本不是 record）**：段存 `$MEMO_HOME/sessions/<taskId>/segments.jsonl`，**永不写进** `items/<scope>.jsonl`。
@@ -1128,7 +1128,7 @@ memo session capture --scope session:<id> [--session-id <id>] [--codex <file>] [
 `~/.gemini/antigravity-cli/conversation_summaries.db`（只读打开）。
 `captureTask` 相应新增注入参数 `claudeProjectsRoot` / `claudeFile` / `agyConversationsRoot` / `agyFile`；
 宿主注册表 `src/session/harnesses.js` 是 kind / 会话 env / 转录根目录的唯一事实源，
-客户端接入面（各 CLI 的配置方式与实测状态）见 `versions/v1.4/configs/clients.json`。
+客户端接入面（各 CLI 的配置方式与实测状态）见 `versions/v1.5/configs/clients.json`。
 
 v1.4.4 新增导出登记（每项一句话职责；实现语义以模块顶部注释为准）：
 
@@ -1552,9 +1552,9 @@ MCP `memory_search` 文本在片段行后加 ` [snippet]`，预算截断时追�
 （`hits/topScore/staleHits/qHash`），新增响应字段不进事件。
 
 **裁决 136（MCP 工具面兼容优先）**：`memo mcp [--surface core|all] [--session-tools]`。
-**默认 `all`（17 个工具）**：v1.4 之前所有客户端都不带参数，改默认会让它们升级后静默少工具，这是兼容性红线。
+**默认 `all`（18 个工具，v1.5 新增 `memory_session_list`）**：v1.4 之前所有客户端都不带参数，改默认会让它们升级后静默少工具，这是兼容性红线。
 `--surface core` 只暴露 `memory_search` / `memory_write` / `memory_brief` 三个（`toolsForSurface`），
-`--surface core --session-tools` 再加 7 个会话工具（共 10）。`tools/list` 与 `tools/call` 共用同一张
+`--surface core --session-tools` 再加 8 个会话工具（共 11）。`tools/list` 与 `tools/call` 共用同一张
 `state.tools` 表：列不出来的工具也调不到。非法 `--surface` 立即 `E_USAGE`，不降级成 `all`。
 
 **裁决 137（Windows 只支持 kernel/CLI）**：Windows 支持真相层/事件/检索/CLI；**adapters 不支持**——
@@ -1620,5 +1620,58 @@ export function toolsForSurface(surface='all', { sessionTools=false }) // -> too
 
 // src/mcp/session-tools.js（既有导出，补登记）
 export function dropService(scope)      // -> void（丢弃该 scope 的缓存 service）
+```
+
+## §3.25 v1.5.0 会话连续性与自动捕获闭环（裁决 138–143）
+
+围绕 issue #316 收敛任务元数据双源分裂、跨会话接力断口、自动捕获漏捕/碎段与 LLM 捕获段→任务记忆物化闭环。
+
+- **裁决 138（统一任务元数据）**：`sessions/<id>.json`（登记表）与 `sessions/<id>/meta.json`（账本元数据）由 `src/session/task-meta.js` 统一读写与同步（`readUnifiedTaskMeta` / `syncTaskMeta` / `listTaskMetas`）。`status` 满足 `closed` 不可逆与 `closing` 关闭期保护（`removeSession` / `archiveTask` 在锁内拒绝 `status === 'closing'`，抛 `E_SESSION_CLOSING`）；`titleHistory` 记录改名生效时间，`briefJson(asOf)` 按历史回放，缺失历史的旧任务在历史查询下 fail-closed 返回 `null`。
+- **裁决 139（跨会话接力与信任边界）**：MCP 新增 `memory_session_list`（总工具数 18，`core --session-tools` 为 11）；主库 `renderBrief` 在存在活跃任务时附 `## 活跃任务库`（`src/render/task-line.js`），无活跃任务时输出逐字节不变；`writeCheckpoint` 默认 `trust:'T2'`，`buildInjection` 仅对 `T0`/`T1` 直接注入原文，其余按 `allowUntrusted` 扣留或围栏包裹；`memory_session_brief` 统一融合最新 8 段 checkpoint、active `decision`/`gotcha` 与安全段；`memory_session_close` 透传 `params._meta`。
+- **裁决 140（精确归属与物理文件排他）**：同一物理转录只能归属一个任务。`src/session/continuity.js` 结合 `hostSessionIds`、`hostSessionFiles`（`normPath` → `dev:ino`）、`autocapture.json` 与 `segments.jsonl`，并在四宿主近邻与 `roots` 下解析绑定文件身份，阻止大小写别名、符号链接、硬链接及删原名后跨任务抢占；`postToolAutoCapture` 与 `startAutoCaptureWatcher` 仅在无歧义单活任务且锁内复核代际（`startedAt`）后登记。
+- **裁决 141（agy 正文步计量与捕获节奏）**：`agyContentBytes` 仅统计正文步（`WHERE step_type IN (14, 15)`），排除大体积工具输出步导致的微段泛滥；旧基线（`metricVersion < 2`）自动迁移至 `metricVersion: 2, size: 0`；`withCaptureTimeout` 隔离外部转录耗时，超时后 `runCloseCapture` 仍独立补写本任务本地安全段。
+- **裁决 142（LLM 捕获段信任安全物化）**：非隔离且通过 `usableSegment(seg, policy)` 现场可疑复检的 `mode==='llm'` 段，其 `decisions`/`gotchas` 经注入回调 `writeSessionRecord` 幂等物化到 `session:<id>`（强制 `trust:'T2'`、`source.agent='capture'`、`tags:['capture','from-segment:<segId>']`），保持 `src/session/**` 对 `src/api/service.js` 零依赖；`write-path.js` 对带 `from-segment:` 的捕获写入采用保留正负号与运算符的严格文本比较，防止异值改写错误合并来源标签。
+- **裁决 143（失效段全链路排除与收官闭环）**：Claude 转录改写识别出 `staleIds` 后立即经 `onStaleIds` 同步上报并在 LLM 抽取前落墓碑；即便墓碑写入 `EIO` 或 LLM 超时，`runCloseCapture` 与 `closeSessionWithPromotion`（持久化 `closingExcludedSegmentIds`）在补写、交接与晋升全链路排除失效段；无手工 checkpoint 时收官交接回落账本 `nextSteps` 并保持原 `trust`/`taint` 单调不升权。
+
+### §3.25.1 v1.5 导出登记
+
+```js
+// src/render/task-line.js
+export function taskLine(task) // -> 单行活跃任务摘要（供 brief 与 inject 复用）
+
+// src/session/task-meta.js
+export function readTaskObject(file)
+export function readUnifiedTaskMeta(memoHome, taskId)
+export function syncTaskMeta({ memoHome, taskId, patch, clock, writeRegistry })
+export function listTaskMetas(memoHome)
+export function safeTaskText(value)
+export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs, policy, excludeIds })
+export function listTaskSummaries(memoHome, { parentScope })
+export function listOpenTaskSummaries(memoHome, { parentScope })
+
+// src/session/segment-view.js
+export function readSegmentFile(file)
+export function usableSegment(seg, policy)
+export function liveSegmentIds(memoHome, taskId, asOfMs, policy, excludeIds)
+export function unsupportedCapture(record, liveIds)
+
+// src/session/continuity.js
+export function readAutoCaptureState(memoHome, taskId, sessionId)
+export function claimedSessionIds(memoHome, except, files)
+export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file, roots)
+export function resolveAutoAttachTask({ memoHome, scope, toolName, result, sessionId })
+export function transcriptRoots(roots)
+export function discoverUnboundRepoSession({ task, allBoundIds, now, maxAgeMs, ...roots })
+
+// src/session/materialize.js
+export async function materializeSegment({ segment, taskId, writeSessionRecord, signal, checkActive, policy })
+
+// src/session/auto-capture.js / capture.js / cli-support.js / expand.js（新增与既有导出补登记）
+export function resolveCallMetaSource(meta, harness)
+export function withCaptureTimeout(fn, timeoutMs)
+export function extractSegment({ turns, fromSeq, toSeq, mode, llmPort, signal, policy, anchor, source })
+export async function forgetStaleRecords(service, { scope, segmentIds, checkActive })
+export async function runCloseCapture({ service, memoHome, taskId, callMeta, env, policy, timeoutMs, maybeImpl })
+export function expandSegment({ memoHome, taskId, segmentId, ...roots })
 ```
 

@@ -1,9 +1,9 @@
 # 05 · 研发流程：文档先行 → TDD → 多 Agent 审核 → 门禁
 
 > doc-kind: manual
-> doc-version: 1.4
-> verified-at: 2026-11-14
-> verified-against: versions/CURRENT（v1.4 / 1.4.0）
+> doc-version: 1.5
+> verified-at: 2026-12-21
+> verified-against: versions/CURRENT（v1.5 / 1.5.0）
 
 
 ## 1. 角色
