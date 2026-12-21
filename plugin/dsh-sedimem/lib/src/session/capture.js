@@ -380,7 +380,7 @@ export function extractSegment({
   return extractRules({ turns, fromSeq, toSeq, policy, anchor, source });
 }
 
-// Claude rewind/compact 后，先写完新段再撤下失效段。单条失败返回清单，下次捕获即使零新段也重试。
+// Claude rewind/compact 后，先撤下失效段再抽取新段。单条失败返回清单，下次捕获即使零新段也重试。
 async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forgetStaleRecords, checkActive }) {
   const errors = [];
   const removed = [];
@@ -397,8 +397,8 @@ async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forge
     }
   }
   if (removed.length && forgetStaleRecords) {
-    checkActive?.();
     try {
+      checkActive?.();
       await forgetStaleRecords({ scope: 'session:' + taskId, segmentIds: removed, checkActive });
     } catch (e) {
       errors.push({ id: removed.join(','), code: e.code ?? 'E_FORGET_STALE', message: e.message });
@@ -407,16 +407,13 @@ async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forge
   return errors;
 }
 
-/**
- * 从四宿主按文件或会话 id 捕获未覆盖的区间。返回 created、skipped、segments、staleTombstoneErrors。
- * agy 无正文时附 sourceStats。注入 writeSessionRecord 时另附 materialized 和 materializeErrors。
- */
+// 四宿主增量捕获。dryRun 只计划和抽取，不撤回或写入。
 export async function captureTask({
   memoHome, taskId, cwd, mode = 'rules', llmPort, dryRun = false,
   sessionId, sessionsRoot, policy = defaultPolicy, clock = systemClock, maxTurnsPerSegment,
   sourceKind = 'dsh', codexSessionsRoot, codexFile, claudeProjectsRoot, claudeFile,
   agyConversationsRoot, agyFile, writeSessionRecord, forgetStaleRecords, captureOnClose = false,
-  signal, checkActive, allowCreate,
+  signal, checkActive, allowCreate, onStaleIds,
 } = {}) {
   for (const [name, v] of [['memoHome', memoHome], ['taskId', taskId], ['cwd', cwd]]) {
     if (typeof v !== 'string' || v === '') throw coded('E_INVALID_ARG', `captureTask: ${name} 必填`);
@@ -465,10 +462,12 @@ export async function captureTask({
     origin.anchorTurns = turnsWithSeq(tx.turns);
   }
   const staleIds = sourceKind === 'claude' ? staleSegmentIds(origin) : [];
+  if (staleIds.length) onStaleIds?.(staleIds);
   const plans = planSegments({ turns: tx.turns, covered: coveredSeqs(origin), maxTurnsPerSegment });
   const materialization = typeof writeSessionRecord === 'function'
     ? { materialized: 0, materializeErrors: [] } : null;
   const retire = () => tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forgetStaleRecords, checkActive: guard });
+  const staleTombstoneErrors = !dryRun && staleIds.length ? await retire() : [];
   const materialize = async segment => {
     const { written, errors } = await materializeSegment({
       segment, taskId, writeSessionRecord, signal, checkActive: guard, policy,
@@ -514,7 +513,6 @@ export async function captureTask({
     }
     segments.push(segment);
   }
-  const staleTombstoneErrors = !dryRun && staleIds.length ? await retire() : [];
   const result = { created, skipped: plans.length ? 0 : 1, segments, staleTombstoneErrors, ...(staleIds.length ? { staleIds } : {}), ...materialization };
   if (!plans.length && sourceKind === 'agy') {
     const { incompleteSteps = 0, systemSteps = 0, unknownTypes = [], badPayloads = 0 } = tx;

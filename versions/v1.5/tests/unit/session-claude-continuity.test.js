@@ -403,9 +403,10 @@ test('B9 rewind：删尾 2 条（含末 turn uuid）再追加 2 条新 uuid → 
     // B10：失效旧段打墓碑（reason transcript-rewritten）——原行字节级保留，只追加一行墓碑
     const after = readFileSync(segmentsFile(home, taskId), 'utf8');
     const lines = after.split('\n').filter((l) => l.trim() !== '');
-    assert.equal(lines.length, 3, '旧段行 + 新段行 + 1 行墓碑（append-only 历史）');
+    assert.equal(lines.length, 3, '旧段行 + 1 行墓碑 + 新段行（append-only 历史）');
     assert.ok(after.startsWith(before), '旧段那行字节级原样保留');
-    const tomb = JSON.parse(lines[2]);
+    const tomb = JSON.parse(lines[1]);
+    assert.equal(JSON.parse(lines[2]).id, second.segments[0].id);
     assert.equal(tomb.kind, 'segment-tombstone');
     assert.equal(tomb.id, segs1[0].id, '墓碑指向失效旧段');
     assert.equal(tomb.reason, 'transcript-rewritten');
@@ -447,7 +448,7 @@ test('B10 rewind 后的读路径：brief.decisions 只剩新决定（旧行不�
     const after = readFileSync(segmentsFile(home, taskId), 'utf8');
     assert.ok(after.startsWith(before), 'segments.jsonl 旧行字节级原样');
     const lines = after.split('\n').filter((l) => l.trim() !== '');
-    assert.equal(lines.length, 3, '旧段行 + 新段行 + 1 行墓碑');
+    assert.equal(lines.length, 3, '旧段行 + 1 行墓碑 + 新段行');
     const { readIndex } = await import('../../src/session/ledger.js');
     const idx = readIndex({ memoHome: home, taskId });
     assert.equal(idx.segments.length, 1, 'index 不再含失效旧段');
@@ -481,8 +482,8 @@ test('B9 compact：首条记录被替换（generation 变）+ 追加新发言 �
     assert.deepEqual(second.segments.map((s) => [s.fromSeq, s.toSeq]), [[1, 6]], '新代际从头计数，追加的发言也进段');
     assert.equal(second.segments[0].anchor.generation, NEW_U0);
     const after = readFileSync(segmentsFile(home, taskId), 'utf8');
-    // B10：旧段打墓碑后，读视图只剩新段；磁盘上是旧段行 + 新段行 + 1 行墓碑
-    assert.equal(after.split('\n').filter((l) => l.trim() !== '').length, 3, '旧段行保留 + 新段行 + 1 行墓碑');
+    // B10：旧段打墓碑后，读视图只剩新段；磁盘上是旧段行 + 1 行墓碑 + 新段行
+    assert.equal(after.split('\n').filter((l) => l.trim() !== '').length, 3, '旧段行保留 + 1 行墓碑 + 新段行');
     assert.ok(after.startsWith(before), '旧段未被改写');
     assert.deepEqual(readSegments({ memoHome: home, taskId }).segments.map((x) => x.id),
       [second.segments[0].id], '读视图只剩新段');
@@ -669,4 +670,57 @@ test('R3 Claude 墓碑 EIO 后补写、交接和重试晋升均排除失效段',
   assert.match(handoff, /新步骤/);
   assert.doesNotMatch(handoff + JSON.stringify([...main._records.values()]), /旧决定|漏写内容|旧摘要|旧步骤/);
   assert.equal(readUnifiedTaskMeta(memoHome, taskId).meta.status, 'closed');
+});
+
+for (const fail of [false, true]) test('R4 Claude 超时排除失效段 ' + (fail ? '墓碑 EIO' : '墓碑成功'), async t => {
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { serviceFactory } = await import('../support/session-factory.js');
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const { runCloseCapture, closeSessionWithPromotion } = await import('../../src/session/cli-support.js');
+  const { syncTaskMeta } = await import('../../src/session/task-meta.js');
+  const memoHome = mkdtempSync(path.join(tmpdir(), 'memo-rewind-timeout-'));
+  t.after(() => rmSync(memoHome, { recursive: true, force: true }));
+  const taskId = 'rewind', scope = 'session:rewind';
+  syncTaskMeta({ memoHome, taskId, patch: { repo: CWD, parentScope: 'repo:main' } });
+  const service = await serviceFactory({ memoHome, scope });
+  const main = await serviceFactory({ memoHome, scope: 'repo:main' });
+  t.after(() => Promise.all([service.close(), main.close()]));
+  const file = path.join(memoHome, SID_B + '.jsonl');
+  writeFileSync(file, cl('old', 'user', '旧问题') + '\n');
+  await appendSegment({ memoHome, taskId, segment: {
+    id: 's1', mode: 'llm', fromSeq: 1, toSeq: 2, anchor: { path: file, generation: 'old', fromSeq: 1, toSeq: 2 },
+    source: { kind: 'claude', sessionId: SID_B, path: file }, summary: '旧摘要', decisions: ['旧决定'], nextSteps: ['旧步骤'],
+  } });
+  writeFileSync(file, cl('new', 'user', '重写后的问题') + '\n');
+  const events = [];
+  const append = fs.appendFileSync;
+  const mock = t.mock.method(fs, 'appendFileSync', (target, data, ...rest) => {
+    if (target === segmentsFile(memoHome, taskId) && JSON.parse(data).kind === 'segment-tombstone') {
+      events.push('retire');
+      if (fail) throw Object.assign(new Error('墓碑追加失败'), { code: 'EIO' });
+    }
+    return append(target, data, ...rest);
+  });
+  syncBuiltinESMExports();
+  let capture;
+  try {
+    capture = await runCloseCapture({ memoHome, taskId, service, env: {}, timeoutMs: 50,
+      maybeImpl: args => maybeAutoCapture({ ...args, ...b9Task(memoHome, taskId, file), claudeRoot: memoHome,
+        policy: { session: { ledger: { llmMode: 'llm' } } },
+        llmPort: { ready: true, complete() { events.push('llm'); return new Promise(() => {}); } } }),
+    });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(capture.autoCapture.reason, 'timeout');
+  const result = await closeSessionWithPromotion({ memoHome, taskId, service, scope, main,
+    closedAt: () => new Date().toISOString(), excludeSegmentIds: capture.staleIds });
+  assert.deepEqual(capture.staleIds, ['s1']);
+  assert.equal(capture.autoCapture.materialized, 0);
+  assert.deepEqual(events, ['retire', 'llm']);
+  assert.equal(readSegments({ memoHome, taskId }).segments.some(s => s.id === 's1'), fail);
+  assert.deepEqual(result.promoted, []);
+  assert.doesNotMatch(readFileSync(result.handoffPath, 'utf8') + JSON.stringify([...main._records.values()]), /旧决定|旧步骤|旧摘要/);
 });

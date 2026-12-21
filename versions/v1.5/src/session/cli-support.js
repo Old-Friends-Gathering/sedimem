@@ -59,6 +59,7 @@ export async function runCloseCapture({
       return service.write(record, { checkActive: guard });
     };
   };
+  const discoveredStale = new Set();
   let autoCapture = { ran: false, reason: 'ambiguous-harness' };
   try {
     const harness = detectHarnessEnv(env);
@@ -66,6 +67,7 @@ export async function runCloseCapture({
       await service.refreshView();
       autoCapture = await withCaptureTimeout(signal => maybeImpl({
         memoHome, taskId, captureOnClose: true, force: true, signal, policy, env,
+        onStaleIds: ids => { for (const id of ids) discoveredStale.add(id); },
         writeSessionRecord: writer(signal), forgetStaleRecords: args => forgetStaleRecords(service, args),
         ...(resolveCallMetaSource(callMeta, harness) ?? { sessionId: harness?.sessionId || undefined }),
         ...(harness ? { harnessKind: harness.kind } : {}),
@@ -74,7 +76,8 @@ export async function runCloseCapture({
   } catch (e) {
     autoCapture = { ran: false, reason: 'error', code: e.code ?? 'E_CAPTURE_FAILED', message: e.message };
   }
-  const staleIds = [...new Set(autoCapture.staleIds ?? [])];
+  const staleIds = [...new Set([...discoveredStale, ...(autoCapture.staleIds ?? [])])];
+  if (staleIds.length) autoCapture.materialized ??= 0;
   if (task?.status === 'open') {
     const checkActive = () => {
       const live = readUnifiedTaskMeta(memoHome, taskId)?.meta;

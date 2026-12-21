@@ -4,9 +4,9 @@ import path from 'node:path';
 import { parseJsonl } from '../core/jsonl.js';
 import { readTaskObject, listTaskMetas } from './task-meta.js';
 import { harnessByKind } from './harnesses.js';
-import { codexIdFromPath, codexRollouts, cwdToSessionSlug, matchesTranscript, normPath, safeDirs } from './transcript.js';
-import { findLatestClaudeTranscript } from './transcript-claude.js';
-import { agyActivityTime, agyContentBytes, agySummariesDb, agyWorkspaceFiles, hasAgyUserTurn } from './transcript-agy.js';
+import { codexIdFromPath, codexRollouts, cwdToSessionSlug, findCodexRolloutById, matchesTranscript, normPath, safeDirFiles, safeDirs } from './transcript.js';
+import { findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
+import { agyActivityTime, agyContentBytes, agySummariesDb, agyWorkspaceFiles, findAgyConversationById, hasAgyUserTurn } from './transcript-agy.js';
 
 const sessionTask = scope => /^session:([a-z0-9][a-z0-9._-]{0,63})$/.exec(scope ?? '')?.[1];
 const validId = id => typeof id === 'string' && id.trim() && id.length <= 200 && !/[\/\\\r\n\0]/.test(id);
@@ -19,6 +19,13 @@ export function readAutoCaptureState(memoHome, taskId, sessionId) {
   return state.sessionId === sessionId ? state : null;
 }
 
+function inode(file) {
+  try {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  } catch { return null; }
+}
+
 function* sourceIds(entry, files) {
   yield entry?.sessionId;
   yield entry?.source?.sessionId;
@@ -27,8 +34,8 @@ function* sourceIds(entry, files) {
     const file = normPath(raw);
     if (files && !files.has(file)) {
       files.add(file);
-      const st = statSync(file, { bigint: true, throwIfNoEntry: false });
-      if (st) files.add(`${st.dev}:${st.ino}`);
+      const key = inode(file);
+      if (key) files.add(key);
     }
     if (path.basename(file) === 'session.v4.jsonl.zstd') yield path.basename(path.dirname(file));
     else if (file.endsWith('.db')) yield path.basename(file, '.db');
@@ -38,7 +45,14 @@ function* sourceIds(entry, files) {
 
 // 一次性捕获不改变主绑定。旧任务可能只剩基线或段，撤回正文也不转让转录。
 function* claimedIds(memoHome, except, files) {
-  for (const task of listTaskMetas(memoHome)) if (task.id !== except) yield* task.hostSessionIds;
+  for (const task of listTaskMetas(memoHome)) {
+    if (task.id === except) continue;
+    yield* task.hostSessionIds;
+    if (files) for (const [file, key] of Object.entries(task.hostSessionFiles ?? {})) {
+      files.add(key);
+      yield* sourceIds({ file }, files);
+    }
+  }
   const root = path.join(memoHome, 'sessions');
   for (const id of safeDirs(root)) {
     if (id === except) continue;
@@ -59,12 +73,38 @@ export function claimedSessionIds(memoHome, except, files) {
   return new Set([...claimedIds(memoHome, except, files)].filter(validId).map(id => id.trim()));
 }
 
-export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file) {
+// 仅绑定的旧任务没有文件基线。先查近邻，再按各宿主的目录布局查其它项目。
+function* boundFiles(ids, file, { claudeRoot, codexRoot, agyRoot, sessionsRoot }) {
+  const dir = path.dirname(file), name = path.basename(file);
+  const safeIds = [...ids].filter(id => id !== '.' && id !== '..');
+  const rollouts = name.startsWith('rollout-') && name.endsWith('.jsonl') ? safeDirFiles(dir) : [];
+  const dsh = 'session.v4.jsonl.zstd';
+  for (const id of safeIds) {
+    if (name.endsWith('.jsonl')) yield path.join(dir, id + '.jsonl');
+    for (const n of rollouts) if (n.endsWith('-' + id + '.jsonl')) yield path.join(dir, n);
+    if (name.endsWith('.db')) yield path.join(dir, id + '.db');
+    if (name === dsh) yield path.join(path.dirname(dir), id, dsh);
+  }
+  const slugs = sessionsRoot ? safeDirs(sessionsRoot) : [];
+  for (const id of safeIds) {
+    if (claudeRoot) yield findClaudeTranscriptById(claudeRoot, id);
+    if (codexRoot) yield findCodexRolloutById(codexRoot, id);
+    if (agyRoot) yield findAgyConversationById(agyRoot, id);
+    for (const slug of slugs) yield path.join(sessionsRoot, slug, id, dsh);
+  }
+}
+
+export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file, roots) {
   if (!file) return !!validId(sessionId) && claimedSessionIds(memoHome, taskId).has(sessionId.trim());
   const files = new Set(), target = new Set();
   const ids = claimedSessionIds(memoHome, taskId, files);
   for (const id of sourceIds({ sessionId, file }, target)) if (validId(id) && ids.has(id.trim())) return true;
-  return [...target].some(key => files.has(key));
+  for (const key of target) if (files.has(key)) return true;
+  if (!ids.size) return false;
+  for (const candidate of boundFiles(ids, file, roots ?? {})) {
+    if (candidate && (target.has(normPath(candidate)) || target.has(inode(candidate)))) return true;
+  }
+  return false;
 }
 
 export function resolveAutoAttachTask({ memoHome, scope, toolName, result, sessionId }) {

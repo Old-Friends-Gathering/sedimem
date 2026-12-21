@@ -31,7 +31,6 @@ const DEFAULTS = Object.freeze({
   cwdFallbackMaxAgeMs: 90_000, discoveryMaxAgeMs: 3_600_000,
 });
 
-/** 会触发挂车检查的工具（memory_session_close 的捕获走 handler 内部，不在挂车层）。 */
 export const OFF_FILE = 'autocapture.off';
 
 export function autoCaptureOff(memoHome) {
@@ -90,23 +89,17 @@ export function probeTranscript({ cwd, sessionsRoot, sessionId }) {
   return best;
 }
 
-/** 探测宿主转录文件的 stat（不存在返回 null）：sessionId 提取与 kind 因宿主而异（codex/claude 同构）。 */
 function probeHostStat(file, idFromPath, kind) {
   if (!file) return null;
   try {
-    const st = statSync(file);
-    return { mtimeMs: st.mtimeMs, size: st.size, sessionId: idFromPath(file), file, kind };
-  } catch {
-    return null;
-  }
+    const { mtimeMs, size } = statSync(file);
+    return { mtimeMs, size, sessionId: idFromPath(file), file, kind };
+  } catch { return null; }
 }
 
-/** 探测 Codex rollout 的 stat（不存在返回 null）。 */
 export const probeCodexTranscript = ({ file } = {}) => probeHostStat(file, codexIdFromPath, 'codex');
 
 export { codexIdFromPath } from './transcript.js';
-
-/** 探测 Claude Code 转录的 stat（不存在返回 null）。 */
 export const probeClaudeTranscript = ({ file } = {}) => probeHostStat(file, claudeSessionIdFromPath, 'claude');
 
 /** 从转录文件名取 Claude session id（<uuid>.jsonl）；找不到就返回去扩展名的 basename。 */
@@ -123,13 +116,9 @@ export function probeAgyConversation({ file } = {}) {
     const size = agyContentBytes(file);
     if (size === null) return null;
     return { mtimeMs, size, sessionId: path.basename(file, '.db'), file, kind: 'agy' };
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
-/** 按宿主 kind 分发的三个小助手（codex / claude / agy 同构；dsh 走 probeTranscript 的 cwd slug 路径）。
- * resolveSessionSource / scanHostCwdTranscript / maybeAutoCapture 三处共用同一套「找文件 → 探测 → 组装」。 */
 function probeHostTranscript(kind, { file, cwd, sessionsRoot, sessionId } = {}) {
   if (kind === 'codex') return probeCodexTranscript({ file });
   if (kind === 'claude') return probeClaudeTranscript({ file });
@@ -236,7 +225,7 @@ function scanHostCwdTranscript(kind, { cwd, now, maxAgeMs, ...roots }) {
 export async function maybeAutoCapture({
   memoHome, taskId, cwd, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
   captureTaskImpl, writeSessionRecord, forgetStaleRecords, signal, probe, force = false, requireLedger = true, captureOnClose = false, llmPort, harnessKind,
-  sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now, env = process.env,
+  onStaleIds, sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now, env = process.env,
 } = {}) {
   try {
     if (captureOnClose && !captureOnCloseEnabled(policy)) return { ran: false, reason: 'capture-on-close-disabled' };
@@ -275,7 +264,7 @@ export async function maybeAutoCapture({
     const resolvedFile = resolved?.file ?? tx?.file ?? file;
     const canonicalFile = resolvedFile ? normPath(resolvedFile) : undefined;
     const targetId = sid ?? tx?.sessionId;
-    const owned = () => isSessionOwnedByOtherTask(memoHome, taskId, targetId, canonicalFile);
+    const owned = () => isSessionOwnedByOtherTask(memoHome, taskId, targetId, canonicalFile, roots);
     if (owned()) return { ran: false, reason: 'session-owned-by-other-task', created: 0 };
     if (tx?.sessionId && tx.sessionId !== targetId) return { ran: false, reason: 'session-id-mismatch' };
     const state = readAutoCaptureState(memoHome, taskId, targetId);
@@ -315,7 +304,7 @@ export async function maybeAutoCapture({
     checkActive();
     const res = await impl({
       memoHome, taskId, cwd, mode, sessionId: targetId, policy, captureOnClose,
-      checkActive, signal, allowCreate: false, forgetStaleRecords,
+      checkActive, signal, allowCreate: false, forgetStaleRecords, onStaleIds,
       sourceKind: kind,
       ...(kind === 'dsh' ? { sessionsRoot } : {}),
       ...(writeSessionRecord ? { writeSessionRecord } : {}),
@@ -401,10 +390,10 @@ export async function postToolAutoCapture({ state, toolName, args, meta, result,
       const file = source.agyFile ?? overrides.claudeFile ?? overrides.codexFile ?? overrides.agyFile
         ?? overrides.probe?.file ?? resolveSessionSource({ ...roots, cwd, sessionId: sid })?.file;
       const registered = await withLock(memoHome, () => {
-        if (isSessionOwnedByOtherTask(memoHome, taskId, sid, file)) return false;
+        if (isSessionOwnedByOtherTask(memoHome, taskId, sid, file, roots)) return false;
         const latest = readUnifiedTaskMeta(memoHome, taskId)?.meta;
         if (latest?.status !== 'open' || latest.startedAt !== task.startedAt) return false;
-        return rememberSession({ memoHome, taskId, hostSessionId: sid, expectedStartedAt: task.startedAt }).ids.includes(sid);
+        return rememberSession({ memoHome, taskId, file, hostSessionId: sid, expectedStartedAt: task.startedAt }).ids.includes(sid);
       });
       if (!registered) return null;
     } else {
@@ -431,9 +420,6 @@ export async function postToolAutoCapture({ state, toolName, args, meta, result,
   }
 }
 
-
-// ===== 周期扫描（v1.4.1）：不依赖 memory_* 工具调用，后台按转录增长触发 =====
-
 const WATCHER_PID_NAME = 'autocapture-watch.pid';
 
 /** 任一份元数据已关闭就排除，纯账本/纯登记文件均可被发现。 */
@@ -444,11 +430,8 @@ export function listOpenTaskIds(memoHome) {
 function acquireWatcherPid(memoHome) {
   const file = path.join(memoHome, WATCHER_PID_NAME);
   const readPid = () => {
-    try {
-      return Number.parseInt(readFileSync(file, 'utf8').trim(), 10);
-    } catch {
-      return NaN;
-    }
+    try { return Number.parseInt(readFileSync(file, 'utf8').trim(), 10); }
+    catch { return NaN; }
   };
   try {
     mkdirSync(memoHome, { recursive: true });
@@ -463,14 +446,12 @@ function acquireWatcherPid(memoHome) {
   }
 }
 
-/**
- * 启动周期扫描（单例）。每个 tick 对每个 open 任务调用 maybeAutoCapture。
- * 返回 { started, stop }；started=false 表示已有存活 watcher 或 disabled。
- */
+// 周期扫描与挂车共用增量守卫，PID 文件保证单例。
 export function startAutoCaptureWatcher({
   memoHome = MEMO_HOME, intervalMs = 60_000, policy = defaultPolicy, clock = systemClock,
   log = () => {}, maybeImpl = maybeAutoCapture, pidFile, writeSessionRecord, forgetStaleRecords, roots, discover = true,
 } = {}) {
+  roots = transcriptRoots(roots);
   const pol = autoCapturePolicy(policy);
   if (!pol.enabled) return { started: false, reason: 'disabled', stop: () => {} };
   if (autoCaptureOff(memoHome)) return { started: false, reason: 'disabled-by-file', stop: () => {} };
@@ -519,7 +500,7 @@ export function startAutoCaptureWatcher({
         for (const sid of ids) {
           const live = readUnifiedTaskMeta(memoHome, taskId)?.meta;
           if (stopped || live?.status !== 'open' || live.startedAt !== task.startedAt) break;
-          if (live.hostSessionIds.includes(sid) && !isSessionOwnedByOtherTask(memoHome, taskId, sid)) await capture(sid);
+          if (live.hostSessionIds.includes(sid) && !isSessionOwnedByOtherTask(memoHome, taskId, sid, undefined, roots)) await capture(sid);
         }
         if (!cwd) continue;
         if (stopped || !discover || !keys(task).every(key => counts.get(key) === 1)) continue;
@@ -536,8 +517,8 @@ export function startAutoCaptureWatcher({
               || latest.parentScope !== task.parentScope || (latest.repo || latest.cwd) !== cwd) return false;
           const group = keys(task);
           if (current.some(t => t.id !== taskId && t.status === 'open' && keys(t).some(k => group.includes(k)))) return false;
-          if (isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file)) return false;
-          return rememberSession({ memoHome, taskId, hostSessionId: sessionId, expectedStartedAt: task.startedAt }).added;
+          if (isSessionOwnedByOtherTask(memoHome, taskId, sessionId, file, roots)) return false;
+          return rememberSession({ memoHome, taskId, file, hostSessionId: sessionId, expectedStartedAt: task.startedAt }).added;
         });
         if (!added) continue;
         allBoundIds.add(sessionId);

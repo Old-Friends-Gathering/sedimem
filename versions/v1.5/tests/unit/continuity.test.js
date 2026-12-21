@@ -549,3 +549,48 @@ test('R3 B2 挂车和 watcher 登记前核对旧段的 DSH 硬链', async t => {
   assert.deepEqual(await tick(f), []);
   assert.deepEqual(readBoundSessionIds(f.memoHome, 'demo'), []);
 });
+
+for (const mode of ['同目录 claudeRoot', '仅 claudeFile', '跨项目 claudeRoot', '绑定后删除原名']) {
+  test('R4 B2 仅绑定拒绝异名硬链接 ' + mode, async t => {
+    const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+    const { memoHome, register, roots: { claudeRoot }, put } = fixture(t);
+    register('first');
+    register('second');
+    const file = put(join(claudeRoot, 'proj1', 'a.jsonl'), 0, JSON.stringify({
+      type: 'user', cwd: task.repo, message: { role: 'user', content: '检查硬链接' },
+    }) + '\n');
+    const claudeFile = join(claudeRoot, mode.startsWith('跨项目') ? 'proj2' : 'proj1', 'b.jsonl');
+    mkdirSync(dirname(claudeFile), { recursive: true });
+    linkSync(file, claudeFile);
+    const remove = mode === '绑定后删除原名';
+    bindSession({ memoHome, taskId: 'first', hostSessionId: 'a', ...(remove ? { file } : {}) });
+    if (remove) rmSync(file);
+    for (const name of ['autocapture.json', 'segments.jsonl']) {
+      assert.equal(existsSync(join(memoHome, 'sessions', 'first', name)), false);
+    }
+    const result = await maybeAutoCapture({
+      memoHome, taskId: 'second', sessionId: 'b', sourceKind: 'claude', clock, force: true,
+      ...(mode.includes('claudeRoot') ? { claudeRoot } : { claudeFile }),
+    });
+    assert.deepEqual(result, { ran: false, reason: 'session-owned-by-other-task', created: 0 });
+    assert.equal(existsSync(join(memoHome, 'sessions', 'second', 'autocapture.json')), false);
+  });
+}
+
+for (const host of ['codex', 'dsh', 'agy']) test('R4 B2 仅绑定近邻和跨目录硬链接 ' + host, async t => {
+  const { isSessionOwnedByOtherTask } = await load();
+  const { memoHome, register, roots, put } = fixture(t);
+  register('first');
+  bindSession({ memoHome, taskId: 'first', hostSessionId: SID });
+  const file = (dir, id) => host === 'dsh' ? join(dir, id, 'session.v4.jsonl.zstd')
+    : host === 'agy' ? join(dir, id + '.db') : join(dir, 'rollout-2026-11-19-' + id + '.jsonl');
+  const dir = host === 'dsh' ? join(roots.sessionsRoot, 'slug') : host === 'agy' ? roots.agyRoot
+    : join(roots.codexRoot, '2026', '11', '19');
+  const old = put(file(dir, SID), 0);
+  for (const nearby of [true, false]) {
+    const alias = file(nearby ? dir : join(memoHome, 'elsewhere'), SID_OLD);
+    mkdirSync(dirname(alias), { recursive: true });
+    linkSync(old, alias);
+    assert.equal(isSessionOwnedByOtherTask(memoHome, 'second', SID_OLD, alias, nearby ? undefined : roots), true);
+  }
+});
