@@ -1,0 +1,8 @@
+{"type":"user","uuid":"wu-001","timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":"<system-reminder>\n这里是宿主注入的运行时提醒（合成，非真实内容）。\n</system-reminder>"}}
+{"type":"user","uuid":"wu-002","timestamp":"2026-12-01T10:00:01.000Z","message":{"role":"user","content":"<system-reminder>\na\n</system-reminder>\n把端口改成 8081"}}
+{"type":"user","uuid":"wu-003","timestamp":"2026-12-01T10:00:02.000Z","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
+{"type":"user","uuid":"wu-004","timestamp":"2026-12-01T10:00:03.000Z","message":{"role":"user","content":"<task-notification>合成：后台任务已完成</task-notification>"}}
+{"type":"user","uuid":"wu-005","timestamp":"2026-12-01T10:00:04.000Z","message":{"role":"user","content":"<local-command-stdout>ok</local-command-stdout>"}}
+{"type":"user","uuid":"wu-006","timestamp":"2026-12-01T10:00:05.000Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>x</system-reminder>"},{"type":"text","text":"真实问题"},{"type":"tool_result","tool_use_id":"toolu_synthetic_009","content":"synthetic"}]}}
+{"type":"assistant","uuid":"wa-001","timestamp":"2026-12-01T10:00:06.000Z","message":{"role":"assistant","content":[{"type":"text","text":"回答：即使含 <system-reminder>x</system-reminder> 也不该被过滤。"}]}}
+{"type":"user","uuid":"wu-007","timestamp":"2026-12-01T10:00:07.000Z","message":{"role":"user","content":"普通用户发言，无任何包装。"}}

@@ -1,0 +1,2 @@
+{"type":"user","uuid":"u-101","timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":"把多宿主注册表收拢成一个模块，后续接新宿主只加一项。"}}
+{"type":"assistant","uuid":"a-101","timestamp":"2026-12-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"下一步：新增 harnesses.js，把 DSH、Codex、Claude 三个宿主登记进 HARNESSES。"}]}}
