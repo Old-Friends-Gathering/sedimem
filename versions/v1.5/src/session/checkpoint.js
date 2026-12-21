@@ -143,13 +143,14 @@ export async function writeCheckpoint({ service, scope, checkpoint, compactionId
     predicate: 'checkpoint',
     value,
     scope: service.scope,
-    source: { agent: 'cli' },
+    source: { agent: 'cli' }, trust: 'T2',
   }, { clock: service.clock });
   let supersededCount = 0;
   await withLock(service.memoHome, async () => {
     service._inScopeLock = true;
     try {
       await service._refreshIncremental();
+      assertSessionOpen(service.memoHome, targetScope);
       // arch 严重项 S1（checkpoint 不关旧版本）：追加新 checkpoint 前，把既有 active 的
       // checkpoint 记录 supersede（status='superseded' + validTo=新记录.validFrom），
       // 保证同 slot 只有 1 条 active，brief 不被 N 行重复 checkpoint 淹没。

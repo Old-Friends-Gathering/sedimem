@@ -264,7 +264,7 @@ export async function buildInjection(
             const task = tasks.get(id);
             const verified = task && neutraliseFence(taskLine(task)) === line;
             if (verified && task.checkpointRecordId) recordIds.push(task.checkpointRecordId);
-            if (verified && ['T0', 'T1'].includes(task.checkpointTrust)) {
+            if (verified && (task.checkpointTrust === 'T0' || task.checkpointTrust === 'T1')) {
               units.push(line);
             } else if (allowUntrusted) {
               units.push({ text: line, nonce: deriveNonce(packHashOf(line), asOfIso) });

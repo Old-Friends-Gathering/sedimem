@@ -103,6 +103,29 @@ test('内嵌副本与 versions/CURRENT 哈希一致（防漂移，issue #241）'
   }
 });
 
+for (const trust of ['T2', 'T3']) test('插件 pre-step 默认扣留活跃任务 checkpoint ' + trust, async t => {
+  const { buildInjection } = await import('../lib/pre-step.js');
+  const { itemsFileName, briefFileName } = await import('../lib/paths-core.js');
+  const { rmSync } = await import('node:fs');
+  const memoHome = mkdtempSync(path.join(tmpdir(), 'plugin-inject-'));
+  t.after(() => rmSync(memoHome, { recursive: true, force: true }));
+  for (const dir of ['sessions', 'brief', 'items']) mkdirSync(path.join(memoHome, dir));
+  const scope = 'repo:test';
+  writeFileSync(path.join(memoHome, 'sessions', 'demo.json'), JSON.stringify({
+    id: 'demo', title: '接力', parentScope: scope, status: 'open',
+  }));
+  writeFileSync(path.join(memoHome, 'items', itemsFileName('session:demo')), JSON.stringify({
+    id: 'cp', trust, status: 'active', kind: 'state', subject: 'session', predicate: 'checkpoint',
+    createdAt: new Date().toISOString(), value: JSON.stringify({ currentState: '未验证正文', nextSteps: ['秘密步骤'] }),
+  }) + '\n');
+  writeFileSync(path.join(memoHome, 'brief', briefFileName(scope)),
+    '## 活跃任务库\n· session:demo 接力｜状态：未验证正文｜下一步：秘密步骤\n');
+  const built = await buildInjection({ memoHome, scope, allowUntrusted: false });
+  assert.doesNotMatch(built.text, /未验证正文|秘密步骤/);
+  assert.ok(built.audit.trust.untrustedWithheld > 0);
+  assert.ok(built.audit.recordIds.includes('cp'));
+});
+
 test('外部模式：observerUrl 活着时直接代理、不启子进程', { timeout: 30000 }, async () => {
   // 假外部观察台：直接用内嵌 observer-entry 起一个（同一份代码，仅充当“已运行的系统”）
   const memoHome = seedMemoHome();

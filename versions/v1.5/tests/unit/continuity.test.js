@@ -157,7 +157,7 @@ async function tick(f, options = {}) {
   const watcher = startAutoCaptureWatcher({
     memoHome: f.memoHome, roots: f.roots, clock, maybeImpl: async args => { calls.push(args); }, ...options,
   });
-  try { await setImmediate(); } finally { watcher.stop(); }
+  try { await watcher.initialScan; } finally { watcher.stop(); }
   return calls;
 }
 
@@ -221,8 +221,11 @@ test('升级后 agy 旧基线含工具输出时重新校准，后续正文过阈
     memoHome: f.memoHome, taskId: task.id, sessionId: SID, sourceKind: 'agy', ...f.roots, clock,
     probe: { size, mtimeMs: now, sessionId: SID }, policy: {}, captureTaskImpl: async () => ({ created: 1 }),
   });
-  assert.equal((await check(500)).ran, false);
-  assert.equal(readAutoCaptureState(f.memoHome, task.id, SID).size, 500);
+  assert.equal((await check(100_000)).ran, false);
+  const baseline = readAutoCaptureState(f.memoHome, task.id, SID);
+  assert.equal(baseline.size, 0);
+  assert.equal(baseline.metricVersion, 2);
+  assert.equal(baseline.lastSuccessAt, now - 100_000);
   assert.equal((await check(140_000)).reason, 'threshold-reached');
 });
 
@@ -377,4 +380,114 @@ test('M8 旧全表基线迁到真实零字节，下一次增长从零开始', as
   assert.equal(baseline.metricVersion, 2);
   assert.equal(baseline.size, 0);
   assert.equal((await check(140000)).reason, 'threshold-reached');
+});
+
+test('B2 首次收官竞争同一转录只允许一个任务执行，无段也保留归属', async t => {
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  f.register('demo');
+  f.register('other');
+  f.codex();
+  const calls = [];
+  const run = taskId => maybeAutoCapture({ ...f.roots, memoHome: f.memoHome, taskId, clock,
+    sessionId: codexId, force: true, captureOnClose: true,
+    captureTaskImpl: async () => { calls.push(taskId); await setImmediate(); return { created: 0 }; } });
+  const results = await Promise.all(['demo', 'other'].map(run));
+  assert.equal(calls.length, 1);
+  assert.equal(results.filter(r => r.reason === 'session-owned-by-other-task').length, 1);
+  assert.equal((await run(calls[0] === 'other' ? 'demo' : 'other')).reason, 'session-owned-by-other-task');
+});
+
+test('B2 一次性 cwd 捕获排他，兼容仅有旧段来源、路径或基线的任务目录', async t => {
+  const f = fixture(t);
+  f.register('demo');
+  f.register('other');
+  const file = f.codex();
+  const run = task => postToolAutoCapture({ toolName: 'memory_session_brief', args: { task }, state: { scope },
+    overrides: { memoHome: f.memoHome, ...f.roots, now, env: {}, ancestry: [], requireLedger: false } });
+  assert.equal((await run('demo')).created, 1);
+  assert.equal((await run('other')).reason, 'session-owned-by-other-task');
+  const dir = join(f.memoHome, 'sessions', 'demo');
+  rmSync(dir + '.json');
+  rmSync(dir, { recursive: true });
+  mkdirSync(dir);
+  const { isSessionOwnedByOtherTask } = await load();
+  for (const patch of [{ source: { sessionId: codexId } }, { anchor: { path: file } }]) {
+    writeFileSync(join(dir, 'segments.jsonl'), JSON.stringify({ fromSeq: 1, toSeq: 2, ...patch }) + '\n');
+    assert.equal(isSessionOwnedByOtherTask(f.memoHome, 'other', codexId), true);
+  }
+  rmSync(join(dir, 'segments.jsonl'));
+  for (const state of [{ sessionId: codexId }, { source: { sessionId: codexId } }, { anchor: { path: file } }, { sessions: { [codexId]: { size: 1 } } }]) {
+    writeFileSync(join(dir, 'autocapture.json'), JSON.stringify(state));
+    assert.equal(isSessionOwnedByOtherTask(f.memoHome, 'other', codexId), true);
+  }
+});
+
+test('M2 watcher 等待时同名任务重建，旧扫描不得登记', async t => {
+  const f = fixture(t);
+  f.register('demo', { startedAt: '2026-01-01', hostSessionIds: ['old'] });
+  f.codex();
+  const seen = [];
+  await tick(f, { maybeImpl: async ({ sessionId }) => {
+    seen.push(sessionId);
+    if (sessionId === 'old') f.register('demo', { startedAt: '2026-02-01' });
+  } });
+  assert.deepEqual(seen, ['old']);
+  assert.deepEqual(readBoundSessionIds(f.memoHome, 'demo'), []);
+});
+
+test('M3 DSH 缺 cwd 不允许凭 slug 认领，未解析路径保持大小写', async t => {
+  const f = fixture(t);
+  const { discoverUnboundRepoSession } = await load();
+  const { normPath } = await import('../../src/session/transcript.js');
+  f.dsh('collision', 0, null);
+  assert.equal(discoverUnboundRepoSession({ ...f.roots, task, now }), null);
+  assert.notEqual(normPath(join(f.memoHome, 'Missing')), normPath(join(f.memoHome, 'missing')));
+  const upper = join(f.memoHome, 'Project');
+  const lower = join(f.memoHome, 'project');
+  mkdirSync(upper);
+  const same = existsSync(lower);
+  if (!same) mkdirSync(lower);
+  assert.equal(normPath(upper) === normPath(lower), same);
+});
+
+test('M3 agy 自动兜底排除系统子代理，显式关闭 requireUser 才可返回', async t => {
+  const f = fixture(t);
+  const { findLatestAgyConversation, agyWorkspaceFiles } = await import('../../src/session/transcript-agy.js');
+  const { resolveSessionSource } = await import('../../src/session/auto-capture.js');
+  const opts = { conversationsRoot: f.roots.agyRoot, summariesDb: f.roots.agySummariesDb, cwd: task.repo, now };
+  mkdirSync(opts.conversationsRoot);
+  createSummariesDb(opts.summariesDb, [{ id: SID, time: new Date(now).toISOString(), uris: 'file://' + task.repo }]);
+  const file = join(opts.conversationsRoot, SID + '.db');
+  createStepsDb(file, [{ stepType: 14, payload: stepPayload({ type: 14, text: '系统任务', source: 5 }) }]);
+  assert.equal(resolveSessionSource({ ...f.roots, cwd: task.repo, now }), null);
+  assert.equal(findLatestAgyConversation(opts), null);
+  assert.deepEqual(agyWorkspaceFiles({ ...opts, requireUser: true }), []);
+  assert.equal(findLatestAgyConversation({ ...opts, requireUser: false }), file);
+});
+
+test('M4 MCP 无项目依据的旧任务不使用进程 cwd', async t => {
+  const f = fixture(t);
+  f.register('demo', { repo: null, cwd: null });
+  f.codex(codexId, 0, process.env.MEMO_CAPTURE_CWD || process.cwd());
+  const result = await postToolAutoCapture({ toolName: 'memory_session_start', state: { scope },
+    result: { scope: 'session:demo' }, overrides: { memoHome: f.memoHome, ...f.roots, now, env: {}, ancestry: [] } });
+  assert.equal(result, null);
+  assert.equal(readSegments({ memoHome: f.memoHome, taskId: 'demo' }).segments.length, 0);
+});
+
+test('B2 未落段的旧转录不可用不同显式 id 借同一文件绕过排他检查', async t => {
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  f.register('demo');
+  f.register('other');
+  const codexFile = f.codex();
+  const calls = [];
+  const run = (taskId, sessionId) => maybeAutoCapture({
+    memoHome: f.memoHome, taskId, sessionId, sourceKind: 'codex', codexFile, ...f.roots, clock, force: true,
+    captureTaskImpl: async () => { calls.push(taskId); return { created: 0 }; },
+  });
+  assert.equal((await run('demo', 'alias')).ran, false);
+  assert.equal((await run('other', codexId)).ran, true);
+  assert.deepEqual(calls, ['other']);
 });

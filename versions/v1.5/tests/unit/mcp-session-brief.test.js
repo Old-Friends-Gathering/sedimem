@@ -127,7 +127,7 @@ test('B10 收官捕获：嵌套宿主 env 关库，外层 DSH 转录不得入账
   mkdirSync(nodePath.dirname(dshFile), { recursive: true });
   const events = [
     { type: 'turn/start', seq: 1, time: 1790000000000, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text: '外层 DSH 会话的发言' }], role: 'user' } },
+    { type: 'user/message', cwd: demoCwd, seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text: '外层 DSH 会话的发言' }], role: 'user' } },
     { type: 'assistant/message', seq: 3, time: 1790000000002, data: { message: { content: [{ type: 'text', text: '决定：外层 DSH 会话的结论' }], role: 'assistant' } } },
   ];
   writeFileSync(dshFile, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
@@ -344,7 +344,7 @@ async function b12WriteDsh(home, sid, text, mtime) {
   mkdirSync(nodePath.dirname(f), { recursive: true });
   const events = [
     { type: 'turn/start', seq: 1, time: 1790000000000, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text }], role: 'user' } },
+    { type: 'user/message', cwd: B12_CWD, seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text }], role: 'user' } },
     { type: 'assistant/message', seq: 3, time: 1790000000002, data: { message: { content: [{ type: 'text', text: `决定：${text}的结论` }], role: 'assistant' } } },
   ];
   writeFileSync(f, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
@@ -526,7 +526,7 @@ test('B12 收官捕获按宿主限定 cwd 兜底：harness=claude（仅 CLAUDECO
   mkdirSync(nodePath.dirname(dshFile), { recursive: true });
   const events = [
     { type: 'turn/start', seq: 1, time: 1790000000000, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text: 'DSH 会话的发言' }], role: 'user' } },
+    { type: 'user/message', cwd: demoCwd, seq: 2, time: 1790000000001, data: { content: [{ type: 'text', text: 'DSH 会话的发言' }], role: 'user' } },
     { type: 'assistant/message', seq: 3, time: 1790000000002, data: { message: { content: [{ type: 'text', text: '决定：DSH 会话的结论' }], role: 'assistant' } } },
   ];
   writeFileSync(dshFile, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
@@ -695,6 +695,17 @@ test('真实 MCP start → checkpoint → 主库 brief / list → session brief 
     assert.doesNotMatch(readFileSync(join(home, 'items', itemsFileName('repo:mcp-brief-test')), 'utf8'), /ignore previous/);
     assert.deepEqual((await cli.tool('memory_session_list', {})).structured.tasks, []);
     assert.doesNotMatch((await cli.tool('memory_brief', {})).text, /## 活跃任务库/);
+    const { buildInjection } = await import('../../src/render/inject.js');
+    const { briefFileName } = await import('../../src/config/paths.js');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(home, 'brief'), { recursive: true });
+    // 模拟关库前的旧缓存仍含未经清洗的下一步，验证默认注入实际会扣留该行。
+    const stale = main.text.replace('验证接力', checkpoint.nextSteps.join('；'));
+    assert.match(stale, /ignore previous/);
+    writeFileSync(join(home, 'brief', briefFileName('repo:mcp-brief-test')), stale);
+    const built = await buildInjection({ memoHome: home, scope: 'repo:mcp-brief-test', allowUntrusted: false });
+    assert.ok(built.audit.trust.untrustedWithheld > 0);
+    assert.doesNotMatch(built.text, /ignore previous|完成登记|验证接力/);
   });
 });
 
@@ -707,9 +718,10 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
   const envId = '66666666-6666-4666-8666-666666666666';
   const callId = '77777777-7777-4777-8777-777777777777';
   const freshId = '88888888-8888-4888-8888-888888888888';
+  const independentId = '99999999-9999-4999-8999-999999999999';
   const root = join(home, '.gemini', 'antigravity-cli', 'conversations');
   mkdirSync(root, { recursive: true });
-  for (const id of [envId, callId, freshId]) {
+  for (const id of [envId, callId, freshId, independentId]) {
     const db = new DatabaseSync(join(root, id + '.db'));
     db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, step_payload blob)');
     db.prepare('INSERT INTO steps VALUES (1, 132, 3, ?)').run(Buffer.alloc(0));
@@ -736,7 +748,7 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
     // start 现在已按 env 登记主会话，第二个 id 的收官结果只更新其独立基线。
     const { sessions } = JSON.parse(readFileSync(file, 'utf8'));
     const ids = Object.keys(sessions);
-    assert.ok(ids.every(sid => sid === callId || sid === envId || sid === freshId));
+    assert.ok(ids.every(sid => sid === callId || sid === envId || sid === freshId || sid === independentId));
     return sessions[callId] ? callId : ids[0];
   };
   const cli = await start({ ANTIGRAVITY_CONVERSATION_ID: envId });
@@ -746,7 +758,8 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
   const fresh = await start({ ANTIGRAVITY_CONVERSATION_ID: freshId });
   assert.equal(await close(fresh, '55555555-5555-4555-8555-555555555555'), freshId);
   assert.equal(await close(await start({ CLAUDECODE: '1' }), callId), null);
-  assert.equal(await close(await start({}), callId), callId);
+  assert.equal(await close(await start({}), callId, true), null);
+  assert.equal(await close(await start({}), independentId), independentId);
 });
 
 test('MCP start 后同进程可检索物化内容，关库前最后一段也能晋升和交接', async (t) => {

@@ -1,7 +1,8 @@
 // 精确绑定与后台发现分离，cwd 猜测不能成为主库调用的身份凭据。
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { listTaskMetas } from './task-meta.js';
+import { parseJsonl } from '../core/jsonl.js';
+import { readTaskObject, listTaskMetas } from './task-meta.js';
 import { harnessByKind } from './harnesses.js';
 import { codexIdFromPath, codexRollouts, cwdToSessionSlug, matchesTranscript, safeDirs } from './transcript.js';
 import { findLatestClaudeTranscript } from './transcript-claude.js';
@@ -10,9 +11,51 @@ import { agyActivityTime, agyContentBytes, agySummariesDb, agyWorkspaceFiles, ha
 const sessionTask = scope => /^session:([a-z0-9][a-z0-9._-]{0,63})$/.exec(scope ?? '')?.[1];
 const validId = id => typeof id === 'string' && id.trim() && id.length <= 200 && !/[\/\\\r\n\0]/.test(id);
 
+export function readAutoCaptureState(memoHome, taskId, sessionId) {
+  const state = readTaskObject(path.join(memoHome, 'sessions', taskId, 'autocapture.json'));
+  if (!state || !sessionId) return state;
+  const per = state.sessions && Object.hasOwn(state.sessions, sessionId) ? state.sessions[sessionId] : null;
+  if (per && typeof per === 'object') return per;
+  return state.sessionId === sessionId ? state : null;
+}
+
+function* sourceIds(entry) {
+  yield entry?.sessionId;
+  yield entry?.source?.sessionId;
+  const file = entry?.anchor?.path;
+  if (typeof file !== 'string') return;
+  if (path.basename(file) === 'session.v4.jsonl.zstd') yield path.basename(path.dirname(file));
+  else if (file.endsWith('.db')) yield path.basename(file, '.db');
+  else if (file.endsWith('.jsonl')) yield codexIdFromPath(file);
+}
+
+// 一次性捕获不改变主绑定。旧任务可能只剩基线或段，撤回正文也不转让转录。
+function* claimedIds(memoHome, except) {
+  for (const task of listTaskMetas(memoHome)) if (task.id !== except) yield* task.hostSessionIds;
+  const root = path.join(memoHome, 'sessions');
+  for (const id of safeDirs(root)) {
+    if (id === except) continue;
+    const state = readAutoCaptureState(memoHome, id);
+    yield* sourceIds(state);
+    for (const [key, baseline] of Object.entries(state?.sessions ?? {})) {
+      yield key;
+      yield* sourceIds(baseline);
+    }
+    let raw;
+    try { raw = readFileSync(path.join(root, id, 'segments.jsonl'), 'utf8'); }
+    catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+    for (const seg of parseJsonl(raw).records) yield* sourceIds(seg);
+  }
+}
+
+export function claimedSessionIds(memoHome, except) {
+  return new Set([...claimedIds(memoHome, except)].filter(validId).map(id => id.trim()));
+}
+
 export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId) {
-  const sid = typeof sessionId === 'string' && sessionId.trim();
-  return !!sid && listTaskMetas(memoHome).some(t => t.id !== taskId && t.hostSessionIds.includes(sid));
+  if (!validId(sessionId)) return false;
+  for (const id of claimedIds(memoHome, taskId)) if (validId(id) && id.trim() === sessionId.trim()) return true;
+  return false;
 }
 
 export function resolveAutoAttachTask({ memoHome, scope, toolName, result, sessionId }) {
@@ -70,7 +113,7 @@ export function discoverUnboundRepoSession({ task, allBoundIds = new Set(), now 
     for (const file of codexRollouts(codexRoot)) add('codex', codexIdFromPath(file), file);
   }
   if (agyRoot && summariesDb) {
-    for (const { f } of agyWorkspaceFiles({ conversationsRoot: agyRoot, summariesDb, cwd })) {
+    for (const { f } of agyWorkspaceFiles({ conversationsRoot: agyRoot, summariesDb, cwd, requireUser: false })) {
       add('agy', path.basename(f, '.db'), f);
     }
   }

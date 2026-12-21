@@ -23,8 +23,8 @@ import { cwdToClaudeSlug } from '../../src/session/transcript-claude.js';
 import { zstdCompressSync } from 'node:zlib';
 
 // 固定压缩后字节数，保证增长量测试与真实 DSH 发现走同一路径。
-function dshBytes(size) {
-  const frame = zstdCompressSync('{"type":"user/message","data":{"text":"用户消息"}}\n');
+function dshBytes(size, cwd) {
+  const frame = zstdCompressSync(JSON.stringify({ type: 'user/message', cwd, data: { text: '用户消息' } }) + '\n');
   return Buffer.concat([frame, Buffer.alloc(size - frame.length)]);
 }
 
@@ -45,7 +45,7 @@ function makeFixture() {
   const slug = cwdToSessionSlug(cwd);
   const txFile = path.join(sessionsRoot, slug, 'sess-1', 'session.v4.jsonl.zstd');
   mkdirSync(path.dirname(txFile), { recursive: true });
-  writeFileSync(txFile, dshBytes(2000));
+  writeFileSync(txFile, dshBytes(2000, cwd));
   // B10：转录 mtime 对齐夹具 clock（1_000_000）——cwd 兜底时限（[now-90s, now+1h]）按同一时钟域判定
   const fixedWhen = new Date(1_000_000);
   utimesSync(txFile, fixedWhen, fixedWhen);
@@ -101,7 +101,7 @@ test('maybeAutoCapture: 增长低于阈值且间隔未到 → below-threshold', 
   const f = makeFixture();
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
-  writeFileSync(f.txFile, dshBytes(2100)); // 增长 100 < 阈值 captureTokens(1000)×bytesPerToken(1)
+  writeFileSync(f.txFile, dshBytes(2100, f.cwd)); // 增长 100 < 阈值 captureTokens(1000)×bytesPerToken(1)
   utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟（时限判定同一时钟域）
   const clock2 = { nowMs: () => 1_000_000 + 6_000 }; // 过 cooldown(5s) 但未到 interval(60s)
   const r = await maybeAutoCapture({ ...f.base, clock: clock2 });
@@ -116,7 +116,7 @@ test('maybeAutoCapture: 增长小但间隔已到 → 不再按 interval 兜底�
   const f = makeFixture();
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
-  writeFileSync(f.txFile, dshBytes(2100));
+  writeFileSync(f.txFile, dshBytes(2100, f.cwd));
   utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟
   const clock2 = { nowMs: () => 1_000_000 + 61_000 };
   const r = await maybeAutoCapture({ ...f.base, clock: clock2 });
@@ -131,7 +131,7 @@ test('maybeAutoCapture: 增长达阈值 → 立即捕获（不等间隔，过 co
   const f = makeFixture();
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
-  writeFileSync(f.txFile, dshBytes(6000)); // 增长 4000 ≥ 阈值 1000
+  writeFileSync(f.txFile, dshBytes(6000, f.cwd)); // 增长 4000 ≥ 阈值 1000
   utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟
   const clock2 = { nowMs: () => 1_000_000 + 6_000 }; // 过 cooldown(5s)
   const r = await maybeAutoCapture({ ...f.base, clock: clock2 });
@@ -146,7 +146,7 @@ test('maybeAutoCapture: 冷却期内 → cooldown；force 绕过', async () => {
   const f = makeFixture();
   await maybeAutoCapture(f.base);
   f.calls.length = 0;
-  writeFileSync(f.txFile, dshBytes(8000));
+  writeFileSync(f.txFile, dshBytes(8000, f.cwd));
   utimesSync(f.txFile, new Date(1_000_000), new Date(1_000_000)); // B10：mtime 对齐夹具时钟
   const r = await maybeAutoCapture(f.base); // 距上次成功 < cooldownMs(5s)
   assert.equal(r.ran, false);
@@ -421,7 +421,7 @@ function b10Fixture(mtimeMs) {
   const slug = cwdToSessionSlug(cwd);
   const txFile = path.join(sessionsRoot, slug, 'sess-1', 'session.v4.jsonl.zstd');
   mkdirSync(path.dirname(txFile), { recursive: true });
-  writeFileSync(txFile, dshBytes(3000));
+  writeFileSync(txFile, dshBytes(3000, cwd));
   mkdirSync(path.join(memoHome, 'sessions', '20261114-2222-fix'), { recursive: true });
   writeFileSync(path.join(memoHome, 'sessions', '20261114-2222-fix', 'segments.jsonl'), '');
   writeFileSync(path.join(memoHome, 'sessions', '20261114-2222-fix', 'meta.json'), JSON.stringify({ status: 'open' }));

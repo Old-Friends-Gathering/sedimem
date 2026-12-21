@@ -57,7 +57,7 @@ const USAGE = `memo —— 本地跨会话记忆系统 v0.1
   memo session archive --scope session:<id> [--yes]              # 归档整个任务目录 → archive/
   memo migrate dsh-memory [--db path]
   memo serve [--port N] [--no-ui]                             # 只读 Web UI/API（默认 127.0.0.1:7788；--no-ui 只提供 API）
-  memo mcp [--surface core|all] [--session-tools]             # MCP server（默认 all=17 工具；core=3 或 10）
+  memo mcp [--surface core|all] [--session-tools]             # MCP server（默认 all=18 工具；core=3 或 11）
   memo inject [--max-chars N] [--allow-untrusted] [--no-audit] [--json]  # 构建一次注入并写 kind:"inject" 审计
   memo audit verify|anchor [--git] [--json]                   # events.jsonl 哈希链本地校验/锚定（不抗同 UID 重算）
   memo quarantine list|accept|reject [--ids a,b] [--by 人] [--json]  # 隔离区只存引用；accept 仅人工提升

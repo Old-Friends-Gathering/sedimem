@@ -1,42 +1,15 @@
-// session/transcript-claude.js — Claude Code 会话转录读取（v1.4.4，B4 自 transcript.js 拆出，B8 对齐宿主）
-// 转录是 JSONL：<配置根>/projects/<cwd-slug>/<session-uuid>.jsonl，每行一个 JSON 对象；
-// 配置根 = CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，再 NFC 规范化（B8，与宿主二进制同口径）。
-// 只取文本：content 为字符串时整体当文本；为数组时只拼 type:'text' 块（\n 连接）。
-// 没有任何文本块的消息不成 turn（含只有 tool_result 的 user 消息，与 DSH 跳过 tool/ 同口径）；
-// isSidechain（子 agent）/ isMeta（元消息）/ isCompactSummary（压缩摘要，B8）/ 非 user|assistant 一律跳过。
-// 不解析 tool_result 正文。
-//
-// 宿主注入的伪用户行过滤（v1.4.4 B4 引入，B8 对齐宿主自身判据）：真实转录里约一半「user 发言」
-// 是宿主自己注入的（system-reminder、斜杠命令回显、后台任务通知），不是用户说的话，不进任务账本——
-// 仅对 role==='user' 生效、逐块判断（块数组每个 text 块与字符串正文各自处理）：
-//   - 以 <system-reminder> 开头且开闭标签成对（个数相等且 ≥1）→ 删掉全部成对片段后保留剩余文本
-//     （真实转录里提醒与用户发言常在同一段字符串里）；剩余去首尾空白为空 → 不成 turn；
-//   - 其余以小写标签开头（<[a-z][\w-]*[\s>]）或以「[Request interrupted by user…]」开头的 → 不成 turn
-//     （宿主常量 C2n 的判据；未闭合的 <system-reminder> 也在此整条丢弃，宿主同样如此）；
-//   - 不以标签开头的正文里夹带的成对 reminder 片段仍删（B4 行为保留）。
-//   已知局限：用户自己把 <system-reminder>…</system-reminder> 当文字写出来同样会被处理——宿主
-//   无法区分，我们对齐宿主。
-// assistant 行不过滤。
-//
-// B8 其它：cwd → slug 先 NFC 再替换；候选转录必须形如 <uuid>.jsonl；mtime 窗口加上界（+1h）；
-// slug 目录不存在或 slug>200 时扫描全部子目录按首行 cwd 兜底；显式 sessionId 找不到即抛
-// E_TRANSCRIPT_UNAVAILABLE（不再退「同 cwd 最新」）；readClaudeSession 返回 generation
-// （首条带 uuid 记录的 uuid，整份无 uuid 取首行 sha256），供后续任务在宿主 compact / rewind
-// 改写转录后重新计数。
+// Claude Code 转录位于 projects/<cwd-slug>/<session-uuid>.jsonl。
+// 仅抽取文本，跳过子代理、元消息、压缩摘要、纯工具结果和宿主注入。
+// 用户亲手输入的 system-reminder 与宿主注入无法区分，沿用宿主过滤规则。
 
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { coded } from '../core/errors.js';
-import { parseJsonl, safeDirs, safeDirFiles } from './transcript.js';
+import { normPath, parseJsonl, safeDirs, safeDirFiles } from './transcript.js';
 
-/**
- * Claude Code 配置根目录（B8）：CLAUDE_CONFIG_DIR（空串视为未设置）?? ~/.claude，再 NFC 规范化。
- * 与宿主二进制同口径（Claude Code 2.1.268：`(env ?? join(homedir, '.claude')).normalize('NFC')`）。
- * 项目转录在 <claudeConfigRoot()>/projects/<cwd-slug>/ 下。
- * @returns {string}
- */
+// 配置根优先用非空 CLAUDE_CONFIG_DIR，默认 ~/.claude，与宿主一样按 NFC 规范化。
 export function claudeConfigRoot() {
   const configured = process.env.CLAUDE_CONFIG_DIR;
   return (typeof configured === 'string' && configured !== ''
@@ -143,16 +116,8 @@ function claudeUserPieceText(piece) {
   return rest === '' ? null : rest;
 }
 
-/**
- * cwd → Claude Code projects 目录名（slug）：先 NFC 规范化（B8，宿主对配置根目录做 NFC，
- * cwd 按同样方式处理），再把每个非 [a-zA-Z0-9] 字符替换成 '-'（按 UTF-16 码元，emoji 得到
- * 两个 '-'），不做折叠、不去首尾（与 DSH 的 cwdToSessionSlug 折叠规则不同，勿混用）。
- * slug 超过 200 字符时宿主的真实目录名是「前 200 字符 + '-' + 哈希」，哈希无法复刻——
- * 调用方应改走 findLatestClaudeTranscript 的兜底扫描。
- * 例：/tmp/demo-project → -tmp-demo-project（开头的 / 也变成 -）。
- * @param {string} cwd
- * @returns {string}
- */
+// Claude slug 按 NFC 后的 UTF-16 码元将每个非 ASCII 字母数字替换为短横线，不折叠、不去首尾。
+// 长度超过 200 时宿主追加哈希，需退回扫描 projects 目录。
 export function cwdToClaudeSlug(cwd) {
   if (typeof cwd !== 'string' || cwd === '') {
     throw coded('E_INVALID_ARG', 'cwdToClaudeSlug: cwd 必须是非空字符串');
@@ -161,15 +126,7 @@ export function cwdToClaudeSlug(cwd) {
   return cwd.normalize('NFC').replace(/[^A-Za-z0-9]/g, '-');
 }
 
-/**
- * Claude Code 单条 JSONL 记录 → {role, text, ts}；抽不出有效文本返回 null。
- * ts 取 rec.timestamp（ISO 字符串），缺失则 undefined。
- * user 行先过宿主注入过滤（见文件头注释；B8 起逐块判断、对齐宿主自身判据）；
- * isCompactSummary（宿主压缩摘要）整条不成 turn；返回的 text 是删掉 reminder 片段后的文本；
- * 记录带 uuid 时 turn 一并带 uuid（否则不加这个键）。
- * @param {object} rec
- * @returns {{role: string, text: string, ts?: string, uuid?: string}|null}
- */
+// 只对用户消息逐块过滤宿主注入，保留 assistant 的文本块和真实消息 UUID。
 export function claudeRecordToTurn(rec) {
   if (!rec || typeof rec !== 'object') return null;
   if (rec.isSidechain === true || rec.isMeta === true) return null;
@@ -211,14 +168,7 @@ export function claudeRecordToTurn(rec) {
   return { role, text, ts };
 }
 
-/**
- * 按 sessionId 找 Claude Code 转录（cwd 无关）：先找 <projectsRoot>/<sessionId>.jsonl，
- * 不存在时遍历 projectsRoot 下的目录找 <dir>/<sessionId>.jsonl；找不到返回 null。
- * sessionId 带路径分隔符时直接返回 null（防止越出 projectsRoot，fail-closed）。
- * @param {string} projectsRoot
- * @param {string} sessionId
- * @returns {string|null}
- */
+// 精确 id 优先查根目录直置文件，再扫描项目子目录。找不到时不按 cwd 猜。
 export function findClaudeTranscriptById(projectsRoot, sessionId) {
   if (typeof projectsRoot !== 'string' || projectsRoot === '') return null;
   if (typeof sessionId !== 'string' || sessionId === '' || /[\\/]/.test(sessionId) || sessionId === '..') {
@@ -234,13 +184,7 @@ export function findClaudeTranscriptById(projectsRoot, sessionId) {
   return null;
 }
 
-/**
- * 读文件开头 ≤64KB（B8 长路径兜底），取**第一条带 cwd 的记录**的 cwd 字段（B10 m3：
- * 首行常是宿主的 summary 标题行、没有 cwd——只读首行会永远匹配不上）；
- * 坏 JSON 行 / 没有 cwd 的记录跳过继续找，全部没有返回 null（调用方跳过该文件）。
- * @param {string} file
- * @returns {string|null}
- */
+// 长路径回退扫描只预读文件头 64 KiB，跳过坏行，取首个非空 cwd。
 function claudeFirstRecordCwd(file) {
   let fd;
   try {
@@ -270,18 +214,9 @@ function claudeFirstRecordCwd(file) {
   }
 }
 
-/**
- * 找某个 cwd 最近活跃的 Claude Code 转录（自动捕获兜底用；B8 重写）：
- * 候选文件名必须形如 <uuid>.jsonl（<id>.orphaned-*.jsonl 之类不算）；mtime 窗口
- * [now - lookbackDays, now + 1h]（上界覆盖 statSync().mtimeMs 的亚毫秒抖动，
- * 又能把远未来的异常文件挡在窗外）。
- * slug 目录存在且 slug ≤200 → 只看该目录（快速路径，不扫描其它目录）。
- * slug 目录不存在，或 slug >200（宿主真实目录名是「前 200 字符 + '-' + 无法复刻的哈希」）→
- * 扫描 projectsRoot 下每个目录里 uuid 命名、窗口内的 .jsonl，读文件头 ≤64KB 解析首行记录的
- * cwd，path.resolve 相等（两侧 NFC）者入候选，取 mtime 最新；读不出/解析失败/无 cwd 跳过。
- * projectsRoot 缺省 <claudeConfigRoot()>/projects。没有候选返回 null。
- */
-export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2, now = Date.now() } = {}) {
+// 短 slug 只预筛同目录候选，长路径或缺目录时改按文件头 cwd 筛选。
+// 自动挂载前复核真实 cwd 和有效用户消息，窗口上界放宽一小时容纳时钟偏差。
+export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2, now = Date.now(), accept, requireUser = false } = {}) {
   if (!cwd) throw coded('E_INVALID_ARG', 'findLatestClaudeTranscript: cwd 必填');
   const root = typeof projectsRoot === 'string' && projectsRoot !== ''
     ? projectsRoot
@@ -291,7 +226,17 @@ export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2
   const inWindow = (mtime) => mtime >= windowStart && mtime <= windowEnd;
   const latest = (list) => {
     list.sort((a, b) => b.mtime - a.mtime);
-    return list.length > 0 ? list[0].f : null;
+    return list.find(({ f, mtime }) => {
+      if (accept && !accept(f, mtime)) return false;
+      if (!requireUser) return true;
+      try {
+        const { records } = parseJsonl(readFileSync(f, 'utf8'));
+        const dirs = records.map(r => r?.cwd).filter(Boolean);
+        const target = normPath(cwd);
+        if (!dirs.length || [...new Set(dirs)].some(dir => normPath(dir) !== target)) return false;
+        return records.some(r => r?.message?.role === 'user' && claudeRecordToTurn(r)?.text.trim());
+      } catch { return false; }
+    })?.f ?? null;
   };
 
   const slug = cwdToClaudeSlug(cwd);
@@ -311,7 +256,7 @@ export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2
     return latest(scored);
   }
   // 长路径兜底：slug 目录不存在（含 >200 的哈希目录名无法复刻）→ 扫描全部子目录比对首行 cwd
-  const target = path.resolve(cwd).normalize('NFC');
+  const target = normPath(cwd);
   const hits = [];
   for (const d of safeDirs(root)) {
     const sub = path.join(root, d);
@@ -323,7 +268,7 @@ export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2
       if (!inWindow(mtime)) continue;
       const recCwd = claudeFirstRecordCwd(f);
       if (recCwd === null) continue;
-      if (path.resolve(recCwd).normalize('NFC') !== target) continue;
+      if (normPath(recCwd) !== target) continue;
       hits.push({ f, mtime });
     }
   }
@@ -352,16 +297,7 @@ function claudeTranscriptGeneration(raw, records) {
   return createHash('sha256').update(String(raw).split('\n')[0]).digest('hex');
 }
 
-/**
- * 读 Claude Code 会话并转成统一 turns（B8）。定位优先级：file → sessionId（findClaudeTranscriptById，
- * 找不到即抛 E_TRANSCRIPT_UNAVAILABLE——给了会话 id 就不许悄悄换成「同 cwd 最新转录」）
- * → cwd（仅未传 sessionId 时兜底，findLatestClaudeTranscript 取最新）。
- * projectsRoot 缺省 <claudeConfigRoot()>/projects。逐条 claudeRecordToTurn，保持原顺序。
- * @param {{projectsRoot?: string, file?: string, sessionId?: string, cwd?: string}} args
- * @returns {{turns: Array<{role: string, text: string, ts?: string}>, events: number,
- *            badLines: number, file: string, sessionId: string, generation: string}}
- * @throws E_INVALID_ARG（file/sessionId/cwd 全缺）/ E_TRANSCRIPT_UNAVAILABLE（定位不到转录文件）
- */
+// 定位优先级为文件、精确 id、cwd。显式 id 不存在时抛 E_TRANSCRIPT_UNAVAILABLE。
 export function readClaudeSession({ projectsRoot, file, sessionId, cwd } = {}) {
   const root = typeof projectsRoot === 'string' && projectsRoot !== ''
     ? projectsRoot

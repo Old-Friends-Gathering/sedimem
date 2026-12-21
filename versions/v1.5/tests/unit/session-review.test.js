@@ -111,3 +111,57 @@ test('B1 无任务标题的旧版行和未知格式 ID 同样隔离', async t =>
   assert.doesNotMatch(result.text, /历史正文|旧计划/);
   assert.equal(result.audit.trust.untrustedWithheld, 2);
 });
+
+import { serviceFactory } from '../support/session-factory.js';
+import { writeCheckpoint } from '../../src/session/checkpoint.js';
+import { renameSession, startSession } from '../../src/session/lifecycle.js';
+import { createClock } from '../../src/core/clock.js';
+
+for (const legacy of [false, true]) test('B1a 真实与旧 CLI checkpoint 均按 T2 隔离 legacy=' + legacy, async t => {
+  const { memoHome, save } = setup(t);
+  if (legacy) save({ source: { agent: 'cli' } });
+  else {
+    const service = await serviceFactory({ memoHome, scope: 'session:demo' });
+    t.after(() => service.close());
+    const { record } = await writeCheckpoint({ service, checkpoint });
+    assert.equal(record.trust, 'T2');
+  }
+  const openTasks = listOpenTaskSummaries(memoHome, { parentScope: scope });
+  assert.equal(openTasks[0].checkpointTrust, 'T2');
+  writeFileSync(join(memoHome, 'brief', briefFileName(scope)), renderBrief({ scope, records: [], openTasks }));
+  const result = await buildInjection({ memoHome, scope, allowUntrusted: false });
+  assert.doesNotMatch(result.text, /秘密/);
+  assert.equal(result.audit.trust.untrustedWithheld, 1);
+});
+
+test('B4a checkpoint 在锁内刷新时进入 closing，拒绝提交', async t => {
+  const { memoHome } = setup(t);
+  const service = await serviceFactory({ memoHome, scope: 'session:demo' });
+  t.after(() => service.close());
+  const refresh = service._refreshIncremental.bind(service);
+  service._refreshIncremental = async () => {
+    await refresh();
+    syncTaskMeta({ memoHome, taskId, patch: { status: 'closing' } });
+  };
+  await assert.rejects(writeCheckpoint({ service, checkpoint }), { code: 'E_SESSION_CLOSED' });
+  assert.equal(service._records.size, 0);
+});
+
+test('M7 重命名历史按生效时间还原，旧任务无历史时隐藏后来标题', async t => {
+  const { memoHome } = setup(t, { updatedAt: '2026-03-01' });
+  const service = await serviceFactory({ memoHome, scope });
+  t.after(() => service.close());
+  const clock = createClock({ now: Date.parse(startedAt) });
+  const sessionScope = 'session:renamed';
+  await startSession({ service, title: '初版', clock, sessionScope, serviceFactory });
+  const at = (asOf, id = 'renamed') => briefJson({ memoHome, taskId: id, asOf }).task.title;
+  for (const [title, date] of [['第二版', '2026-02-01'], ['第三版', '2026-03-01']]) {
+    renameSession({ memoHome, scope: sessionScope, title, clock: createClock({ now: Date.parse(date) }) });
+  }
+  assert.equal(at('2026-01-20'), '初版');
+  assert.equal(at('2026-02-01'), '第二版');
+  assert.equal(at('2026-03-02'), '第三版');
+  assert.equal(at('2026-01-20', taskId), null);
+  assert.equal(at('2026-03-01', taskId), null);
+  assert.equal(at('2026-03-02', taskId), '测试');
+});

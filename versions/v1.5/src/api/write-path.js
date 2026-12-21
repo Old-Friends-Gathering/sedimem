@@ -3,6 +3,7 @@
 
 import { createRecord, validateRecord, withPatch, recordWarnings } from '../core/record.js';
 import { withLock } from '../storage/lock.js';
+import { normalizeText } from '../core/text.js';
 import { decideWrite } from '../hygiene/write-gate.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
@@ -132,8 +133,14 @@ export async function writeRecord(svc, input, { checkActive } = {}) {
         (r) => r.status === 'active' || r.status === 'disputed',
       );
 
-      const gate = decideWrite(candidate, candidates, { clock: svc.clock });
+      let gate = decideWrite(candidate, candidates, { clock: svc.clock });
       if (!gate || !gate.action) throw invalid('write: decideWrite returned no action');
+      // 相似度不能证明两个段支持同一决定，尤其是只改了一个数值的改写。
+      if (candidate.source.agent === 'capture' && candidate.tags.some(tag => tag.startsWith('from-segment:'))
+          && gate.action === 'noop_same_value'
+          && normalizeText(candidate.text) !== normalizeText(gate.record.text)) {
+        gate = { action: 'created', record: candidate, reason: 'distinct capture text' };
+      }
       let record = gate.record ?? candidate;
       // B2：supersede 的新版本必须继承旧记录的污点并取并集（taint 单调不减），
       // trust 取两侧更弱者，禁止借「覆盖写」把 T2 洗成 T0。

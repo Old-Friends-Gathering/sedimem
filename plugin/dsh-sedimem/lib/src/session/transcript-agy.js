@@ -1,31 +1,11 @@
-// session/transcript-agy.js — Antigravity CLI 会话转录（agy / Gemini，v1.4.4，B4 自 transcript.js 拆出，B9 对齐真实布局）
-//
-// 【实测口径】以下格式事实最初逆向自单机 agy 1.5.23 的一个含对话会话（样本有限）；B14 已在 agy 1.5.25
-// （macOS，print 模式）端到端实测：1.5.25 写入的会话库可读，挂车捕获与收官捕获走通（交互式长会话
-// 未测）。格式一旦变化（字段迁移 / 步类型扩充），本读取器按 fail-loud 抛 E_AGY_FORMAT_UNSUPPORTED，
-// 绝不静默解出空文本。
-//
-// 布局（agy 1.5.23）：每个会话是 SQLite 库 ~/.gemini/antigravity-cli/conversations/<uuid>.db，
-// 对话正文在 steps.step_payload（protobuf）；元数据在 conversation_summaries.db。
-// steps 表列：idx（主键，稳定）、step_type、status、step_payload。宿主会原地 UPDATE 单条步
-// （UPDATE steps SET step_type=?, status=?, …, step_payload=? WHERE idx=?），一条步会从
-// 「生成中」逐步变成「完成」，内容随之补全——status 列与 payload 顶层 f4 携带同一枚举
-// （B10：status 列为 NULL 时回退读 f4，两者都缺按已写完；取值不在枚举内 → 整份抛
-// E_AGY_FORMAT_UNSUPPORTED，绝不静默跳过）。
-// step_payload 字段路径（agy 1.5.23 真实样本）：
-//   顶层 f1 = step_type；f4 = 状态（varint，取值见下方 AGY_READABLE_STATUSES 注释，#313 按 1.6.0 核实）；
-//     f5 = 元数据（其中 f5.f1.f1 = 创建秒、f5.f1.f2 = 纳秒、f5.f3 = 来源：用户步=4、模型步=2）。
-//   14 用户消息正文：f19.f2 → f19.f1 → f19.f3.f1 取第一个非空（真实样本正文在 f2 与 f3.f1；
-//     只有 f1 有正文的步曾被漏读，B9 起补上）。15 模型回复：f20.f1（空退 f20.f8）。
-//   132 是通用步（1.5.23 真实样本里工具调用在 f5.f4：id / 名 / 参数 JSON），不是「载荷在 f4」；
-//     与其它类型一样不成 turn，计入 skippedSteps。
-//   词汇化局限：当前只认 14/15 两种承载正文的步；宿主还有多种承载用户或模型文本的步（错误消息、
-//     反馈、提问回答、通知等）未覆盖，全部计入 skippedSteps——如实计入统计，不猜测其内部布局。
-//
-// 打开方式：node:sqlite 只读连接（22.13 起免 flag）。真实库以 WAL 模式运行；只读连接会在 agy
-// 目录留下 -wal / -shm 文件（属正常现象，SQLite 会话结束后由宿主清理）。
+// agy 1.5.23/1.5.25 的 conversations/<uuid>.db 按 idx 原地更新 steps，工作区在 conversation_summaries.db。
+// node:sqlite 只读连接 WAL 库时仍可能出现 -wal 和 -shm 文件。
+// step_payload 顶层 f1 为步类型，f4 为状态，f5.f1 为时间，f5.f3 为来源。
+// 仅解码 14 用户消息（f19.f2、f19.f1、f19.f3.f1）与 15 模型回复（f20.f1、f20.f8）。
+// 132 通用工具步和其他未支持类型仅做统计。枚举漂移按 E_AGY_FORMAT_UNSUPPORTED 报错。
 
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { normPath } from './transcript.js';
+import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -254,14 +234,14 @@ function openAgyDbReadOnly(file) {
   }
 }
 
-/** 会话库的内容字节数（steps.step_payload 长度之和，B14）：给自动捕获的守卫链当增长量用，只增不减——
+/** 会话库的内容字节数（只计 14/15，排除大体积工具输出）：给自动捕获的守卫链当增长量用，只增不减——
  *  按「主库 + WAL」文件大小计会在 checkpoint 时回落。库打不开 / 没有 steps 表 → null（空表是 0）。 */
 export function agyContentBytes(file) {
   const { db } = openAgyDbReadOnly(file);
   if (!db) return null;
   try {
     // COALESCE：空表是「读得出、0 字节」，不算读不出
-    const row = db.prepare('SELECT COALESCE(SUM(length(step_payload)), 0) AS n FROM steps').get();
+    const row = db.prepare('SELECT COALESCE(SUM(length(step_payload)), 0) AS n FROM steps WHERE step_type IN (14, 15)').get();
     return Number.isFinite(row?.n) ? row.n : null;
   } catch {
     return null;
@@ -408,44 +388,14 @@ function agyTimeToMs(v) {
   return t;
 }
 
-/**
- * workspace_uris 是否命中 file://<cwd> 或其子路径。真实形态（agy 1.5.23）是 JSON 数组字符串
- * （如 '["file:///abs/path"]'，元素带百分号编码、末尾不带斜杠）→ 优先 JSON.parse 成数组逐元素处理
- * （非字符串元素忽略）；解析失败（将来格式变化 / 手工写入的裸字符串）退回按逗号/空白切分。
- * 逐个元素先 decodeURI（失败用原文）再比较：编码后的 URI（空格是 %20）内部没有裸空白，先切分后解码
- * 的次序不能反——解码会把 URI 里的空格误当分隔符。
- * 命中条件（B9）：decoded === want、raw === wantEnc、或各自加 '/' 前缀（子路径）——
- * 宿主把 # 等保留字符编成 %23，decodeURI 不会还原它们，所以编码形态也要比对一次。
- * decoded 与 want 另做一次 realpath 等价比对（B14，见 agyPathHits）。
- */
-/**
- * 解码后的 URI 是否就是 want 或它的子路径（两者都是 file:// URI）。B14（agy 1.5.25 端到端
- * 实测）：字面不等时两边各去掉 file:// 再做一次 realpath 比对——agy 记的 workspace 是启动时的
- * $PWD 形态，MCP server 的 process.cwd() 是内核规范形态；macOS 上从 /tmp/… 启动时两者是
- * `/tmp/x` 与 `/private/tmp/x`，同一目录却字面不等，只按字面比对时 cwd 兜底永远找不到会话。
- * realpath 失败（目录已删 / 无权限 / 不是本地路径）的一侧保持原样。
- */
-/** realpath，失败保持原样（目录已删 / 无权限 / 不是本地路径）；结果记在 cache 里——一次查找里同一工作区
- *  的行往往成百上千，同一路径只解析一次（审核实测：窗口内 500 行、不缓存时每次查找 6–7.5 ms）。 */
+// agy 记的是 $PWD，服务器拿到的可能是 realpath（例如 macOS /tmp 和 /private/tmp）。
+// 同一工作区可有数百行，一次扫描只解析一次每个路径；失效路径仍按原文匹配。
 function agyRealpath(p, cache) {
-  if (!cache.has(p)) {
-    let r = p;
-    try { r = realpathSync(p); } catch { /* 保持原样 */ }
-    cache.set(p, r);
-  }
+  if (!cache.has(p)) cache.set(p, normPath(p));
   return cache.get(p);
 }
 
-function agyPathHits(decodedUri, wantUri, cache) {
-  if (decodedUri === wantUri || decodedUri.startsWith(`${wantUri}/`)) return true;
-  // 只对 file:///绝对路径 做：`file://sub` 这种带 netloc 的形态去掉 scheme 后是相对路径，会被按进程 cwd 解析
-  if (!decodedUri.startsWith('file:///') || !wantUri.startsWith('file:///')) return false;
-  // 去掉 scheme `file://`（7 个字符）——保留紧随其后的那个斜杠，路径才是绝对的
-  const a = agyRealpath(decodedUri.slice('file://'.length), cache);
-  const b = agyRealpath(wantUri.slice('file://'.length), cache);
-  return a === b || a.startsWith(`${b}/`);
-}
-
+// 先切分再解码，避免 %20 被当成分隔符。工作区可为 JSON 数组，也可为逗号或空格分隔的 URI。
 function agyUrisMatch(raw, want, cache) {
   const s = String(raw ?? '');
   if (s === '') return false;
@@ -455,22 +405,70 @@ function agyUrisMatch(raw, want, cache) {
     if (Array.isArray(parsed)) uris = parsed;
   } catch { /* 非法 JSON → 走切分分支 */ }
   if (uris === null) uris = s.split(/[,\s]+/).filter((u) => u !== '');
-  // want 的「宿主编码形态」候选：encodeURI 刻意不编码 # 等保留分隔符（encodeURI('#') === '#'），
-  // 而宿主写 URI 时把它们编成 %23（decodeURI 不会还原 %23）——所以除 encodeURI 形态外，再把 '#'
-  // 补编成 %23 生成第二个候选（只补 #，不整串 encodeURIComponent：路径分隔符 / 在宿主写出的
-  // URI 里保持字面量，整串编码反而匹配不上）。任务书原文写的是 raw === encodeURI(want)，按
-  // encodeURI 的实际语义改为这组候选（见实现笔记）。
-  const wantRaw = String(want);
-  const enc1 = encodeURI(wantRaw);
-  const enc2 = enc1.replace(/#/g, '%23');
-  const encodedVariants = enc2 === enc1 ? [enc1] : [enc1, enc2];
-  const matchesEncoded = (u) => encodedVariants.some((v) => u === v || u.startsWith(`${v}/`));
-  return uris.some((u) => {
-    if (typeof u !== 'string') return false;
-    let decoded = u;
-    try { decoded = decodeURI(u); } catch { /* 编码坏就用原文 */ }
-    return agyPathHits(decoded, wantRaw, cache) || matchesEncoded(u);
+  return uris.some(u => {
+    if (typeof u !== 'string' || !u.startsWith('file:///') || !path.isAbsolute(want)) return false;
+    let decoded;
+    try { decoded = decodeURIComponent(u.slice(7)); } catch { decoded = u.slice(7); }
+    if (process.platform === 'win32') decoded = decoded.replace(/^\/(?=[a-z]:\/)/i, '');
+    const actual = agyRealpath(decoded, cache);
+    const target = agyRealpath(want, cache);
+    return actual === target || actual.startsWith(target + path.sep);
   });
+}
+
+// 宿主写入 WAL 期间主库可能数小时不动，空 WAL 则不代表有新内容。
+export function agyActivityTime(file) {
+  const { mtimeMs } = statSync(file);
+  try {
+    const wal = statSync(file + '-wal');
+    if (wal.size > 0) return Math.max(mtimeMs, wal.mtimeMs);
+  } catch { /* 已 checkpoint */ }
+  return mtimeMs;
+}
+
+// 发现时只读用户步，避免为排除子代理而加载大量工具输出。
+export function hasAgyUserTurn(file) {
+  const { db } = openAgyDbReadOnly(file);
+  if (!db) return false;
+  try {
+    const rows = db.prepare('SELECT status, step_payload FROM steps WHERE step_type = 14').iterate();
+    for (const row of rows) {
+      try {
+        if (agyStepToTurn({ stepType: 14, status: row.status, payload: row.step_payload })?.text.trim()) return true;
+      } catch { /* 单条损坏不遮挡后续用户步 */ }
+    }
+    return false;
+  } catch { return false; } finally { db.close(); }
+}
+
+export function agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, requireUser = true, from = -Infinity, to = Infinity }) {
+  if (!existsSync(summariesDb)) return [];
+  const opened = openAgyDbReadOnly(summariesDb);
+  if (!opened.db) return [];
+  const db = opened.db;
+  let rows = [];
+  try {
+    const cols = db.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")
+      .all().map((r) => String(r.name));
+    if (!cols.includes('workspace_uris') || !cols.includes('last_modified_time')) return [];
+    rows = db.prepare('SELECT conversation_id, last_modified_time, workspace_uris FROM conversation_summaries').all();
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+  const want = cwd;
+  const cache = new Map();
+  const files = [];
+  for (const row of rows) {
+    const id = String(row.conversation_id ?? '');
+    if (!validAgyConversationId(id)) continue;
+    const t = agyTimeToMs(row.last_modified_time);
+    if (!(t >= from && t <= to) || !agyUrisMatch(row.workspace_uris, want, cache)) continue;
+    const f = path.join(conversationsRoot, id + '.db');
+    if (!requireUser || hasAgyUserTurn(f)) files.push({ t, f });
+  }
+  return files;
 }
 
 /**
@@ -481,38 +479,12 @@ function agyUrisMatch(raw, want, cache) {
  * URI 命中 file://<cwd>（或其子路径）。按时间降序取第一个 .db 存在且非空（0 字节不选）的会话路径；
  * 元库 / 表不存在 → null。
  */
-export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, lookbackDays = 2, now = Date.now() } = {}) {
+export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, requireUser = true, lookbackDays = 2, now = Date.now() } = {}) {
   if (!conversationsRoot || !summariesDb || !cwd) {
     throw coded('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
   }
-  if (!existsSync(summariesDb)) return null;
-  const opened = openAgyDbReadOnly(summariesDb);
-  if (!opened.db) return null;
-  const db = opened.db;
-  let rows = [];
-  try {
-    const cols = db.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")
-      .all().map((r) => String(r.name));
-    if (!cols.includes('workspace_uris') || !cols.includes('last_modified_time')) return null;
-    rows = db.prepare('SELECT conversation_id, last_modified_time, workspace_uris FROM conversation_summaries').all();
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
-  const windowStart = now - Math.max(1, lookbackDays) * 86_400_000;
-  const windowEnd = now + 3_600_000;
-  const want = `file://${String(cwd)}`;
-  const realCache = new Map(); // realpath 结果：一次查找共用（见 agyRealpath）
-  const scored = [];
-  for (const row of rows) {
-    const id = String(row.conversation_id ?? '');
-    if (!validAgyConversationId(id)) continue;
-    const t = agyTimeToMs(row.last_modified_time);
-    if (!Number.isFinite(t) || t < windowStart || t > windowEnd) continue;
-    if (!agyUrisMatch(row.workspace_uris, want, realCache)) continue;
-    scored.push({ t, f: path.join(String(conversationsRoot), `${id}.db`) });
-  }
+  const scored = agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, requireUser,
+    from: now - Math.max(1, lookbackDays) * 86_400_000, to: now + 3_600_000 });
   scored.sort((a, b) => b.t - a.t);
   for (const c of scored) {
     try {

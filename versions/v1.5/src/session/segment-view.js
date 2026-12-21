@@ -1,6 +1,8 @@
 // 共享账本读视图。元数据和晋升路径不反向依赖 ledger 的写入逻辑。
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { defaultPolicy } from '../config/policy.js';
+import { detectSuspicious } from '../hygiene/suspicious.js';
 
 /** 一行解析出的对象是否是可用的段（坏行判定；只要求区间合法，其余字段宽容） */
 function isSegmentShape(seg) {
@@ -40,14 +42,18 @@ export function readSegmentFile(file) {
   return { segments: segments.filter((s) => !tombstones.has(s.id)), badLines };
 }
 
-export function usableSegment(seg) {
-  return seg.quarantined !== true && !seg.taint?.includes('suspicious');
+export function usableSegment(seg, policy = defaultPolicy) {
+  if (seg.quarantined === true || seg.taint?.includes('suspicious')) return false;
+  const patterns = policy?.suspiciousPatterns ?? defaultPolicy.suspiciousPatterns;
+  const heuristics = policy?.suspiciousHeuristics ?? defaultPolicy.suspiciousHeuristics;
+  return ['summary', 'facts', 'decisions', 'gotchas', 'pendingJobs', 'files', 'nextSteps'].every(key =>
+    [seg[key]].flat().every(text => typeof text !== 'string' || !detectSuspicious(text, patterns, { heuristics }).suspicious));
 }
 
-export function liveSegmentIds(memoHome, taskId, asOfMs = null) {
+export function liveSegmentIds(memoHome, taskId, asOfMs = null, policy) {
   const file = path.join(memoHome, 'sessions', taskId, 'segments.jsonl');
   if (!existsSync(file)) return null;
-  return new Set(readSegmentFile(file).segments.filter(seg => usableSegment(seg)
+  return new Set(readSegmentFile(file).segments.filter(seg => usableSegment(seg, policy)
     && (asOfMs === null || !seg.createdAt || Date.parse(seg.createdAt) <= asOfMs)).map(seg => seg.id));
 }
 

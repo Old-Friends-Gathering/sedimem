@@ -7,11 +7,11 @@ import { parseJsonl } from '../core/jsonl.js';
 import { itemsFileName } from '../config/paths.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
 import { defaultPolicy } from '../config/policy.js';
-import { effectiveTrust, effectiveTaint } from '../core/trust.js';
+import { isTrustLevel, effectiveTaint } from '../core/trust.js';
 import { liveSegmentIds, unsupportedCapture } from './segment-view.js';
 import { isSuspicious } from '../hygiene/suspicious.js';
 
-const PUBLIC_FIELDS = ['id', 'parentScope', 'title', 'startedAt', 'closedAt', 'cwd', 'repo', 'status'];
+const PUBLIC_FIELDS = ['id', 'parentScope', 'title', 'titleHistory', 'startedAt', 'closedAt', 'cwd', 'repo', 'status'];
 const nonempty = (x) => typeof x === 'string' && x.trim() !== '';
 const isObject = (x) => x && typeof x === 'object' && !Array.isArray(x);
 
@@ -21,7 +21,7 @@ function checkTaskId(taskId) {
   }
 }
 
-function readObject(file) {
+export function readTaskObject(file) {
   try {
     const value = JSON.parse(readFileSync(file, 'utf8'));
     return isObject(value) ? value : null;
@@ -33,7 +33,7 @@ function sources(memoHome, taskId) {
   const dir = path.join(memoHome, 'sessions');
   const registryFile = path.join(dir, taskId + '.json');
   const ledgerMetaFile = path.join(dir, taskId, 'meta.json');
-  return { registryFile, ledgerMetaFile, registry: readObject(registryFile), ledger: readObject(ledgerMetaFile) };
+  return { registryFile, ledgerMetaFile, registry: readTaskObject(registryFile), ledger: readTaskObject(ledgerMetaFile) };
 }
 
 function hostId(value) {
@@ -47,6 +47,9 @@ function mergeMeta(taskId, registry, ledger, patch = {}) {
   for (const key of ['parentScope', 'repo', 'cwd', 'startedAt', 'closedAt', 'updatedAt']) {
     meta[key] = ordered.find((src) => nonempty(src[key]))?.[key] ?? null;
   }
+  const history = ordered.find(src => Array.isArray(src.titleHistory))?.titleHistory;
+  if (history) meta.titleHistory = history;
+  else delete meta.titleHistory;
   const titles = ordered.map((src) => src.title).filter(nonempty);
   meta.title = nonempty(patch.title) ? patch.title : titles.find((title) => title.trim() !== taskId) ?? titles[0] ?? '';
   // closed 不可逆，包括旧账本只有 closedAt 的情况。
@@ -98,7 +101,7 @@ export function syncTaskMeta({ memoHome, taskId, patch = {}, clock = systemClock
   return { meta, ledgerMetaFile, registryFile };
 }
 
-/** 先按文件名去重，再合并状态。watcher 扫描无需读取任何 items 或段正文。 */
+/** 只合并元数据，转录归属由 continuity 另行核对。 */
 export function listTaskMetas(memoHome) {
   let entries;
   try { entries = readdirSync(path.join(memoHome, 'sessions'), { withFileTypes: true }); }
@@ -131,7 +134,7 @@ function parseCheckpoint(record) {
   if (!isObject(data)) return null;
   const list = (arr) => Array.isArray(arr) ? arr.filter(nonempty).map(safeTaskText) : [];
   return {
-    trust: effectiveTrust(record), taint: effectiveTaint(record), recordId: record.id,
+    trust: isTrustLevel(record.trust) ? record.trust : 'T2', taint: effectiveTaint(record), recordId: record.id,
     intent: safeTaskText(data.intent), currentState: safeTaskText(data.currentState),
     nextSteps: list(data.nextSteps), pendingJobs: list(data.pendingJobs),
     criticalContext: safeTaskText(data.criticalContext), errorsAndFixes: list(data.errorsAndFixes),
@@ -140,7 +143,7 @@ function parseCheckpoint(record) {
 }
 
 /** 先折叠再筛选，避免旧行因新版本被删、失效或可疑而重新出现。 */
-export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null } = {}) {
+export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null, policy } = {}) {
   checkTaskId(taskId);
   const result = { checkpoint: null, decisions: [], gotchas: [] };
   const file = path.join(memoHome, 'items', itemsFileName('session:' + taskId));
@@ -164,7 +167,7 @@ export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null } 
     }
     byId.set(r.id, r);
   }
-  const liveIds = liveSegmentIds(memoHome, taskId, asOfMs);
+  const liveIds = liveSegmentIds(memoHome, taskId, asOfMs, policy);
   let latest = -Infinity;
   for (const record of byId.values()) {
     if (unsupportedCapture(record, liveIds) || record.status !== 'active' || record.tombstone || record.kind === 'tombstone'

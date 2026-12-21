@@ -60,7 +60,7 @@ function collectEntries(segments, field, key, extras = []) {
  * 同一份数据和时钟生成逐字节相同的结果，无 checkpoint 时保留旧简报形状。
  * @param {{memoHome:string, taskId:string, asOf?:string, maxChars?:number, clock?:object}} args
  */
-export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS, clock } = {}) {
+export function briefJson({ memoHome, taskId, asOf, policy, maxChars = DEFAULT_MAX_CHARS, clock } = {}) {
   assertTaskArgs(memoHome, taskId);
   if (!Number.isFinite(maxChars) || maxChars < 0) {
     throw coded('E_INVALID_ARG', `briefJson: maxChars 必须是非负有限数，收到 ${JSON.stringify(maxChars)}`);
@@ -83,13 +83,13 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
       `briefJson: index.json 记录 ${indexCount} 段，但 segments.jsonl 读到 0 段（段文件缺失或损坏，index 无法恢复内容）`);
   }
 
-  const items = readLatestSessionCheckpoint(memoHome, taskId, { asOfMs });
+  const items = readLatestSessionCheckpoint(memoHome, taskId, { asOfMs, policy });
   const { checkpoint } = items;
   let quarantined = 0;
   let future = 0;
   const usable = [];
   for (const seg of segments) {
-    if (!usableSegment(seg)) quarantined++;
+    if (!usableSegment(seg, policy)) quarantined++;
     else if (Date.parse(seg.createdAt ?? '') <= asOfMs) usable.push(seg);
     else future++; // 无法解析的时间也无法证明在截面内
   }
@@ -133,7 +133,16 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
   const truncated = excluded.some((item) => item.kind === 'budget');
   const meta = readTaskMeta(memoHome, taskId)?.meta;
   const beforeStart = asOf !== undefined && Date.parse(meta?.startedAt) > asOfMs;
-  const title = beforeStart ? null : safeTaskText(meta?.title) || null;
+  let title = meta?.title;
+  if (asOf !== undefined) {
+    if (meta?.titleHistory?.length) {
+      title = meta.titleHistory.findLast(entry => Date.parse(entry?.at) <= asOfMs)?.title;
+    } else {
+      const changes = [meta?.startedAt, meta?.updatedAt, meta?.closedAt].map(Date.parse).filter(Number.isFinite);
+      if (!changes.length || Math.max(...changes) >= asOfMs) title = null;
+    }
+  }
+  title = beforeStart ? null : safeTaskText(title) || null;
   const closed = asOf === undefined ? meta?.status === 'closed' : Date.parse(meta?.closedAt) <= asOfMs;
   const state = !beforeStart && closed ? 'closed' : 'open';
 

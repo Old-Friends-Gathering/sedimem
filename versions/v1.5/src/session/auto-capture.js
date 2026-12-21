@@ -1,15 +1,15 @@
 // MCP 挂车、收官和 watcher 共用增量守卫。只有精确会话或唯一项目发现可以登记。
-// 捕获失败不影响工具调用；可删除的 autocapture.json 只记录各转录的增长基线。
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+// 捕获失败不影响工具调用；autocapture.json 同时保存一次性归属和各转录增长基线。
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { defaultPolicy } from '../config/policy.js';
 import { coded } from '../core/errors.js';
 import { systemClock } from '../core/clock.js';
-import { pidAlive } from '../storage/lock.js';
+import { pidAlive, withLock } from '../storage/lock.js';
 import { normPath, matchesTranscript, codexIdFromPath, cwdToSessionSlug, safeDirs, findCodexRolloutById, findLatestCodexRollout } from './transcript.js';
-import { isSessionOwnedByOtherTask, discoverUnboundRepoSession, resolveAutoAttachTask, transcriptRoots } from './continuity.js';
+import { readAutoCaptureState, claimedSessionIds, isSessionOwnedByOtherTask, discoverUnboundRepoSession, resolveAutoAttachTask, transcriptRoots } from './continuity.js';
 import { listTaskMetas, readUnifiedTaskMeta } from './task-meta.js';
 import { readBoundSessionIds, rememberSession } from './ledger.js';
 import { findClaudeTranscriptById, findLatestClaudeTranscript } from './transcript-claude.js';
@@ -17,7 +17,7 @@ import {
   agyActivityTime, agyContentBytes, findAgyConversationById, findLatestAgyConversation,
   agyConversationsRoot as defaultAgyConversationsRoot,
 } from './transcript-agy.js';
-import { detectHarnessEnv, AMBIGUOUS_HARNESS, sessionIdFromCallMeta } from './harnesses.js';
+import { detectHarnessEnv, AMBIGUOUS_HARNESS, sessionIdFromCallMeta, SOURCE_KINDS } from './harnesses.js';
 import { createLlmPort, withLlmEnvOverrides } from '../llm/port.js';
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -64,9 +64,7 @@ export function captureOnCloseEnabled(policy = defaultPolicy) {
 
 function ledgerDirExists(memoHome, taskId) {
   const dir = path.join(memoHome, 'sessions', taskId);
-  return existsSync(path.join(dir, 'meta.json'))
-    || existsSync(path.join(dir, 'segments.jsonl'))
-    || existsSync(path.join(dir, 'index.json'));
+  return ['meta.json', 'segments.jsonl', 'index.json'].some(name => existsSync(path.join(dir, name)));
 }
 
 /** DSH 有 id 时只按 id 查，缺省才按 cwd 的 slug 选最新。 */
@@ -117,11 +115,6 @@ export function claudeSessionIdFromPath(file) {
   return m ? m[1] : path.basename(String(file)).replace(/\.jsonl$/, '');
 }
 
-/** 从 agy 会话库文件名取 conversation id（<uuid>.db → <uuid>）。 */
-function agySessionIdFromPath(file) {
-  return path.basename(String(file)).replace(/\.db$/, '');
-}
-
 /** WAL 决定活跃时间，正文长度决定增长量。读取失败时不用文件大小污染基线。 */
 export function probeAgyConversation({ file } = {}) {
   if (!file) return null;
@@ -129,7 +122,7 @@ export function probeAgyConversation({ file } = {}) {
     const mtimeMs = agyActivityTime(file);
     const size = agyContentBytes(file);
     if (size === null) return null;
-    return { mtimeMs, size, sessionId: agySessionIdFromPath(file), file, kind: 'agy' };
+    return { mtimeMs, size, sessionId: path.basename(file, '.db'), file, kind: 'agy' };
   } catch {
     return null;
   }
@@ -142,12 +135,6 @@ function probeHostTranscript(kind, { file, cwd, sessionsRoot, sessionId } = {}) 
   if (kind === 'claude') return probeClaudeTranscript({ file });
   if (kind === 'agy') return probeAgyConversation({ file });
   return probeTranscript({ cwd, sessionsRoot, sessionId });
-}
-
-function hostIdFromPath(kind, file) {
-  if (kind === 'codex') return codexIdFromPath(file);
-  if (kind === 'claude') return claudeSessionIdFromPath(file);
-  return agySessionIdFromPath(file);
 }
 
 function findLatestHostTranscript(kind, { cwd, now, lookbackDays, codexRoot, claudeRoot, agyRoot, agySummariesDb }) {
@@ -173,30 +160,14 @@ export function resolveSessionSource({ sessionId, cwd, lookbackDays = 2, now = D
   };
   for (const kind of Object.keys(byId)) {
     const file = sessionId ? byId[kind]() : findLatestHostTranscript(kind, { cwd, now, lookbackDays, ...roots });
-    if (file) return { kind, file, probe: probeHostTranscript(kind, { file }),
-      ...(!sessionId ? { sessionId: hostIdFromPath(kind, file) } : {}) };
+    if (!file) continue;
+    const probe = probeHostTranscript(kind, { file });
+    return { kind, file, probe, ...(!sessionId ? { sessionId: probe?.sessionId } : {}) };
   }
   return null;
 }
 
-export function readAutoCaptureState(memoHome, taskId, sessionId) {
-  const file = path.join(memoHome, 'sessions', taskId, 'autocapture.json');
-  if (!existsSync(file)) return null;
-  let v;
-  try {
-    v = JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return null; // 坏状态文件 = 重新积累
-  }
-  if (!v || typeof v !== 'object') return null;
-  if (typeof sessionId === 'string' && sessionId !== '') {
-    const per = v.sessions && Object.hasOwn(v.sessions, sessionId) ? v.sessions[sessionId] : null;
-    if (per && typeof per === 'object') return per;
-    // 旧格式只有顶层状态：只有主会话能复用它，其它会话视为首次。
-    return v.sessionId === sessionId ? v : null;
-  }
-  return v;
-}
+export { readAutoCaptureState } from './continuity.js';
 
 function writeAutoCaptureState(memoHome, taskId, patch, sessionId) {
   const dir = path.join(memoHome, 'sessions', taskId);
@@ -215,8 +186,9 @@ function writeAutoCaptureState(memoHome, taskId, patch, sessionId) {
   } else {
     Object.assign(next, patch);
   }
-  // 尾换行（Q8：文件末尾必须有换行符）
-  writeFileSync(path.join(dir, 'autocapture.json'), `${JSON.stringify(next)}\n`);
+  const file = path.join(dir, 'autocapture.json');
+  writeFileSync(file + '.tmp', JSON.stringify(next) + '\n', { mode: 0o600 });
+  renameSync(file + '.tmp', file);
   return next;
 }
 
@@ -229,10 +201,10 @@ export function decideAutoCapture({ memoHome, taskId, policy = defaultPolicy, cl
   if (requireLedger && !force && !ledgerDirExists(memoHome, taskId)) return { ok: false, reason: 'no-ledger' };
   if (typeof state?.lastSuccessAt !== 'number') return { ok: true, reason: 'first-run' };
   const byteThreshold = Math.max(1, Math.round(pol.captureTokens * pol.bytesPerToken));
-  if (!force && probe.kind === 'agy' && state.metricVersion !== 2 && probe.size < state.size) {
+  if (!force && probe.kind === 'agy' && (state.metricVersion ?? 0) < 2 && probe.size < state.size) {
     return probe.size >= byteThreshold
       ? { ok: true, reason: 'threshold-reached', growth: probe.size }
-      : { ok: false, reason: 'below-threshold', growth: probe.size - state.size };
+      : { ok: false, reason: 'below-threshold', growth: probe.size, migrate: true };
   }
   if (!force && probe.mtimeMs === state.mtimeMs && probe.size === state.size) return { ok: false, reason: 'unchanged' };
   const now = nowMs(clock);
@@ -246,31 +218,24 @@ export function decideAutoCapture({ memoHome, taskId, policy = defaultPolicy, cl
   return { ok: false, reason: 'below-threshold', growth };
 }
 
-/** 已知宿主时只允许在同一宿主内按 cwd 找新鲜转录。 */
-function scanHostCwdTranscript(kind, {
-  cwd, now, maxAgeMs, sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb,
-} = {}) {
-  if (!cwd || !Number.isFinite(now)) return null;
+function freshCwdProbe(probe, now, maxAgeMs) {
   const max = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : DEFAULTS.cwdFallbackMaxAgeMs;
-  const minMtimeMs = now - max;
-  const maxMtimeMs = now + CWD_FALLBACK_FUTURE_SLACK_MS;
-  const fresh = (probe) => (probe && probe.mtimeMs >= minMtimeMs && probe.mtimeMs <= maxMtimeMs ? probe : null);
-  if (kind === 'codex' || kind === 'claude' || kind === 'agy') {
-    const file = findLatestHostTranscript(kind, { cwd, now, codexRoot, claudeRoot, agyRoot, agySummariesDb });
-    const probe = fresh(probeHostTranscript(kind, { file }));
-    return probe ? { kind, probe, sessionId: hostIdFromPath(kind, file), file } : null;
-  }
-  // dsh：进程 cwd 折算 slug 目录下 mtime 最新的转录（绑定顺序 ③）。只在兜底链末位走到
-  //（注册表里 dsh 没有 envMark，有 DSH_SESSION_ID 时已经拿到 sid）。
-  if (kind !== 'dsh' || !sessionsRoot) return null;
-  const probe = fresh(probeTranscript({ cwd, sessionsRoot }));
-  return probe ? { kind, probe, sessionId: probe.sessionId } : null;
+  return probe && probe.mtimeMs >= now - max && probe.mtimeMs <= now + CWD_FALLBACK_FUTURE_SLACK_MS;
+}
+
+/** 已知宿主时只允许在同一宿主内按 cwd 找新鲜转录。 */
+function scanHostCwdTranscript(kind, { cwd, now, maxAgeMs, ...roots }) {
+  if (!SOURCE_KINDS.includes(kind) || !cwd || !Number.isFinite(now)) return null;
+  const file = kind === 'dsh' ? undefined : findLatestHostTranscript(kind, { cwd, now, ...roots });
+  const probe = probeHostTranscript(kind, { file, cwd, sessionsRoot: roots.sessionsRoot ?? null });
+  if (!freshCwdProbe(probe, now, maxAgeMs)) return null;
+  return { kind, probe, sessionId: probe.sessionId, ...(file ? { file } : {}) };
 }
 
 /** 失败返回 ran:false。收官可强制捕获，但不能绕过开关和 cwd 时限。 */
 export async function maybeAutoCapture({
   memoHome, taskId, cwd, sessionsRoot, sessionId, policy = defaultPolicy, clock = systemClock,
-  captureTaskImpl, writeSessionRecord, forgetStaleRecords, allowCrossTask = false, signal, probe, force = false, requireLedger = true, captureOnClose = false, llmPort, harnessKind,
+  captureTaskImpl, writeSessionRecord, forgetStaleRecords, signal, probe, force = false, requireLedger = true, captureOnClose = false, llmPort, harnessKind,
   sourceKind, codexFile, codexRoot, claudeFile, claudeRoot, agyFile, agyRoot, agySummariesDb, now, env = process.env,
 } = {}) {
   try {
@@ -278,14 +243,12 @@ export async function maybeAutoCapture({
     const resolvedNow = Number.isFinite(now) ? now : nowMs(clock);
     if (signal?.aborted) return { ran: false, reason: 'error', code: 'E_ABORTED' };
     const sid = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
-    const owned = id => allowCrossTask !== true && isSessionOwnedByOtherTask(memoHome, taskId, id);
-    if (owned(sid)) return { ran: false, reason: 'session-owned-by-other-task' };
+    const owned = id => isSessionOwnedByOtherTask(memoHome, taskId, id);
     const initial = readUnifiedTaskMeta(memoHome, taskId)?.meta;
     if (captureOnClose && !sid && !cwd && !initial?.repo && !initial?.cwd && !env.MEMO_CAPTURE_CWD) {
       return { ran: false, reason: 'no-transcript' };
     }
     cwd ??= initial?.repo || env.MEMO_CAPTURE_CWD || initial?.cwd || CAPTURE_CWD;
-    const state = readAutoCaptureState(memoHome, taskId, sid);
     const roots = transcriptRoots({ sessionsRoot, codexRoot, claudeRoot, agyRoot, agySummariesDb });
     const lookup = { sessionId: sid, cwd, ...roots, now: resolvedNow };
     let resolved;
@@ -310,7 +273,9 @@ export async function maybeAutoCapture({
     const resolvedFile = resolved?.file ?? (kind === 'claude' ? claudeFile : kind === 'agy' ? agyFile : codexFile);
     const tx = probe ?? resolved?.probe ?? probeHostTranscript(kind, { file: resolvedFile, cwd, sessionsRoot: roots.sessionsRoot ?? null, sessionId: sid });
     const targetId = sid ?? tx?.sessionId;
-    if (owned(targetId) || (tx?.sessionId && tx.sessionId !== targetId && owned(tx.sessionId))) return { ran: false, reason: 'session-owned-by-other-task' };
+    if (owned(targetId)) return { ran: false, reason: 'session-owned-by-other-task' };
+    if (tx?.sessionId && tx.sessionId !== targetId) return { ran: false, reason: 'session-id-mismatch' };
+    const state = readAutoCaptureState(memoHome, taskId, targetId);
     const checkActive = () => {
       if (signal?.aborted) throw coded('E_ABORTED', '捕获已取消');
       const current = readUnifiedTaskMeta(memoHome, taskId)?.meta;
@@ -319,24 +284,19 @@ export async function maybeAutoCapture({
           || current.parentScope !== initial.parentScope || (current.repo || current.cwd) !== (initial.repo || initial.cwd)) {
         throw coded('E_SESSION_CLOSED', '任务已关闭或已更换');
       }
-      if (owned(targetId)) throw coded('E_SESSION_OWNED', '会话已属于其他任务');
     };
-    const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx && { ...tx, kind }, state, force, requireLedger });
-    if (kind === 'agy' && d.reason === 'below-threshold' && d.growth < 0) {
+    // 先在锁内排他登记，再释放锁读取转录和调用模型。追加段时由账本在锁内复核任务代际。
+    const saveState = patch => withLock(memoHome, () => {
       checkActive();
-      writeAutoCaptureState(memoHome, taskId, { metricVersion: 2, size: tx.size, mtimeMs: tx.mtimeMs }, sid);
-    }
+      if (owned(targetId)) throw coded('E_SESSION_OWNED', '会话已属于其他任务');
+      writeAutoCaptureState(memoHome, taskId, patch, targetId);
+    });
+    const d = decideAutoCapture({ memoHome, taskId, policy, clock, probe: tx && { ...tx, kind }, state, force, requireLedger });
+    if (d.migrate) await saveState({ metricVersion: 2, size: 0 });
     if (!d.ok) return { ran: false, reason: d.reason, ...(d.waitMs !== undefined ? { waitMs: d.waitMs } : {}) };
     // 时限只限制 cwd 猜测，已绑定的旧转录仍能收官。
-    if (!sid && resolved?.kind && resolved.probe) {
-      const pol = autoCapturePolicy(policy);
-      const maxAgeMs = Number.isFinite(pol.cwdFallbackMaxAgeMs) && pol.cwdFallbackMaxAgeMs >= 0
-        ? pol.cwdFallbackMaxAgeMs
-        : DEFAULTS.cwdFallbackMaxAgeMs;
-      const m = resolved.probe.mtimeMs;
-      if (!(m >= resolvedNow - maxAgeMs && m <= resolvedNow + CWD_FALLBACK_FUTURE_SLACK_MS)) {
-        return { ran: false, reason: 'cwd-fallback-stale' };
-      }
+    if (!sid && resolved?.probe && !freshCwdProbe(resolved.probe, resolvedNow, autoCapturePolicy(policy).cwdFallbackMaxAgeMs)) {
+      return { ran: false, reason: 'cwd-fallback-stale' };
     }
     const impl = captureTaskImpl ?? (await import('./capture.js')).captureTask;
     const ledgerPolicy = policy?.session?.ledger ?? {};
@@ -348,6 +308,7 @@ export async function maybeAutoCapture({
       const ready = typeof port?.ready === 'function' ? port.ready() : port?.ready;
       if (ready === false) port = undefined;
     }
+    await saveState({ lastAttemptAt: resolvedNow, ...(!state ? { metricVersion: 2 } : {}) });
     checkActive();
     const res = await impl({
       memoHome, taskId, cwd, mode, sessionId: targetId, policy, captureOnClose,
@@ -360,15 +321,13 @@ export async function maybeAutoCapture({
       ...(kind === 'agy' ? { agyFile: resolvedFile, agyConversationsRoot: agyRoot } : {}),
       ...(port ? { llmPort: port } : {}),
     });
-    checkActive();
-    writeAutoCaptureState(memoHome, taskId, {
+    await saveState({
       metricVersion: 2,
       mtimeMs: tx.mtimeMs,
       size: tx.size,
-      sessionId: res?.segments?.[0]?.source?.sessionId ?? state?.sessionId ?? tx.sessionId ?? sid ?? null,
+      sessionId: targetId,
       lastSuccessAt: resolvedNow,
-      lastAttemptAt: resolvedNow,
-    }, sid);
+    });
     return {
       ran: true,
       reason: d.reason,
@@ -381,17 +340,7 @@ export async function maybeAutoCapture({
         : {}),
     };
   } catch (e) {
-    try {
-      if (signal?.aborted || readUnifiedTaskMeta(memoHome, taskId)?.meta.status !== 'open'
-          || ['E_NOT_FOUND', 'E_SESSION_CLOSED', 'E_SESSION_OWNED'].includes(e?.code)) throw e;
-      const sid2 = sessionId ?? readBoundSessionId(memoHome, taskId) ?? undefined;
-      writeAutoCaptureState(memoHome, taskId, {
-        lastAttemptAt: nowMs(clock),
-        ...(!readAutoCaptureState(memoHome, taskId, sid2) ? { metricVersion: 2 } : {}),
-      }, sid2);
-    } catch {
-      /* 状态写失败不影响 fail-closed 返回 */
-    }
+    if (e?.code === 'E_SESSION_OWNED') return { ran: false, reason: 'session-owned-by-other-task' };
     return { ran: false, reason: 'error', code: e?.code ?? 'E_CAPTURE_FAILED', message: e?.message ?? String(e) };
   }
 }
@@ -451,9 +400,17 @@ export async function postToolAutoCapture({ state, toolName, args, meta, result,
     const { taskId } = target;
     const task = readUnifiedTaskMeta(memoHome, taskId)?.meta;
     if (task?.status !== 'open') return null;
-    const cwd = task?.repo || process.env.MEMO_CAPTURE_CWD || task?.cwd || overrides.cwd || state?.cwd || CAPTURE_CWD;
+    const cwd = task.repo || task.cwd || overrides.cwd || state?.cwd;
+    sid ??= readBoundSessionId(memoHome, taskId);
+    if (!sid && !cwd) return null;
     if (sid) {
-      rememberSession({ memoHome, taskId, hostSessionId: sid });
+      const registered = await withLock(memoHome, () => {
+        if (isSessionOwnedByOtherTask(memoHome, taskId, sid)) return false;
+        const latest = readUnifiedTaskMeta(memoHome, taskId)?.meta;
+        if (latest?.status !== 'open' || latest.startedAt !== task.startedAt) return false;
+        return rememberSession({ memoHome, taskId, hostSessionId: sid, expectedStartedAt: task.startedAt }).ids.includes(sid);
+      });
+      if (!registered) return null;
     } else {
       // start 或显式任务允许一次性 cwd 兜底，主库无精确 id 时路由已拒绝。
       const order = harness ? [harness.kind] : ['codex', 'claude', 'agy', 'dsh'];
@@ -469,7 +426,6 @@ export async function postToolAutoCapture({ state, toolName, args, meta, result,
       }
       if (!sid) return null;
     }
-    if (isSessionOwnedByOtherTask(memoHome, taskId, sid)) return { ran: false, reason: 'session-owned-by-other-task' };
     return await withCaptureTimeout(signal => maybeAutoCapture({
       requireLedger: !(toolName === 'memory_session_start' && task?.status === 'open'),
       ...source, ...overrides, memoHome, taskId, cwd, sessionId: sid, writeSessionRecord, forgetStaleRecords, signal,
@@ -537,16 +493,12 @@ export function startAutoCaptureWatcher({
       const harness = detectHarnessEnv(process.env);
       const harnessKind = harness && harness.kind !== AMBIGUOUS_HARNESS ? harness.kind : undefined;
       const all = listTaskMetas(memoHome);
-      const allBoundIds = new Set(all.flatMap(t => t.hostSessionIds));
+      const allBoundIds = claimedSessionIds(memoHome);
       const open = all.filter(t => t.status === 'open');
       const counts = new Map();
       const keys = t => {
         const cwd = t.repo || t.cwd;
-        let repo;
-        if (cwd) {
-          repo = normPath(cwd);
-        }
-        return [t.parentScope, repo].filter(Boolean);
+        return [t.parentScope, cwd && normPath(cwd)].filter(Boolean);
       };
       for (const task of open) {
         for (const key of keys(task)) counts.set(key, (counts.get(key) ?? 0) + 1);
@@ -582,13 +534,17 @@ export function startAutoCaptureWatcher({
         if (!found) continue;
         const { sessionId, kind, file } = found;
         // 前面的捕获可能等待过 LLM。真正登记前再核对一次归属和唯一性。
-        const current = listTaskMetas(memoHome);
-        const group = keys(task);
-        if (current.some(t => t.hostSessionIds.includes(sessionId))) continue;
-        if (current.some(t => t.id !== taskId && t.status === 'open' && keys(t).some(k => group.includes(k)))) continue;
-        const latest = current.find(t => t.id === taskId);
-        if (latest?.status !== 'open' || latest.parentScope !== task.parentScope || (latest.repo || latest.cwd) !== cwd) continue;
-        if (!rememberSession({ memoHome, taskId, hostSessionId: sessionId }).added) continue;
+        const added = await withLock(memoHome, () => {
+          const current = listTaskMetas(memoHome);
+          const latest = current.find(t => t.id === taskId);
+          if (stopped || latest?.status !== 'open' || latest.startedAt !== task.startedAt
+              || latest.parentScope !== task.parentScope || (latest.repo || latest.cwd) !== cwd) return false;
+          const group = keys(task);
+          if (current.some(t => t.id !== taskId && t.status === 'open' && keys(t).some(k => group.includes(k)))) return false;
+          if (claimedSessionIds(memoHome).has(sessionId)) return false;
+          return rememberSession({ memoHome, taskId, hostSessionId: sessionId, expectedStartedAt: task.startedAt }).added;
+        });
+        if (!added) continue;
         allBoundIds.add(sessionId);
         await capture(sessionId, { sourceKind: kind, ...(file ? { [kind + 'File']: file } : {}) });
       }
@@ -600,9 +556,9 @@ export function startAutoCaptureWatcher({
   };
   const timer = setInterval(() => { void tick(); }, Math.max(5_000, Number(intervalMs) || 60_000));
   if (typeof timer.unref === 'function') timer.unref();
-  void tick();
+  const initialScan = tick();
   return {
-    started: true,
+    started: true, initialScan,
     stop: () => {
       stopped = true;
       clearInterval(timer);

@@ -246,3 +246,18 @@ test('M2 取消捕获会中止在途 HTTP 请求，且不重试', async () => {
   assert.equal(result.error?.code, 'E_ABORTED');
   assert.equal(calls, 1);
 });
+
+test('调用方取消会传播到实际 HTTP 请求使用的 signal', async () => {
+  const caller = new AbortController();
+  let requestSignal;
+  const port = createLlmPort({ policy: policyOf(), fetchImpl: async (_url, init) => {
+    requestSignal = init.signal;
+    caller.abort('capture cancelled');
+    return okRes();
+  } });
+  const result = await port.complete({ purpose: 'checkpoint', system: 's', user: 'u', signal: caller.signal });
+  assert.ok(requestSignal instanceof AbortSignal);
+  assert.equal(requestSignal.aborted, true);
+  assert.equal(requestSignal.reason, 'capture cancelled');
+  assert.equal(result.error.code, 'E_ABORTED');
+});

@@ -5,9 +5,9 @@ import { usableSegment } from './segment-view.js';
 import { normalizeTitle } from '../core/record.js';
 import { safeTaskText } from './task-meta.js';
 
-export async function materializeSegment({ segment, taskId, writeSessionRecord, signal, checkActive }) {
+export async function materializeSegment({ segment, taskId, writeSessionRecord, signal, checkActive, policy }) {
   const result = { written: 0, skipped: 0, errors: [] };
-  if (segment?.mode !== 'llm' || !usableSegment(segment) || typeof writeSessionRecord !== 'function') {
+  if (segment?.mode !== 'llm' || !usableSegment(segment, policy) || typeof writeSessionRecord !== 'function') {
     return result;
   }
   for (const kind of ['decision', 'gotcha']) {

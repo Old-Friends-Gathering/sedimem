@@ -8,10 +8,7 @@ import { coded } from '../core/errors.js';
 import { parseJsonl } from '../core/jsonl.js';
 
 export function normPath(p) {
-  let resolved;
-  try { resolved = realpathSync(p); } catch { resolved = path.resolve(p); }
-  const normalized = resolved.normalize('NFC');
-  return ['darwin', 'win32'].includes(process.platform) ? normalized.toLowerCase() : normalized;
+  try { return realpathSync.native(p); } catch { return path.resolve(p); }
 }
 
 // slug 只用于定位候选，不足以证明项目归属。精确 id 查询不依赖 cwd。
@@ -25,10 +22,8 @@ export function matchesTranscript(file, kind, cwd) {
       if (!meta?.cwd || normPath(meta.cwd) !== target) return false;
       if ((meta.session_id ?? meta.id ?? codexIdFromPath(file)) !== codexIdFromPath(file)) return false;
     } else {
-      for (const r of records) {
-        const dir = r?.cwd ?? r?.data?.cwd ?? r?.payload?.cwd;
-        if (dir && normPath(dir) !== target) return false;
-      }
+      const dirs = records.flatMap(r => [r?.cwd, r?.data?.cwd, r?.payload?.cwd]).filter(Boolean);
+      if (!dirs.length || dirs.some(dir => !path.isAbsolute(dir) || normPath(dir) !== target)) return false;
     }
     return records.some(rec => {
       const turn = recordToTurn(rec);

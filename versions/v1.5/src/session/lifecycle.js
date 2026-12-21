@@ -16,7 +16,7 @@ import { itemsFileName, scopeFromItemsFileName } from '../config/paths.js';
 import { withLockSync } from '../storage/lock.js';
 import { appendAuditedEventSync } from '../storage/audit.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
-import { listTaskMetas, readUnifiedTaskMeta, syncTaskMeta } from './task-meta.js';
+import { readTaskObject, listTaskMetas, readUnifiedTaskMeta, syncTaskMeta } from './task-meta.js';
 // 只取形状常量，scope-state.js 无反向依赖（无循环）
 import { SCOPE_PATTERN } from '../core/scope-state.js';
 
@@ -103,14 +103,7 @@ export function sessionRegistryPath(memoHome, sessionId) {
 /** 读登记文件；scope 非 session / 文件缺失 / 损坏 → null（缺失按 open 处理） */
 export function readSessionRegistry(memoHome, scope) {
   if (!isSessionScope(scope)) return null;
-  try {
-    const parsed = JSON.parse(
-      readFileSync(sessionRegistryPath(memoHome, scope.slice(SESSION_PREFIX.length)), 'utf8'),
-    );
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
+  return readTaskObject(sessionRegistryPath(memoHome, scope.slice(SESSION_PREFIX.length)));
 }
 
 /** 写/覆盖登记文件（startSession 与 close 用） */
@@ -217,8 +210,8 @@ export async function startSession({
       _sessionInternal: true, // 内部旁路：meta 只允许 lifecycle 写（E_SESSION_META_PROTECTED）
     });
     // 真相源（B-02）：parentScope/status 写进记忆流之外的登记文件，close 以此为准
-    writeSessionRegistry(service.memoHome, scope, meta);
-    syncTaskMeta({ memoHome: service.memoHome, taskId: id, patch: meta, clock });
+    const patch = { ...meta, titleHistory: [{ title: meta.title, at: meta.startedAt }] };
+    syncTaskMeta({ memoHome: service.memoHome, taskId: id, patch, clock, writeRegistry: true });
   } finally {
     await svc.close();
   }
@@ -317,7 +310,7 @@ export function listSessions({ memoHome }) {
 }
 
 /** 改名后同步已有账本。title 去首尾空白后须 1..80 字符且不含换行。 */
-export function renameSession({ memoHome, scope, title }) {
+export function renameSession({ memoHome, scope, title, clock = systemClock }) {
   if (!memoHome) throw coded('E_INVALID_ARG', 'renameSession: memoHome is required');
   requireSessionScope('renameSession: scope 必须形如', scope);
   if (typeof title !== 'string') {
@@ -333,11 +326,12 @@ export function renameSession({ memoHome, scope, title }) {
     throw coded('E_NOT_FOUND', `renameSession: session ${scope} 不存在（sessions/<id>.json 缺失或损坏）`);
   }
   const previous = typeof cur.title === 'string' ? cur.title : '';
-  writeSessionRegistry(memoHome, scope, { ...cur, title: trimmed });
   const taskId = scope.slice(SESSION_PREFIX.length);
+  const history = readUnifiedTaskMeta(memoHome, taskId).meta.titleHistory ?? [];
+  const patch = { title: trimmed, titleHistory: [...history, { title: trimmed, at: clock.now() }] };
   if (existsSync(path.join(memoHome, 'sessions', taskId, 'meta.json'))) {
-    syncTaskMeta({ memoHome, taskId, patch: { title: trimmed } });
-  }
+    syncTaskMeta({ memoHome, taskId, patch });
+  } else writeSessionRegistry(memoHome, scope, { ...cur, ...patch });
   return { scope, title: trimmed, previous };
 }
 
@@ -361,7 +355,13 @@ export function listTaskRemovalPaths(memoHome, scope) {
 
 export function removeSession({ memoHome, scope, clock = systemClock }) {
   if (!memoHome) throw coded('E_INVALID_ARG', 'removeSession: memoHome is required');
-  return withLockSync(memoHome, () => moveToTrash(memoHome, scope, clock));
+  requireSessionScope('removeSession: scope 必须是', scope);
+  return withLockSync(memoHome, () => {
+    if (readUnifiedTaskMeta(memoHome, scope.slice(SESSION_PREFIX.length))?.meta.status === 'closing') {
+      throw coded('E_SESSION_CLOSING', '任务正在关闭，不能删除');
+    }
+    return moveToTrash(memoHome, scope, clock);
+  });
 }
 
 function moveToTrash(memoHome, scope, clock) {

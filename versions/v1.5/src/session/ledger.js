@@ -324,13 +324,15 @@ function boundIds(meta) {
 }
 
 // 自动登记仅追加，不覆盖已有主会话，任务已关闭或删除时跳过。
-export function rememberSession({ memoHome, taskId, hostSessionId, clock = systemClock } = {}) {
+export function rememberSession({ memoHome, taskId, hostSessionId, expectedStartedAt, clock = systemClock } = {}) {
   requireMemoHome(memoHome);
   requireTaskId(taskId);
   const sid = typeof hostSessionId === 'string' ? hostSessionId.trim() : '';
   const current = readUnifiedTaskMeta(memoHome, taskId);
   const ids = boundIds(current?.meta);
-  if (!current || current.meta.status !== 'open' || !sid || /[\r\n\0]/.test(sid) || sid.length > 200) {
+  if (!current || current.meta.status !== 'open'
+      || (expectedStartedAt !== undefined && current.meta.startedAt !== expectedStartedAt)
+      || !sid || /[\r\n\0]/.test(sid) || sid.length > 200) {
     return { added: false, ids };
   }
   const added = !ids.includes(sid);

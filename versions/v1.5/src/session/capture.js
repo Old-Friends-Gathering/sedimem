@@ -471,7 +471,7 @@ export async function captureTask({
   const retire = () => tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forgetStaleRecords, checkActive: guard });
   const materialize = async segment => {
     const { written, errors } = await materializeSegment({
-      segment, taskId, writeSessionRecord, signal, checkActive: guard,
+      segment, taskId, writeSessionRecord, signal, checkActive: guard, policy,
     });
     materialization.materialized += written;
     materialization.materializeErrors.push(...errors);

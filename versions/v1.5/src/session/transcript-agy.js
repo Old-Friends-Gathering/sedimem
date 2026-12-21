@@ -441,7 +441,7 @@ export function hasAgyUserTurn(file) {
   } catch { return false; } finally { db.close(); }
 }
 
-export function agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, from = -Infinity, to = Infinity }) {
+export function agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, requireUser = true, from = -Infinity, to = Infinity }) {
   if (!existsSync(summariesDb)) return [];
   const opened = openAgyDbReadOnly(summariesDb);
   if (!opened.db) return [];
@@ -465,7 +465,8 @@ export function agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, from = 
     if (!validAgyConversationId(id)) continue;
     const t = agyTimeToMs(row.last_modified_time);
     if (!(t >= from && t <= to) || !agyUrisMatch(row.workspace_uris, want, cache)) continue;
-    files.push({ t, f: path.join(conversationsRoot, id + '.db') });
+    const f = path.join(conversationsRoot, id + '.db');
+    if (!requireUser || hasAgyUserTurn(f)) files.push({ t, f });
   }
   return files;
 }
@@ -478,11 +479,11 @@ export function agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, from = 
  * URI 命中 file://<cwd>（或其子路径）。按时间降序取第一个 .db 存在且非空（0 字节不选）的会话路径；
  * 元库 / 表不存在 → null。
  */
-export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, lookbackDays = 2, now = Date.now() } = {}) {
+export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd, requireUser = true, lookbackDays = 2, now = Date.now() } = {}) {
   if (!conversationsRoot || !summariesDb || !cwd) {
     throw coded('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
   }
-  const scored = agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd,
+  const scored = agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, requireUser,
     from: now - Math.max(1, lookbackDays) * 86_400_000, to: now + 3_600_000 });
   scored.sort((a, b) => b.t - a.t);
   for (const c of scored) {

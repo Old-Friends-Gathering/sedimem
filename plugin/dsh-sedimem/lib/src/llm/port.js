@@ -141,11 +141,11 @@ export function createLlmPort({ policy, memoHome, clock = () => Date.now(), fetc
 
     /**
      * 执行一次补全。永不抛异常（除 purpose 非法等参数错误返回失败对象）。
-     * @param {{purpose: string, system: string, user: string, timeoutMs?: number}} args
+     * @param {{purpose: string, system: string, user: string, timeoutMs?: number, signal?: AbortSignal}} args
      * @returns {Promise<{ok:true, text:string, usage:{inTokens:number,outTokens:number}, cached:false}
      *                  |{ok:false, error:{code:string, message:string}}>}
      */
-    async complete({ purpose, system, user, timeoutMs }) {
+    async complete({ purpose, system, user, timeoutMs, signal }) {
       const limit = PURPOSES[purpose];
       if (!limit) {
         return fail('E_INVALID_ARG', `complete: unknown purpose ${JSON.stringify(purpose)}`);
@@ -186,7 +186,9 @@ export function createLlmPort({ policy, memoHome, clock = () => Date.now(), fetc
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (attempt > 0) await doSleep(RETRY_BACKOFF_MS); // 退避后重试（超时/5xx/网络错误）
-        const result = await attemptOnce({ url, body, headers, timeoutMs: timeoutMs || llm.timeoutMs || DEFAULT_TIMEOUT_MS, doFetch, clock });
+        if (signal?.aborted) return fail('E_ABORTED', '调用已取消');
+        const result = await attemptOnce({ url, body, headers, signal, timeoutMs: timeoutMs || llm.timeoutMs || DEFAULT_TIMEOUT_MS, doFetch, clock });
+        if (signal?.aborted) return fail('E_ABORTED', '调用已取消');
         if (result.ok) return result;
         lastError = result.error;
         if (!result.retryable) break; // 4xx 等不可重试错误直接失败
@@ -197,7 +199,7 @@ export function createLlmPort({ policy, memoHome, clock = () => Date.now(), fetc
 }
 
 /** 单次请求尝试：返回成功结果，或 { ok:false, retryable, error } */
-async function attemptOnce({ url, body, headers, timeoutMs, doFetch, clock }) {
+async function attemptOnce({ url, body, headers, timeoutMs, doFetch, clock, signal }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let timedOut = false;
@@ -206,7 +208,7 @@ async function attemptOnce({ url, body, headers, timeoutMs, doFetch, clock }) {
       method: 'POST',
       headers,
       body,
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     });
     if (res.status >= 400 && res.status < 500) {
       // 4xx：请求本身有问题（鉴权/参数），重试没有意义
