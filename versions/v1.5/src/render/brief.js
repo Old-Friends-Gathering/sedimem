@@ -26,7 +26,7 @@ const KIND_ORDER = { pref: 0, decision: 1, gotcha: 2, fact: 3, state: 4 };
  * render 保持纯函数，不在渲染内读盘/扫描）。该行作为最后一行，截断时也保留。
  * @param {{scope: string, records: import('../core/record.js').MemoryRecord[], lines?: number,
  *          clock?: object, dedupeCandidates?: number,
- *          policy?: object, now?: number|string, blocks?: object[]|null}} input
+ *          policy?: object, now?: number|string, blocks?: object[]|null, openTasks?: object[]}} input
  * @returns {string}
  */
 export function renderBrief(a, b = {}) {
@@ -34,8 +34,8 @@ export function renderBrief(a, b = {}) {
   // 与旧单对象签名并存；首参为数组即按新签名归一，保证旧调用零改动。
   const input = Array.isArray(a)
     ? { scope: b.scope, records: a, lines: b.lines ?? 80, clock: b.clock,
-        dedupeCandidates: b.dedupeCandidates, policy: b.policy, now: b.now, blocks: b.blocks }
-    : (a ?? {});
+        dedupeCandidates: b.dedupeCandidates, policy: b.policy, now: b.now, blocks: b.blocks, openTasks: b.openTasks }
+    : { ...a };
   if (!input.scope || typeof input.scope !== 'string') {
     throw invalidArg('renderBrief: scope is required');
   }
@@ -58,7 +58,50 @@ export function renderBrief(a, b = {}) {
   return renderFlat(input);
 }
 
-function renderFlat({ scope, records, lines = 80, dedupeCandidates }) {
+// 先检查原字段再缩短，否则可疑模式落在截断点后时会漏出前半句。
+function taskField(value, max) {
+  if (typeof value !== 'string') return '';
+  if (isSuspicious({ text: value })) return '[suspicious withheld]';
+  const text = value.replace(/\s+/g, ' ').trim();
+  return max ? [...text].slice(0, max).join('') : text;
+}
+
+function taskLine(task) {
+  const state = taskField(task.currentState, 50);
+  const step = taskField(task.nextSteps?.[0], 40);
+  const row = '· ' + taskField(task.scope) + ' ' + taskField(task.title)
+    + (state ? '｜状态：' + state : '') + (step ? '｜下一步：' + step : '');
+  return isSuspicious({ text: row }) ? '· [suspicious withheld]' : row;
+}
+
+// 活跃任务与末行提示优先，标题连同首条一起放入。字符预算按转义后的实际输出计算。
+// 空任务仍走原有两条路径，保留各自的配额、截断提示与字节契约。
+function withTasks({ header, openTasks, groups, footer, lines, totalChars }) {
+  const tasks = openTasks.slice(0, 5).map(taskLine);
+  const rows = [];
+  const cap = Number.isInteger(totalChars) && totalChars >= 0 ? totalChars : DEFAULT_TOTAL_CHARS;
+  const keepFooter = footer && footer.length <= cap;
+  let left = cap - (keepFooter ? footer.length : 0);
+  const add = (...parts) => {
+    const clean = parts.map((part) => neutraliseFence(part.replace(/[\r\n\u2028\u2029]+/g, ' ')));
+    const chars = clean.join('\n').length + (rows.length || keepFooter ? 1 : 0);
+    if (rows.length + parts.length + Number(!!keepFooter) > lines || chars > left) return false;
+    rows.push(...clean);
+    left -= chars;
+    return true;
+  };
+  for (const row of header) if (!add(row)) break;
+  for (const group of [{ title: '## 活跃任务库', kept: tasks }, ...groups]) {
+    const { title, kept } = group;
+    for (let i = 0; i < kept.length; i++) {
+      if (!(i === 0 && title ? add(title, kept[i]) : add(kept[i]))) break;
+    }
+  }
+  if (keepFooter) rows.push(footer);
+  return rows.join('\n');
+}
+
+function renderFlat({ scope, records, lines = 80, dedupeCandidates, openTasks, policy }) {
 
   const footer = typeof dedupeCandidates === 'number' && dedupeCandidates > 0
     ? `待裁决去重候选 ${dedupeCandidates} 条（memory_dedupe_scan 查看）`
@@ -66,6 +109,12 @@ function renderFlat({ scope, records, lines = 80, dedupeCandidates }) {
 
   const { header, rows: body } = prepareScatter(scope, records);
 
+  if (Array.isArray(openTasks) && openTasks.length) {
+    return withTasks({
+      header, openTasks, groups: [{ kept: body.slice(0, lines) }], footer, lines,
+      totalChars: policy?.brief?.totalChars ?? POLICY?.brief?.totalChars,
+    });
+  }
   const all = [...header, ...body];
   if (footer) all.push(footer);
   // S-04：逐行转义围栏标记（含 title/正文带进来的），再进字符裁剪。
@@ -200,7 +249,7 @@ function l3Line(block) {
  * @param {{scope: string, records: object[], lines?: number, dedupeCandidates?: number,
  *          policy?: object, blocks: object[]}} input
  */
-function renderLayered({ scope, records, lines = 80, dedupeCandidates, policy, blocks }) {
+function renderLayered({ scope, records, lines = 80, dedupeCandidates, policy, blocks, openTasks }) {
   const quota = policy?.brief?.quota ?? DEFAULT_LAYERED_QUOTA;
   const totalChars = policy?.brief?.totalChars ?? DEFAULT_TOTAL_CHARS;
 
@@ -238,6 +287,9 @@ function renderLayered({ scope, records, lines = 80, dedupeCandidates, policy, b
     ? `待裁决去重候选 ${dedupeCandidates} 条（memory_dedupe_scan 查看）`
     : null;
 
+  if (Array.isArray(openTasks) && openTasks.length) {
+    return withTasks({ header, openTasks, groups, footer, lines, totalChars });
+  }
   const assemble = (withMarkers) => {
     const parts = [...header];
     for (const g of groups) {

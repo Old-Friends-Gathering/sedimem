@@ -31,7 +31,8 @@ export const INSTRUCTIONS =
   '裁决用 memory_curate(action="apply", decisions=[{ids:[pairs[].aId, pairs[].bId], decision:"a_wins|b_wins|merge|keep_both", note}])；' +
   '若走 memory_curate(action="export") 的批次，则改用 {pairIndex, decision, note} 并带 batchId。' +
   '同簇 merge 是**非破坏**的（败者 superseded 且真相层保留），所以宁判勿漏。这是本记忆系统自我迭代的主通道。' +
-  ' 任务库/会话临时库（memory_session_*）：开始一段任务或可丢弃的工作前用 memory_session_start 建临时库，三条规则——' +
+  ' 新会话开工先看 memory_brief 或 memory_session_list。当前项目已有对应的 open 任务库时，先调 memory_session_brief 续做，不要重复建库。' +
+  ' 任务库/会话临时库（memory_session_*）：新任务用 memory_session_start 建临时库，三条规则——' +
   '①临时库只收 state/decision/gotcha（写 fact 会被拒，错误码 E_SCRATCH_KIND_FORBIDDEN）；' +
   '②memory_session_close 只把 decision/gotcha 晋升主库，其余记录随库 tombstone，并写交接文档；' +
   '③完全手动：不自动建库、不自动压缩、不自动关闭，checkpoint 由你按需追加。';
@@ -331,7 +332,7 @@ export const CORE_TOOL_NAMES = Object.freeze(['memory_search', 'memory_write', '
 /**
  * 按工具面解析可暴露的工具列表。
  * @param {'core'|'all'} surface
- * @param {{sessionTools?: boolean}} [opts] core 下是否额外挂 7 个会话工具
+ * @param {{sessionTools?: boolean}} [opts] core 下是否额外挂 8 个会话工具
  * @returns {object[]}
  */
 export function toolsForSurface(surface = 'all', { sessionTools = false } = {}) {

@@ -1,10 +1,8 @@
-// session/cli-support.js —— session 域里被 CLI 与 MCP 共用的纯常量/纯函数与关库公共主体。
-// 单向依赖：本模块只依赖 session/* 与 core/*，cli 与 mcp 都可以安全 import；
-// 本模块严禁 import cli/* 或 mcp/*（由 tests/unit/arch-boundaries.test.js 断言）。
-// 放这里而非 lifecycle.js：关库主体要 import checkpoint.js，而 checkpoint → lifecycle，
-// lifecycle 再反过来 import 会成环（arch 门禁「src 内 import 图无环」）。
-
+// CLI 和 MCP 共用关库流程。checkpoint 依赖 lifecycle，关库不能反向放回 lifecycle。
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { SESSION_PREFIX, updateSessionRegistry } from './lifecycle.js';
+import { syncTaskMeta } from './task-meta.js';
 import { normalizeCheckpoint } from './checkpoint.js';
 import { renderHandoff, writeHandoff } from './handoff.js';
 
@@ -12,20 +10,9 @@ import { renderHandoff, writeHandoff } from './handoff.js';
 export const PROMOTE_KINDS = new Set(['decision', 'gotcha']);
 
 /**
- * 关库公共主体（CLI `memo session close` 与 MCP memory_session_close 的同一流程）：
- * ① 白名单 kind 晋升主库（tags 加 from-session:<id>）→ 取最后一个 checkpoint 做交接底稿 →
- * ② nextSteps 写成主库一条 handoff state（§2.5）→ ③ 写交接文档 <memoHome>/handoffs/<id>.md →
- * ④ meta 置 closed（同 slot 新值 → write 门禁走 supersede；内部旁路写 meta）+ 登记文件同步置
- * closed（B-03：此后该 scope 写入被拒）→ 其余记录 tombstone（保留 closed meta）。
- * 「已关闭」的幂等判定与分支文案两边不同（CLI 看 meta.status，MCP 看 registry 优先的 status
- * 并附带恢复 scope / 交接文件存在性），由调用方先行处理后再进来。
- * @param {{service: object, main: object, memoHome: string, scope: string,
- *          meta?: object|null, closedAt: () => string}} args
- *   service：绑定 session scope 的服务（读 records、写 closed meta、forget）；main：晋升目标主库；
- *   meta：sessionStatus().meta（缺省用 { id: <sessionId> }）；
- *   closedAt：取 ISO 时间串的函数——晋升、handoff state、交接文档都写完之后、写 closed meta 之前才调用
- *   （与两份旧实现同一时点：可晋升记录越多，这个值越晚；CLI 传 () => clock.now()，MCP 传墙钟）。
- * @returns {Promise<{promoted: object[], checkpoint: object|null, handoffPath: string, forgotten: number}>}
+ * 调用方先检查幂等性。晋升、handoff 与文档全部写完后才调用 closedAt()，
+ * 用同一时间关闭记忆流、登记文件和账本，然后清理其余记录。
+ * @param {{service:object, main:object, memoHome:string, scope:string, meta?:object|null, closedAt:()=>string}} args
  */
 export async function closeSessionWithPromotion({ service, main, memoHome, scope, meta, closedAt }) {
   const sessionId = scope.slice(SESSION_PREFIX.length);
@@ -96,7 +83,11 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
     _sessionInternal: true, // lifecycle 内部写 meta 旁路（E_SESSION_META_PROTECTED 不拦）
   });
   // 登记文件同步置 closed（close/status 的状态真相源；B-03：此后该 scope 写入被拒）
-  updateSessionRegistry(memoHome, scope, { status: 'closed', closedAt: closedMeta.closedAt });
+  const patch = { status: 'closed', closedAt: closedMeta.closedAt };
+  updateSessionRegistry(memoHome, scope, patch);
+  if (existsSync(path.join(memoHome, 'sessions', sessionId, 'meta.json'))) {
+    syncTaskMeta({ memoHome, taskId: sessionId, patch });
+  }
   let forgotten = 0;
   for (const r of service._records.values()) {
     if (r.status !== 'active') continue;

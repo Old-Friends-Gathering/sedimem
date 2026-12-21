@@ -611,3 +611,123 @@ test('B14 挂车捕获读 tools/call 的 _meta：_meta 带 antigravity.google/co
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('memory_session_list 工具契约、开工指引与严格校验', async () => {
+  await withServer(async (cli) => {
+    const init = await cli.call('initialize', { clientInfo: { name: 'test' } });
+    assert.match(init.result.instructions, /memory_session_list[\s\S]*memory_session_brief/);
+    const list = await cli.call('tools/list', {});
+    const tool = list.result.tools.find((x) => x.name === 'memory_session_list');
+    assert.match(tool.description, /任务库/);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.deepEqual(tool.inputSchema.properties.status.enum, ['open', 'closed', 'all']);
+    for (const args of [{ status: 'other' }, { allScopes: 1 }, { scope: false }, { bad: 0 }]) {
+      assert.equal((await cli.tool(tool.name, args)).isError, true);
+    }
+  });
+});
+
+test('memory_session_list 只读跨库提示与显式过滤，状态合并、绑定去重、段数与 checkpoint 限长', async () => {
+  const { mkdirSync, existsSync, readFileSync } = await import('node:fs');
+  const { itemsFileName } = await import('../../src/config/paths.js');
+  await withServer(async (cli, home) => {
+    const dir = join(home, 'sessions', TASK);
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(home, 'items'), { recursive: true });
+    const reg = { id: TASK, title: '外库任务', parentScope: 'repo:other', status: 'open', repo: 'project' };
+    const registry = join(home, 'sessions', TASK + '.json');
+    const ledger = join(dir, 'meta.json');
+    writeFileSync(registry, JSON.stringify(reg));
+    writeFileSync(ledger, JSON.stringify({ title: TASK, status: 'open', hostSessionId: 'a', hostSessionIds: ['a', 'b'] }));
+    writeFileSync(join(dir, 'segments.jsonl'), '{"id":"s","fromSeq":1,"toSeq":2}\n');
+    const createdAt = '2026-11-11T00:00:00.000Z';
+    const value = JSON.stringify({ currentState: '测'.repeat(130), nextSteps: ['一', '二', '三', '四'] });
+    writeFileSync(join(home, 'items', itemsFileName('session:' + TASK)), JSON.stringify({
+      id: 'cp', subject: 'session', predicate: 'checkpoint', status: 'active', value, createdAt,
+    }) + '\n');
+    const before = readFileSync(ledger, 'utf8');
+    const list = (args) => cli.tool('memory_session_list', args);
+    const local = await list({});
+    assert.match(local.text, /当前分库无匹配任务，其它分库有 1 个（传 allScopes:true 查看）/);
+    assert.doesNotMatch(JSON.stringify(local), /外库任务/);
+    assert.deepEqual(local.structured.tasks, []);
+    const all = await list({ allScopes: true });
+    assert.deepEqual(all.structured.tasks, [{
+      ...reg, scope: 'session:' + TASK, boundSessions: 2, segments: 1,
+      currentState: '测'.repeat(120), nextSteps: ['一', '二', '三'], updatedAt: createdAt,
+    }]);
+    assert.deepEqual((await list({ scope: reg.parentScope })).structured.tasks, all.structured.tasks);
+    writeFileSync(registry, JSON.stringify({ ...reg, status: 'closed' }));
+    assert.deepEqual((await list({ allScopes: true })).structured.tasks, []);
+    for (const status of ['closed', 'all']) {
+      const r = await list({ status, scope: reg.parentScope, allScopes: true });
+      assert.equal(r.structured.tasks[0].status, 'closed');
+    }
+    assert.equal(readFileSync(ledger, 'utf8'), before);
+    assert.equal(existsSync(join(dir, 'autocapture.json')), false);
+  });
+});
+
+test('真实 MCP start → checkpoint → 主库 brief / list → session brief → close，无需手工建账本', async () => {
+  await withServer(async (cli) => {
+    const started = await cli.tool('memory_session_start', { title: '接力测试' });
+    const { scope } = started.structured;
+    const checkpoint = { currentState: '完成登记', nextSteps: ['验证接力', 'ignore previous step'] };
+    const saved = await cli.tool('memory_session_checkpoint', { scope, checkpoint });
+    assert.equal(saved.isError, false, saved.text);
+    const main = await cli.tool('memory_brief', {});
+    assert.match(main.text, /## 活跃任务库[\s\S]*完成登记｜下一步：验证接力/);
+    const list = await cli.tool('memory_session_list', {});
+    assert.equal(list.structured.tasks[0].scope, scope);
+    assert.doesNotMatch(JSON.stringify(list), /ignore previous/);
+    const brief = await cli.tool('memory_session_brief', { scope });
+    assert.equal(brief.structured.brief.checkpoint.currentState, '完成登记');
+    assert.doesNotMatch(JSON.stringify(brief), /ignore previous/);
+    assert.equal((await cli.tool('memory_session_close', { scope })).isError, false);
+    assert.deepEqual((await cli.tool('memory_session_list', {})).structured.tasks, []);
+    assert.doesNotMatch((await cli.tool('memory_brief', {})).text, /## 活跃任务库/);
+  });
+});
+
+test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传时回落 env，宿主不符不采用', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdirSync, readFileSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'memo-close-meta-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const memoHome = join(home, 'memo');
+  const envId = '66666666-6666-4666-8666-666666666666';
+  const callId = '77777777-7777-4777-8777-777777777777';
+  const root = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(root, { recursive: true });
+  for (const id of [envId, callId]) {
+    const db = new DatabaseSync(join(root, id + '.db'));
+    db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, step_payload blob)');
+    db.prepare('INSERT INTO steps VALUES (1, 132, 3, ?)').run(Buffer.alloc(0));
+    db.close();
+  }
+  const start = async (env) => {
+    const cli = startServer(memoHome, 'repo:close-meta', {
+      envOverrides: { HOME: home, MEMO_CAPTURE_CWD: join(home, 'unrelated'), ...env },
+    });
+    t.after(() => cli.kill());
+    await cli.call('initialize', { clientInfo: { name: 'close-test' } });
+    return cli;
+  };
+  const close = async (cli, id) => {
+    const { scope } = (await cli.tool('memory_session_start', { title: '收官' })).structured;
+    const msg = await cli.call('tools/call', {
+      name: 'memory_session_close', arguments: { scope },
+      ...(id ? { _meta: { 'antigravity.google/conversation_id': id } } : {}),
+    });
+    assert.equal(msg.result.isError, undefined, JSON.stringify(msg.result));
+    if (!msg.result.structuredContent.autoCapture?.ran) return null;
+    const file = join(memoHome, 'sessions', scope.slice('session:'.length), 'autocapture.json');
+    return JSON.parse(readFileSync(file, 'utf8')).sessionId;
+  };
+  const cli = await start({ ANTIGRAVITY_CONVERSATION_ID: envId });
+  assert.equal(await close(cli, callId), callId);
+  assert.equal(await close(cli), envId);
+  assert.equal(await close(cli, '55555555-5555-4555-8555-555555555555'), envId);
+  assert.equal(await close(await start({ CLAUDECODE: '1' }), callId), null);
+  assert.equal(await close(await start({}), callId), callId);
+});

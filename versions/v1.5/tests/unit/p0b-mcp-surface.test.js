@@ -1,5 +1,5 @@
 // p0b B6.1：MCP 工具面 `--surface core|all` 与 `--session-tools`。
-// 兼容红线：无参数默认 all（17 个）——老客户端不带参数，升级后绝不能静默少工具。
+// 兼容红线：无参数默认 all（18 个）——老客户端不带参数，升级后绝不能静默少工具。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -72,18 +72,18 @@ async function withServer(fn, args, entry = SERVER) {
   }
 }
 
-test('B6.1 toolsForSurface：core=3，all=17，core+session-tools=10', () => {
+test('B6.1 toolsForSurface：core=3，all=18，core+session-tools=11', () => {
   assert.deepEqual(CORE_TOOL_NAMES, ['memory_search', 'memory_write', 'memory_brief']);
   assert.equal(toolsForSurface('all').length, TOOL_DEFS.length);
-  assert.equal(toolsForSurface('all').length, 17);
+  assert.equal(toolsForSurface('all').length, 18);
   assert.deepEqual(toolsForSurface('core').map((t) => t.name).sort(), [...CORE_TOOL_NAMES].sort());
-  assert.equal(toolsForSurface('core', { sessionTools: true }).length, 10);
+  assert.equal(toolsForSurface('core', { sessionTools: true }).length, 11);
 });
 
 test('B6.1 无参数默认 all：老客户端不漏工具', async () => {
   await withServer(async (server) => {
     const names = await toolNames(server);
-    assert.equal(names.length, 17);
+    assert.equal(names.length, 18);
     assert.ok(names.includes('memory_get'));
     assert.ok(names.includes('memory_session_start'));
   }, []);
@@ -98,16 +98,17 @@ test('B6.1 --surface core 只暴露 3 个工具；未暴露的工具调用被拒
   }, ['--surface', 'core']);
 });
 
-test('B6.1 --surface core --session-tools = 10；--surface=all 显式等于默认', async () => {
+test('B6.1 --surface core --session-tools = 11；--surface=all 显式等于默认', async () => {
   await withServer(async (server) => {
     const names = await toolNames(server);
-    assert.equal(names.length, 10);
+    assert.equal(names.length, 11);
     assert.ok(names.includes('memory_search'));
     assert.ok(names.includes('memory_session_close'));
+    assert.ok(names.includes('memory_session_list'));
   }, ['--surface', 'core', '--session-tools']);
   await withServer(async (server) => {
     const names = await toolNames(server);
-    assert.equal(names.length, 17);
+    assert.equal(names.length, 18);
   }, ['--surface=all']);
 });
 

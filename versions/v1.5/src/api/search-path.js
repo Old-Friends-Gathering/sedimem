@@ -7,6 +7,8 @@ import { validateRecord, withPatch } from '../core/record.js';
 import { monotonicDecay } from '../hygiene/conflict.js';
 import { isExpired } from '../hygiene/decay.js';
 import { renderBrief } from '../render/brief.js';
+import { isSessionScope } from '../session/lifecycle.js';
+import { listOpenTaskSummaries } from '../session/task-meta.js';
 import { defaultPolicy as POLICY, kindMeta } from '../config/policy.js';
 import { maskSuspiciousRecord } from './mask.js';
 // 错误工厂从 service.js 反向引用（错误文本被测试断言，必须单一来源）。
@@ -324,8 +326,14 @@ export async function briefRecords(svc, { lines = 80, dedupeCandidates, blocks }
       return d && d.deriveStatus === 'ok' && d.title ? { ...r, title: d.title } : r;
     });
   }
+  let openTasks;
+  if (svc.memoHome && !isSessionScope(svc.scope)) {
+    try {
+      openTasks = listOpenTaskSummaries(svc.memoHome, { parentScope: svc.scope });
+    } catch { /* 某个任务库不可读不应阻断主库简报 */ }
+  }
   return renderBrief({
     scope: svc.scope, records: shaped, lines, clock: svc.clock, dedupeCandidates: candidates,
-    blocks: viewBlocks,
+    blocks: viewBlocks, openTasks,
   });
 }

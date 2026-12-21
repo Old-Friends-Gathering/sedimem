@@ -45,7 +45,7 @@ export function parseServerArgs(argv = []) {
 
 const SERVER_USAGE = '用法: memo-mcp [--surface core|all] [--session-tools]\n' +
   '  --surface core   只暴露 search/write/brief 三个工具（默认 all）\n' +
-  '  --session-tools  core 下额外暴露 7 个会话/任务库工具\n';
+  '  --session-tools  core 下额外暴露 8 个会话/任务库工具\n';
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', 20241105].map(String));
 const FALLBACK_PROTOCOL_VERSION = '2025-06-18';
@@ -124,6 +124,8 @@ async function handleMessage(msg, _service, state) {
           isError: true,
         });
       }
+      // tools/call 串行处理，元信息只对本次 handler 有效（包括失败路径）。
+      state._callMeta = params?._meta ?? null;
       try {
         const { text, structured } = await tool.handler(makeServiceFacade(state), args, state);
         const result = { content: [{ type: 'text', text }] };
@@ -132,7 +134,7 @@ async function handleMessage(msg, _service, state) {
         // 增长并按守卫链决定是否入账。fail-closed —— 任何失败只记进 structuredContent.autoCapture，
         // 绝不影响主调用的返回（docs/06 §22.1）。
         // meta（params._meta）：宿主可能随每次调用下发自己的会话 id（agy 实测形态，B14）。
-        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: params && params._meta });
+        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: state._callMeta });
         if (autoCap) result.structuredContent = { ...(result.structuredContent ?? {}), autoCapture: autoCap };
         return rpcResult(id, result);
       } catch (err) {
@@ -141,6 +143,8 @@ async function handleMessage(msg, _service, state) {
           content: [{ type: 'text', text: `[${err.code || 'E_UNKNOWN'}] ${err.message}` }],
           isError: true,
         });
+      } finally {
+        state._callMeta = null;
       }
     }
     default:

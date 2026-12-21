@@ -17,7 +17,9 @@ import {
 } from '../session/lifecycle.js';
 import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../session/checkpoint.js';
 import { closeSessionWithPromotion } from '../session/cli-support.js';
-import { maybeAutoCapture } from '../session/auto-capture.js';
+import { maybeAutoCapture, resolveCallMetaSource } from '../session/auto-capture.js';
+import { listTaskSummaries, safeTaskText } from '../session/task-meta.js';
+import { neutraliseFence } from '../render/inject.js';
 import { detectHarnessEnv, AMBIGUOUS_HARNESS } from '../session/harnesses.js';
 import { readSegments, taskExists } from '../session/ledger.js';
 import { briefJson, readTaskMeta, renderBriefText } from '../session/ledger-brief.js';
@@ -225,13 +227,7 @@ async function closeSessionTool(a, state) {
     await restoreScopeAfterClose(state, scope, mainScope);
     sessionOrigins.delete(scope);
 
-    // 收官捕获（issue #223，兑现 policy.session.ledger.captureOnClose）：关库前账本可能
-    // 落后于转录——force 一次自动捕获（绕过冷却/阈值，仍 rules 模式、仍 fail-closed）。
-    // B12：与挂车同一套宿主判定（detectHarnessEnv）——宿主由最近的非包装祖先决定。歧义时
-    // fail-closed 不捕获；无歧义时把 harnessKind 传下去（没有会话 id、按 cwd 兜底时只在该
-    // 宿主的转录里找，终审 R3-7），会话 id 取该宿主 sessionEnv（内层 DSH / Codex 无标记时为
-    // undefined → 走限定后的 cwd 兜底）。不再只认 DSH_SESSION_ID，也不会把外层泄漏的 env
-    // 标记当成内层宿主（B12 blocker：外层转录不得写进内层账本）。
+    // 关库后强制检查一次转录。宿主歧义时拒绝捕获，cwd 回落限于已知宿主（#223、B12）。
     let closeCapture = null;
     try {
       const harness = detectHarnessEnv(process.env);
@@ -239,7 +235,8 @@ async function closeSessionTool(a, state) {
         ? { ran: false, reason: 'ambiguous-harness' }
         : await maybeAutoCapture({
           memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
-          sessionId: harness?.sessionId || undefined,
+          // 本次调用的精确会话优先。无效或与宿主矛盾时，保留原 env / 绑定 / cwd 回落链。
+          ...(resolveCallMetaSource(state._callMeta, harness) ?? { sessionId: harness?.sessionId || undefined }),
           ...(harness ? { harnessKind: harness.kind } : {}),
         });
     } catch {
@@ -327,8 +324,47 @@ export async function scopeToolHandler(a, ctx) {
   };
 }
 
+// 仅从文件读取，不打开 service，也不触发挂车捕获。跨库提示只返回数量。
+function listSessionTool({ status = 'open', scope, allScopes = false }, state) {
+  const local = scope === undefined && !allScopes && !isSessionScope(state.scope);
+  const { tasks: matches, otherCount } = listTaskSummaries(MEMO_HOME, {
+    status, parentScope: local ? state.scope : scope,
+  });
+  const tasks = matches.map(({
+    id, scope, title, status, parentScope, repo, hostSessionIds, currentState, nextSteps, updatedAt,
+  }) => ({
+    id, scope, title, status, parentScope: safeTaskText(parentScope) || null, repo: safeTaskText(repo) || null,
+    boundSessions: hostSessionIds.length, segments: readSegments({ memoHome: MEMO_HOME, taskId: id }).segments.length,
+    currentState: [...currentState].slice(0, 120).join(''), nextSteps: nextSteps.slice(0, 3), updatedAt,
+  }));
+  const lines = [local && !tasks.length && otherCount
+    ? `当前分库无匹配任务，其它分库有 ${otherCount} 个（传 allScopes:true 查看）`
+    : `匹配任务库 ${tasks.length} 个`];
+  for (const task of tasks) {
+    const row = `· ${task.scope} ${task.title}（${task.status}，${task.parentScope ?? '未关联'}，${task.boundSessions} 个会话，${task.segments} 段）`
+      + (task.currentState ? '｜状态：' + task.currentState : '')
+      + (task.nextSteps.length ? '｜下一步：' + task.nextSteps.join('、') : '');
+    lines.push(neutraliseFence(row.replace(/\s+/g, ' ')));
+  }
+  return { text: lines.join('\n'), structured: { ok: true, tasks } };
+}
+
 // ===== 会话临时库工具（v0.6 W2）：业务委托 src/session/* 与 cli/session 的晋升白名单 =====
 export const SESSION_TOOL_DEFS = [
+  {
+    name: 'memory_session_list',
+    description: '只读列出任务库及最新进度，默认查看当前主库的 open 任务。传 scope 按主库筛选，或用 allScopes:true 查看所有分库。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['open', 'closed', 'all'], default: 'open' },
+        scope: { type: 'string', description: '关联的主库 parentScope，如 repo:demo' },
+        allScopes: { type: 'boolean', default: false },
+      },
+      additionalProperties: false,
+    },
+    handler: (_s, args, state) => listSessionTool(args, state),
+  },
   {
     name: 'memory_session_start',
     description: '创建一个任务库（= 临时记忆库，scope 形如 session:<id>）：写 meta 并返回 scope。close 时只晋升 decision/gotcha，其余随库丢弃。',
@@ -473,19 +509,18 @@ export const SESSION_TOOL_DEFS = [
       };
     },
   },
-  // ---- 任务账本（v1.2 A3）：简报与段列表。注意本版还没有 --session-tools 开关，
-  //      与上面五个会话工具一样随 TOOL_DEFS 常驻暴露（入口层注册方式完全一致）。 ----
+  // ---- 任务账本：简报与段列表 ----
   {
     name: 'memory_session_brief',
-    description: '读取任务账本简报（人类可读文本）：把段压成上下文接力/决策/卡点/下一步/关键文件，' +
+    description: '读取任务库简报（人类可读文本），汇总 checkpoint、账本段与决策、卡点、下一步和关键文件，' +
       '供接力的下一个 agent 直接读。任务用 task 或 scope=session:<id> 指定（都给必须指向同一任务）；只读，不写盘。',
     inputSchema: {
       type: 'object',
       properties: {
         task: { type: 'string', pattern: '^[a-z0-9][a-z0-9._-]{0,63}$', description: '任务 id，形如 20261114-2221-6a5b（与 scope 二选一）' },
         scope: { type: 'string', pattern: '^session:[a-z0-9][a-z0-9._-]{0,63}$', description: '会话 scope（session:<任务 id>）；给了就优先用它' },
-        asOf: { type: 'string', description: 'ISO-8601 时间：只采用 createdAt <= asOf 的段（冻结截面）' },
-        maxChars: { type: 'number', minimum: 1, maximum: 100000, description: '简报字符预算，默认 2200' },
+        asOf: { type: 'string', description: 'ISO-8601 时间：只采用 createdAt <= asOf 的段与活跃记录' },
+        maxChars: { type: 'number', minimum: 1, maximum: 100000, description: '简报字符预算，默认 4000' },
       },
       additionalProperties: false,
     },

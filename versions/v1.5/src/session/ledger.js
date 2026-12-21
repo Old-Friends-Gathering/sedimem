@@ -21,7 +21,7 @@ import { coded } from '../core/errors.js';
 import { parseJsonl } from '../core/jsonl.js';
 import { newId } from '../core/ids.js';
 import { withLock } from '../storage/lock.js';
-import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
+import { readUnifiedTaskMeta, syncTaskMeta } from './task-meta.js';
 import { formatSessionStamp } from './lifecycle.js';
 
 /** index.json 的版本号（结构变更时递增） */
@@ -128,8 +128,12 @@ function isSegmentShape(seg) {
  */
 export function readSegments({ memoHome, taskId } = {}) {
   const file = segmentsFile(memoHome, taskId);
-  if (!existsSync(file)) return { segments: [], badLines: 0 };
-  const raw = readFileSync(file, 'utf8');
+  let raw;
+  try { raw = readFileSync(file, 'utf8'); }
+  catch (error) {
+    if (error.code === 'ENOENT') return { segments: [], badLines: 0 };
+    throw error;
+  }
   const segments = [];
   const tombstones = new Set();
   let badLines = 0;
@@ -389,46 +393,14 @@ export function bindSession({ memoHome, taskId, hostSessionId, clock = systemClo
   if (/[\r\n\0]/.test(sid) || sid.length > 200) {
     throw coded('E_INVALID_ARG', 'bindSession: hostSessionId 含非法字符或超长（>200）');
   }
-  const dir = path.join(memoHome, 'sessions', taskId);
-  const metaFile = path.join(dir, 'meta.json');
-  const legacyFile = path.join(memoHome, 'sessions', `${taskId}.json`);
-  // 任务存在性：账本标记（segments.jsonl / 旧版登记文件）或 meta 可读。
-  // 不做 existsSync(metaFile) 预检——CodeQL TOCTOU（检查与使用之间文件可能被改）；
-  // 直接读 + 按 errno 分流：ENOENT=没有 meta，其他错误=有 meta 但读不出（视为存在、重写）。
-  const hasLedgerMarker = existsSync(path.join(dir, 'segments.jsonl')) || existsSync(legacyFile);
-  let meta = {};
-  let metaReadable = false;
-  try {
-    meta = JSON.parse(readFileSync(metaFile, 'utf8'));
-    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) meta = {};
-    metaReadable = true;
-  } catch (e) {
-    if ((e?.code ?? '') !== 'ENOENT') metaReadable = true; // 坏 meta → 重写为合法对象
-    meta = {};
+  if (!taskExists(memoHome, taskId)) {
+    throw coded('E_NOT_FOUND', `bindSession: 任务 ${taskId} 不存在（sessions/ 下无账本与登记文件）`);
   }
-  if (!hasLedgerMarker && !metaReadable) {
-    throw coded('E_NOT_FOUND', `bindSession: 任务 ${taskId} 不存在（sessions/ 下无 meta、segments 与登记文件）`);
-  }
-  const previous = typeof meta.hostSessionId === 'string' && meta.hostSessionId !== '' ? meta.hostSessionId : null;
-  meta.taskId = taskId;
-  if (typeof meta.title !== 'string' || meta.title === '') meta.title = taskId;
-  if (typeof meta.status !== 'string' || meta.status === '') meta.status = 'open';
-  if (typeof meta.startedAt !== 'string' || meta.startedAt === '') {
-    meta.startedAt = new Date(clock.nowMs()).toISOString();
-  }
-  // 一个任务可以由多个 DSH 会话接力开发：hostSessionId 保留为「主会话」（最近一次 bind），
-  // hostSessionIds 是全部已关联会话。旧 meta 只有 hostSessionId，读取时自动补齐。
-  const ids = Array.isArray(meta.hostSessionIds)
-    ? meta.hostSessionIds.filter((x) => typeof x === 'string' && x !== '')
-    : [];
-  if (!ids.includes(sid)) ids.push(sid);
-  if (previous && !ids.includes(previous)) ids.unshift(previous);
-  meta.hostSessionIds = ids;
-  meta.hostSessionId = sid;
-  meta.boundAt = new Date(clock.nowMs()).toISOString();
-  mkdirSync(dir, { recursive: true, mode: MEMO_DIR_MODE });
-  writeFileSync(metaFile, `${JSON.stringify(meta, null, 2)}\n`, { mode: MEMO_FILE_MODE });
-  return { file: metaFile, previous, meta };
+  const previous = readUnifiedTaskMeta(memoHome, taskId)?.meta.hostSessionId ?? null;
+  const { meta, ledgerMetaFile } = syncTaskMeta({
+    memoHome, taskId, clock, patch: { hostSessionId: sid, boundAt: new Date(clockMs(clock)).toISOString() },
+  });
+  return { file: ledgerMetaFile, previous, meta };
 }
 
 /**
@@ -439,22 +411,14 @@ export function bindSession({ memoHome, taskId, hostSessionId, clock = systemClo
  * @returns {string[]}
  */
 export function readBoundSessionIds(memoHome, taskId) {
-  let meta;
-  try {
-    meta = JSON.parse(readFileSync(path.join(memoHome, 'sessions', taskId, 'meta.json'), 'utf8'));
-  } catch {
-    return [];
-  }
-  if (!meta || typeof meta !== 'object') return [];
-  const ids = [];
-  const push = (x) => {
-    if (typeof x === 'string' && x.trim() !== '' && x.length <= 200 && !/[\r\n\0]/.test(x) && !ids.includes(x.trim())) {
-      ids.push(x.trim());
-    }
-  };
-  if (typeof meta.hostSessionId === 'string') push(meta.hostSessionId);
-  if (Array.isArray(meta.hostSessionIds)) meta.hostSessionIds.forEach(push);
-  return ids;
+  const meta = readUnifiedTaskMeta(memoHome, taskId)?.meta;
+  return boundIds(meta);
+}
+
+function boundIds(meta) {
+  if (!meta) return [];
+  const { hostSessionId: primary, hostSessionIds: ids } = meta;
+  return primary ? [primary, ...ids.filter((id) => id !== primary)] : ids;
 }
 
 /**
@@ -466,22 +430,18 @@ export function rememberSession({ memoHome, taskId, hostSessionId, clock = syste
   requireMemoHome(memoHome);
   requireTaskId(taskId);
   const sid = typeof hostSessionId === 'string' ? hostSessionId.trim() : '';
-  if (sid === '' || /[\r\n\0]/.test(sid) || sid.length > 200) return { added: false, ids: readBoundSessionIds(memoHome, taskId) };
-  const metaFile = path.join(memoHome, 'sessions', taskId, 'meta.json');
-  let meta;
-  try {
-    meta = JSON.parse(readFileSync(metaFile, 'utf8'));
-  } catch {
-    return { added: false, ids: readBoundSessionIds(memoHome, taskId) };
+  const current = readUnifiedTaskMeta(memoHome, taskId);
+  const ids = boundIds(current?.meta);
+  if (!current || current.meta.status === 'closed' || !sid || /[\r\n\0]/.test(sid) || sid.length > 200) {
+    return { added: false, ids };
   }
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return { added: false, ids: [] };
-  const ids = readBoundSessionIds(memoHome, taskId);
-  if (ids.includes(sid)) return { added: false, ids };
-  ids.push(sid);
-  meta.hostSessionIds = ids;
-  if (typeof meta.hostSessionId !== 'string' || meta.hostSessionId === '') meta.hostSessionId = sid;
-  writeFileSync(metaFile, `${JSON.stringify(meta, null, 2)}\n`, { mode: MEMO_FILE_MODE });
-  return { added: true, ids };
+  const added = !ids.includes(sid);
+  if (!added && current.hasLedgerMeta) return { added, ids };
+  if (added) ids.push(sid);
+  syncTaskMeta({
+    memoHome, taskId, clock, patch: { hostSessionIds: ids, hostSessionId: current.meta.hostSessionId || sid },
+  });
+  return { added, ids };
 }
 
 /**
@@ -592,7 +552,11 @@ export async function archiveTask({ memoHome, taskId, clock = systemClock } = {}
     // 先整目录 rename（内容原样保留），再把同级 meta 放进去
     if (hasDir) renameSync(dir, dest);
     else mkdirSync(dest, { recursive: true });
-    if (hasMeta) renameSync(metaFile, path.join(dest, 'meta.json'));
+    if (hasMeta) {
+      // 双源并存时不能用登记文件覆盖归档账本中的 hostSessionIds。
+      const file = existsSync(path.join(dest, 'meta.json')) ? 'registry.json' : 'meta.json';
+      renameSync(metaFile, path.join(dest, file));
+    }
 
     return { movedTo: dest, name };
   });
