@@ -27,7 +27,7 @@ const { postToolAutoCapture, resolveSessionSource, probeAgyConversation } =
 after(() => rmSync(MEMO_HOME_TMP, { recursive: true, force: true }));
 
 import {
-  SID, SID_OLD, CWD, TS_SEC, createStepsDb, createSummariesDb, stepPayload, tmpDir,
+  SID, SID_OLD, CWD, createStepsDb, createSummariesDb, stepPayload, tmpDir,
 } from '../support/agy-fixture.js';
 
 const BASE_POLICY = {

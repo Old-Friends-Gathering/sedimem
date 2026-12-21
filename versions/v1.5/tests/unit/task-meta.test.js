@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createClock } from '../../src/core/clock.js';
 import { itemsFileName } from '../../src/config/paths.js';
 import { serviceFactory } from '../support/session-factory.js';
@@ -212,7 +212,7 @@ test('rename / close 遇到坏账本时按登记修复，纯登记旧任务改�
   const { memoHome, ledger, seedLedger } = fixture(t);
   writeSessionRegistry(memoHome, scope, original);
   renameSession({ memoHome, scope, title: '先改名' });
-  assert.equal(existsSync(ledger), false);
+  assert.equal(existsSync(dirname(ledger)), false);
   seedLedger([]);
   renameSession({ memoHome, scope, title: '修复标题' });
   assert.equal(read(ledger).title, '修复标题');

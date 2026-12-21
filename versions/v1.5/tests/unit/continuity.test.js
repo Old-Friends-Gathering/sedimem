@@ -336,7 +336,7 @@ test('M3 符号链接与编码叠加，agy 略过首个坏步，Codex 比对真�
   assert.equal(find()?.kind, 'codex');
   mkdirSync(f.roots.agyRoot);
   createSummariesDb(f.roots.agySummariesDb, [{ id: SID, time: new Date(now).toISOString(),
-    uris: JSON.stringify(['file://' + encodeURI(alias).replace('#', '%23')]) }]);
+    uris: JSON.stringify(['file://' + encodeURI(alias).replaceAll('#', '%23')]) }]);
   const file = join(f.roots.agyRoot, SID + '.db');
   createStepsDb(file, [{ stepType: 14, payload: Buffer.from([255]) },
     { stepType: 14, payload: stepPayload({ type: 14, text: '有效', source: 4 }) }]);
