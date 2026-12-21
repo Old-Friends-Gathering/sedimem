@@ -13,6 +13,7 @@ import { systemClock } from '../core/clock.js';
 import { coded } from '../core/errors.js';
 import { parseJsonl } from '../core/jsonl.js';
 import { itemsFileName, scopeFromItemsFileName } from '../config/paths.js';
+import { withLockSync } from '../storage/lock.js';
 import { appendAuditedEventSync } from '../storage/audit.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
 import { listTaskMetas, readUnifiedTaskMeta, syncTaskMeta } from './task-meta.js';
@@ -145,13 +146,10 @@ export function resolveParentScope(memoHome, scope, meta) {
   return { parentScope: null, source: 'none' };
 }
 
-/**
- * 写路径门禁（B-03）：session 状态为 closed 时拒绝写入（E_SESSION_CLOSED）。
- * 登记文件或账本任一已关闭就拒写。两侧都缺失时兼容旧 session。
- */
+// 登记或账本任一进入 closing/closed 即拒写。无元数据的旧任务仍兼容普通写入。
 export function assertSessionOpen(memoHome, scope) {
   if (!isSessionScope(scope)) return;
-  if (readUnifiedTaskMeta(memoHome, scope.slice(SESSION_PREFIX.length))?.meta.status === 'closed') {
+  if (['closed', 'closing'].includes(readUnifiedTaskMeta(memoHome, scope.slice(SESSION_PREFIX.length))?.meta.status)) {
     throw coded('E_SESSION_CLOSED',
       `任务库 ${scope} 已关闭，不再接受写入；被 close 后写入的记录既不会晋升也不会被清理。` +
       `请用 memory_session_start 新建任务库，或把当前 scope 切回主库。`);
@@ -343,8 +341,8 @@ export function renameSession({ memoHome, scope, title }) {
   return { scope, title: trimmed, previous };
 }
 
-/** 将 items、登记文件和账本目录一起移到 trash/<stamp>/，并写 session_remove 审计事件。 */
-export function removeSession({ memoHome, scope, clock = systemClock }) {
+/** 删除预览和实际移动共用同一组存在性与文件类型检查。 */
+export function listTaskRemovalPaths(memoHome, scope) {
   if (!memoHome) throw coded('E_INVALID_ARG', 'removeSession: memoHome is required');
   requireSessionScope('removeSession: scope 必须形如', scope);
   const sessionId = scope.slice(SESSION_PREFIX.length);
@@ -358,6 +356,16 @@ export function removeSession({ memoHome, scope, clock = systemClock }) {
   if (sources.length === 0) {
     throw coded('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
   }
+  return sources;
+}
+
+export function removeSession({ memoHome, scope, clock = systemClock }) {
+  if (!memoHome) throw coded('E_INVALID_ARG', 'removeSession: memoHome is required');
+  return withLockSync(memoHome, () => moveToTrash(memoHome, scope, clock));
+}
+
+function moveToTrash(memoHome, scope, clock) {
+  const sources = listTaskRemovalPaths(memoHome, scope);
   const movedTo = path.join(memoHome, 'trash', formatSessionStamp(clock.nowMs ? clock.nowMs() : Date.now()));
   mkdirSync(movedTo, { recursive: true });
   const files = [];

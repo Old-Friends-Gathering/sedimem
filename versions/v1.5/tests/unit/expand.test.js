@@ -67,7 +67,7 @@ async function seedTask(taskId, ranges) {
   const out = [];
   for (const [fromSeq, toSeq, over] of ranges) {
     const segment = makeSegment(fromSeq, toSeq, over);
-    await appendSegment({ memoHome: home, taskId, segment, clock });
+    await appendSegment({ allowCreate: true, memoHome: home, taskId, segment, clock });
     out.push(segment);
   }
   return out;
@@ -246,7 +246,7 @@ describe('expand: B9 按来源还原', () => {
         anchor: { path: f, fromSeq: 1, toSeq: 4, generation: tx.generation, fromUuid: 'u-ccc1', toUuid: 'u-ccc3' },
         source: { kind: 'claude', path: f, sessionId: 'b9-claude-sess', events: 3 },
       });
-      await appendSegment({ memoHome: home, taskId: 't-b9-claude', segment, clock });
+      await appendSegment({ allowCreate: true, memoHome: home, taskId: 't-b9-claude', segment, clock });
 
       const res = expandSegment({ memoHome: home, taskId: 't-b9-claude', segmentId: segment.id });
       const parsed = parseExpanded(res.text);
@@ -274,7 +274,7 @@ describe('expand: B9 按来源还原', () => {
         anchor: { path: f, fromSeq: 1, toSeq: 3 },
         source: { kind: 'codex', path: f, sessionId: 'b9-codex-sess', events: 3 },
       });
-      await appendSegment({ memoHome: home, taskId: 't-b9-codex', segment, clock });
+      await appendSegment({ allowCreate: true, memoHome: home, taskId: 't-b9-codex', segment, clock });
 
       const res = expandSegment({ memoHome: home, taskId: 't-b9-codex', segmentId: segment.id });
       const parsed = parseExpanded(res.text);
@@ -301,7 +301,7 @@ describe('expand: B9 按来源还原', () => {
         anchor: { path: f, fromSeq: 2, toSeq: 4 },
         source: { kind: 'agy', path: f, sessionId: 'b9-agy', events: 2 },
       });
-      await appendSegment({ memoHome: home, taskId: 't-b9-agy', segment, clock });
+      await appendSegment({ allowCreate: true, memoHome: home, taskId: 't-b9-agy', segment, clock });
 
       const res = expandSegment({ memoHome: home, taskId: 't-b9-agy', segmentId: segment.id });
       const parsed = parseExpanded(res.text);

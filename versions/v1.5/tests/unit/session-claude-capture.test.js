@@ -224,7 +224,7 @@ test('resolveSessionSource：DSH → Codex → Claude 依次；只给 cwd 时三
     // Claude 转录（根下直置）
     const claudeFile = path.join(claudeRoot, `${SID_A}.jsonl`);
     mkdirSync(claudeRoot, { recursive: true });
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
 
     const r1 = resolveSessionSource({ sessionId: SID_A, cwd: CWD, sessionsRoot, codexRoot, claudeRoot });
     assert.equal(r1.kind, 'dsh', 'DSH 优先');
@@ -241,7 +241,7 @@ test('resolveSessionSource：DSH → Codex → Claude 依次；只给 cwd 时三
     const claudeRoot2 = path.join(home, 'claude2');
     const slugDir = path.join(claudeRoot2, cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
-    writeFileSync(path.join(slugDir, `${SID_B}.jsonl`), '{}\n');
+    writeFileSync(path.join(slugDir, SID_B + '.jsonl'), JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     const r4 = resolveSessionSource({
       cwd: CWD,
       sessionsRoot: path.join(home, 'absent-dsh'),
@@ -290,10 +290,11 @@ test('postToolAutoCapture：overrides.sessionId 优先；CLAUDE_CODE_SESSION_ID 
     writeFileSync(dshFile, 'z');
     const claudeFile = path.join(claudeRoot, `${SID_A}.jsonl`);
     mkdirSync(claudeRoot, { recursive: true });
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     // 账本目录已存在（挂车捕获只维护已有账本）
     mkdirSync(path.join(home, 'sessions', 'task-claude'), { recursive: true });
     writeFileSync(path.join(home, 'sessions', 'task-claude', 'segments.jsonl'), '');
+    writeFileSync(path.join(home, 'sessions', 'task-claude', 'meta.json'), JSON.stringify({ status: 'open' }));
 
     const calls = [];
     const captureTaskImpl = async (args) => {
@@ -346,6 +347,7 @@ test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，�
     const agySummariesDb = path.join(home, 'agy-summaries.db');
     mkdirSync(path.join(home, 'sessions', 'task-fallback'), { recursive: true });
     writeFileSync(path.join(home, 'sessions', 'task-fallback', 'segments.jsonl'), '');
+    writeFileSync(path.join(home, 'sessions', 'task-fallback', 'meta.json'), JSON.stringify({ status: 'open' }));
     // 夹具日期按 now（Date.now()）生成：Codex 兜底只扫「今天 + 昨天」，写死日期自 2026-12-09 起必红
     const now = Date.now();
     const t = new Date(now);
@@ -355,12 +357,12 @@ test('postToolAutoCapture：无任何 env 会话 id → 先找 Codex 最新，�
     const codexSid = '44444444-4444-4444-8444-444444444444';
     const codexFile = path.join(codexRoot, yyyy, mm, dd, `rollout-${yyyy}-${mm}-${dd}T09-00-00-${codexSid}.jsonl`);
     mkdirSync(path.dirname(codexFile), { recursive: true });
-    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n`);
+    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n{"type":"response_item","payload":{"role":"user","content":"用户消息"}}\n`);
     utimesSync(codexFile, new Date(now), new Date(now));
     const slugDir = path.join(claudeRoot, cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_A}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
 
     const calls = [];

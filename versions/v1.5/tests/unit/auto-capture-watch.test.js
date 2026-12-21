@@ -12,7 +12,7 @@ function fixture() {
   mkdirSync(path.join(home, 'sessions'), { recursive: true });
   const write = (id, status) => writeFileSync(
     path.join(home, 'sessions', `${id}.json`),
-    `${JSON.stringify({ id, status, cwd: home })}\n`,
+    `${JSON.stringify({ id, status, cwd: home, hostSessionId: id })}\n`,
   );
   write('20261118-0001-open', 'open');
   write('20261118-0002-closed', 'closed');

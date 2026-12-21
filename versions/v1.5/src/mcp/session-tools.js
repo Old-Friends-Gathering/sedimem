@@ -16,11 +16,9 @@ import {
   resolveParentScope,
 } from '../session/lifecycle.js';
 import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../session/checkpoint.js';
-import { closeSessionWithPromotion } from '../session/cli-support.js';
-import { maybeAutoCapture, resolveCallMetaSource } from '../session/auto-capture.js';
-import { listTaskSummaries, safeTaskText } from '../session/task-meta.js';
+import { runCloseCapture, closeSessionWithPromotion } from '../session/cli-support.js';
+import { readUnifiedTaskMeta, listTaskSummaries, safeTaskText } from '../session/task-meta.js';
 import { neutraliseFence } from '../render/inject.js';
-import { detectHarnessEnv, AMBIGUOUS_HARNESS } from '../session/harnesses.js';
 import { readSegments, taskExists } from '../session/ledger.js';
 import { briefJson, readTaskMeta, renderBriefText } from '../session/ledger-brief.js';
 import {
@@ -218,24 +216,9 @@ async function closeSessionTool(a, state) {
     }
     const main = await getService(mainScope); // 晋升目标主库（真实 service，可 write）
 
-    // 晋升前检查最后一段，使用同一任务服务，让晋升立即读到新记录。宿主歧义时拒绝捕获，cwd 回落限于已知宿主（#223、B12）。
-    let closeCapture = null;
-    try {
-      const harness = detectHarnessEnv(process.env);
-      closeCapture = harness?.kind === AMBIGUOUS_HARNESS
-        ? { ran: false, reason: 'ambiguous-harness' }
-        : await maybeAutoCapture({
-          memoHome: MEMO_HOME, taskId: sessionId, captureOnClose: true, force: true,
-          writeSessionRecord: ({ record }) => svc.write(record),
-          ...(status.meta?.repo ? { cwd: status.meta.repo } : {}),
-          // 本次调用的精确会话优先。无效或与宿主矛盾时，保留原 env / 绑定 / cwd 回落链。
-          ...(resolveCallMetaSource(state._callMeta, harness) ?? { sessionId: harness?.sessionId || undefined }),
-          ...(harness ? { harnessKind: harness.kind } : {}),
-        });
-    } catch {
-      closeCapture = null; // 绝不影响 close 本身
-    }
-
+    const capture = await runCloseCapture({
+      service: svc, memoHome: MEMO_HOME, taskId: sessionId, callMeta: state._callMeta,
+    });
     // ① 晋升 → ② handoff state → ③ 交接文档 → ④ closed meta + tombstone
     //（与 CLI `memo session close` 的公共主体，见 session/cli-support.js）
     const { promoted, handoffPath, forgotten } = await closeSessionWithPromotion({
@@ -249,7 +232,7 @@ async function closeSessionTool(a, state) {
       text: `任务库 ${sessionId} 已关闭：晋升 ${promoted.length} 条到主库（${mainScope}），tombstone ${forgotten} 条；交接文档 ${handoffPath}`,
       structured: {
         ok: true, scope, alreadyClosed: false, promoted, forgotten, handoffPath,
-        ...(closeCapture ? { autoCapture: closeCapture } : {}),
+        ...capture,
       },
     };
   } finally {
@@ -328,10 +311,15 @@ export async function scopeToolHandler(a, ctx) {
 
 // 仅从文件读取，不打开 service，也不触发挂车捕获。跨库提示只返回数量。
 function listSessionTool({ status = 'open', scope, allScopes = false }, state) {
-  const local = scope === undefined && !allScopes && !isSessionScope(state.scope);
-  const { tasks: matches, otherCount } = listTaskSummaries(MEMO_HOME, {
-    status, parentScope: local ? state.scope : scope,
-  });
+  const local = scope === undefined && !allScopes;
+  let parentScope = local ? state.scope : scope;
+  if (local && isSessionScope(state.scope)) {
+    parentScope = readUnifiedTaskMeta(MEMO_HOME, state.scope.slice('session:'.length))?.meta.parentScope;
+    if (!parentScope) return {
+      text: '无法确定当前任务的主库，查看全部请传 allScopes: true', structured: { ok: true, tasks: [] },
+    };
+  }
+  const { tasks: matches, otherCount } = listTaskSummaries(MEMO_HOME, { status, parentScope });
   const tasks = matches.map(({
     id, scope, title, status, parentScope, repo, hostSessionIds, currentState, nextSteps, updatedAt,
   }) => ({

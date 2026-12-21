@@ -15,8 +15,10 @@ import {
 import { checkMcpToken, createMcpTokenGate } from './token-gate.js';
 import { coded } from '../core/errors.js';
 import { postToolAutoCapture, startAutoCaptureWatcher } from '../session/auto-capture.js';
+import { forgetStaleRecords } from '../session/cli-support.js';
 
-const writeSessionRecord = async ({ scope, record }) => (await getService(scope)).write(record);
+const writeSessionRecord = async ({ scope, record, checkActive }) => (await getService(scope)).write(record, { checkActive });
+const forgetStale = async args => forgetStaleRecords(await getService(args.scope), args);
 
 /**
  * 解析 server 参数（B6）：`memo mcp --surface core|all [--session-tools]`。
@@ -136,7 +138,7 @@ async function handleMessage(msg, _service, state) {
         // 增长并按守卫链决定是否入账。fail-closed —— 任何失败只记进 structuredContent.autoCapture，
         // 绝不影响主调用的返回（docs/06 §22.1）。
         // meta（params._meta）：宿主可能随每次调用下发自己的会话 id（agy 实测形态，B14）。
-        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: state._callMeta, result: structured, writeSessionRecord });
+        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: state._callMeta, result: structured, writeSessionRecord, forgetStaleRecords: forgetStale });
         if (autoCap) result.structuredContent = { ...(result.structuredContent ?? {}), autoCapture: autoCap };
         return rpcResult(id, result);
       } catch (err) {
@@ -168,7 +170,7 @@ async function main() {
   const tokenGate = await createMcpTokenGate();
   // v1.4.1：周期扫描 open 任务（不依赖 memory_* 工具调用）。pid 锁保证多端只有一个 watcher。
   const autoWatcher = startAutoCaptureWatcher({
-    writeSessionRecord,
+    writeSessionRecord, forgetStaleRecords: forgetStale,
     log: (m) => process.stderr.write(`[memo] ${m}\n`),
   });
 

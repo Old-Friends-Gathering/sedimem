@@ -98,7 +98,10 @@ export async function refreshIncremental(svc) {
     // 同一快照被重复消费（reload 的水位回退、半行补齐等）：不能重复计入版本链/索引，
     // 否则 hits、版本数与 dupRatio 类指标会被污染
     if (prev && prev.validTo === r.validTo && prev.status === r.status
-        && prev.contentHash === r.contentHash && prev.hits === r.hits) {
+        && prev.contentHash === r.contentHash && prev.hits === r.hits
+        && prev.v === r.v && prev.trust === r.trust
+        && JSON.stringify(prev.taint) === JSON.stringify(r.taint)
+        && JSON.stringify(prev.tags) === JSON.stringify(r.tags)) {
       continue;
     }
     foldRecord(svc, r);

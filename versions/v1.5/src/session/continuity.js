@@ -3,24 +3,31 @@ import { statSync } from 'node:fs';
 import path from 'node:path';
 import { listTaskMetas } from './task-meta.js';
 import { harnessByKind } from './harnesses.js';
-import { codexIdFromPath, codexRollouts, cwdToSessionSlug, readFirstCodexMeta, safeDirs } from './transcript.js';
+import { codexIdFromPath, codexRollouts, cwdToSessionSlug, matchesTranscript, safeDirs } from './transcript.js';
 import { findLatestClaudeTranscript } from './transcript-claude.js';
 import { agyActivityTime, agyContentBytes, agySummariesDb, agyWorkspaceFiles, hasAgyUserTurn } from './transcript-agy.js';
 
 const sessionTask = scope => /^session:([a-z0-9][a-z0-9._-]{0,63})$/.exec(scope ?? '')?.[1];
 const validId = id => typeof id === 'string' && id.trim() && id.length <= 200 && !/[\/\\\r\n\0]/.test(id);
 
+export function isSessionOwnedByOtherTask(memoHome, taskId, sessionId) {
+  const sid = typeof sessionId === 'string' && sessionId.trim();
+  return !!sid && listTaskMetas(memoHome).some(t => t.id !== taskId && t.hostSessionIds.includes(sid));
+}
+
 export function resolveAutoAttachTask({ memoHome, scope, toolName, result, sessionId }) {
   const taskId = (toolName === 'memory_session_start' && sessionTask(result?.scope)) || sessionTask(scope);
-  if (taskId) return { taskId, autoAttached: false };
+  const target = (id, autoAttached) => isSessionOwnedByOtherTask(memoHome, id, sessionId)
+    ? null : { taskId: id, autoAttached };
+  if (taskId) return target(taskId, false);
   if (!/^(repo|dir):.+/.test(scope) || !validId(sessionId)) return null;
   const tasks = listTaskMetas(memoHome);
   const bound = tasks.filter(t => t.hostSessionIds.includes(sessionId.trim()));
   const open = bound.filter(t => t.status === 'open');
-  if (open.length === 1) return { taskId: open[0].id, autoAttached: false };
+  if (open.length === 1) return target(open[0].id, false);
   if (bound.length) return null;
   const matches = tasks.filter(t => t.parentScope === scope && t.status === 'open');
-  return matches.length === 1 ? { taskId: matches[0].id, autoAttached: true } : null;
+  return matches.length === 1 ? target(matches[0].id, true) : null;
 }
 
 // 只要注入过任一根目录，就禁止其余宿主回退到本机目录。
@@ -54,7 +61,7 @@ export function discoverUnboundRepoSession({ task, allBoundIds = new Set(), now 
   }
   if (claudeRoot) {
     const file = findLatestClaudeTranscript({
-      projectsRoot: claudeRoot, cwd, now, lookbackDays: maxAgeMs / 86_400_000,
+      projectsRoot: claudeRoot, cwd, now, requireUser: true, lookbackDays: maxAgeMs / 86_400_000,
       accept: (f, time) => eligible(path.basename(f, '.jsonl'), time),
     });
     if (file) add('claude', path.basename(file, '.jsonl'), file);
@@ -69,13 +76,11 @@ export function discoverUnboundRepoSession({ task, allBoundIds = new Set(), now 
   }
   // 先按活动时间排序，只有可能胜出的候选才读元信息和用户步。
   for (const { kind, sessionId, file, mtimeMs, size } of candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-    if (kind === 'codex') {
-      const meta = readFirstCodexMeta(file);
-      if ((meta?.session_id ?? meta?.id ?? sessionId) !== sessionId) continue;
-      if (typeof meta?.cwd !== 'string' || !meta.cwd || path.resolve(meta.cwd) !== path.resolve(cwd)) continue;
-    }
+    if ((kind === 'codex' || kind === 'dsh') && !matchesTranscript(file, kind, cwd)) continue;
     if (kind === 'agy' && !hasAgyUserTurn(file)) continue;
-    const probe = { sessionId, mtimeMs, size: kind === 'agy' ? agyContentBytes(file) ?? 0 : size };
+    const bytes = kind === 'agy' ? agyContentBytes(file) : size;
+    if (bytes === null) continue;
+    const probe = { sessionId, mtimeMs, size: bytes };
     if (kind === 'dsh') return { kind, sessionId, probe };
     return { kind, sessionId, file, probe: { ...probe, kind, file } };
   }

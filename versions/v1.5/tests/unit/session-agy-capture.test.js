@@ -406,7 +406,7 @@ test('resolveSessionSource：DSH → Codex → Claude → Antigravity；只给 c
 test('probeAgyConversation：stat 级探测 kind=agy、sessionId 取文件名去 .db', () => {
   const dir = tmpDir('probe');
   const file = path.join(dir, `${SID}.db`);
-  writeFileSync(file, '');
+  createStepsDb(file, []);
   const p = probeAgyConversation({ file });
   assert.equal(p.kind, 'agy');
   assert.equal(p.sessionId, SID);
@@ -418,7 +418,7 @@ test('probeAgyConversation：stat 级探测 kind=agy、sessionId 取文件名去
 });
 
 // ── 9b. probe 的 WAL 口径（B14，agy 1.5.25 端到端实测）────────────────────
-test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较大者；size 取内容字节数（单调，不随 checkpoint 回落）；读不出时取 0', () => {
+test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较大者；size 取内容字节数（单调，不随 checkpoint 回落）；读不出时返回 null', () => {
   const dir = tmpDir('probe-wal');
   const file = path.join(dir, `${SID}.db`);
   // 真实形态：宿主用写连接开着 WAL 模式的库，新步只提交到 -wal，主库文件不动
@@ -453,16 +453,16 @@ test('B14 probeAgyConversation：WAL 模式——mtime 取主库与 -wal 的较�
   const p0 = probeAgyConversation({ file: file2 });
   assert.equal(p0.size, 500, '空 WAL 不计 size');
   assert.equal(p0.mtimeMs, statSync(file2).mtimeMs, '空 WAL 不得把一小时前的库刷成「新鲜」');
-  // 读不出内容字节数（不是 SQLite 库 / 没有 steps 表）→ size 取 0，不拿文件大小顶替：两种口径混写在
+  // 读不出内容字节数（不是 SQLite 库 / 没有 steps 表）→ 返回 null，不拿文件大小顶替：两种口径混写在
   // 同一个 size 里，一次读失败就会让随后的捕获把文件大小记成基线、之后的增长量长期为负
   const plain = path.join(dir, 'plain.db');
   writeFileSync(plain, Buffer.alloc(1000, 1));
   writeFileSync(`${plain}-wal`, Buffer.alloc(300, 2));
-  assert.equal(probeAgyConversation({ file: plain }).size, 0, '读不出内容时取 0');
+  assert.equal(probeAgyConversation({ file: plain }), null);
   // mtime 取主库与非空 WAL 的较大者：主库更新（例如被 touch 过）时取主库的
   const later = new Date(Date.now() + 5000);
-  utimesSync(plain, later, later);
-  assert.equal(probeAgyConversation({ file: plain }).mtimeMs, statSync(plain).mtimeMs, '主库比 WAL 新 → 取主库的 mtime');
+  utimesSync(file2, later, later);
+  assert.equal(probeAgyConversation({ file: file2 }).mtimeMs, statSync(file2).mtimeMs, '主库比 WAL 新 → 取主库的 mtime');
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -474,6 +474,7 @@ test('postToolAutoCapture：ANTIGRAVITY_CONVERSATION_ID 命中 → sourceKind=ag
   createStepsDb(agyFile, [{ stepType: 14, payload: stepPayload({ type: 14, text: 'q' }) }]);
   mkdirSync(path.join(home, 'sessions', 'task-agy'), { recursive: true });
   writeFileSync(path.join(home, 'sessions', 'task-agy', 'segments.jsonl'), '');
+  writeFileSync(path.join(home, 'sessions', 'task-agy', 'meta.json'), JSON.stringify({ status: 'open' }));
 
   const calls = [];
   const captureTaskImpl = async (args) => {
@@ -517,6 +518,7 @@ test('postToolAutoCapture：无 env 会话 id 且 Codex/Claude 均空 → Antigr
   sdb.close();
   mkdirSync(path.join(home, 'sessions', 'task-fallback'), { recursive: true });
   writeFileSync(path.join(home, 'sessions', 'task-fallback', 'segments.jsonl'), '');
+  writeFileSync(path.join(home, 'sessions', 'task-fallback', 'meta.json'), JSON.stringify({ status: 'open' }));
 
   const calls = [];
   const captureTaskImpl = async (args) => {

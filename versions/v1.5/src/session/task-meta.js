@@ -7,6 +7,8 @@ import { parseJsonl } from '../core/jsonl.js';
 import { itemsFileName } from '../config/paths.js';
 import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
 import { defaultPolicy } from '../config/policy.js';
+import { effectiveTrust, effectiveTaint } from '../core/trust.js';
+import { liveSegmentIds, unsupportedCapture } from './segment-view.js';
 import { isSuspicious } from '../hygiene/suspicious.js';
 
 const PUBLIC_FIELDS = ['id', 'parentScope', 'title', 'startedAt', 'closedAt', 'cwd', 'repo', 'status'];
@@ -49,7 +51,7 @@ function mergeMeta(taskId, registry, ledger, patch = {}) {
   meta.title = nonempty(patch.title) ? patch.title : titles.find((title) => title.trim() !== taskId) ?? titles[0] ?? '';
   // closed 不可逆，包括旧账本只有 closedAt 的情况。
   meta.status = meta.closedAt || ordered.some((src) => src.status === 'closed')
-    ? 'closed' : ordered.find((src) => nonempty(src.status))?.status;
+    ? 'closed' : ordered.some(src => src.status === 'closing') ? 'closing' : ordered.find((src) => nonempty(src.status))?.status;
   const ids = new Set();
   for (const src of [ledger, registry, patch]) {
     const list = Array.isArray(src?.hostSessionIds) ? src.hostSessionIds : [];
@@ -129,6 +131,7 @@ function parseCheckpoint(record) {
   if (!isObject(data)) return null;
   const list = (arr) => Array.isArray(arr) ? arr.filter(nonempty).map(safeTaskText) : [];
   return {
+    trust: effectiveTrust(record), taint: effectiveTaint(record), recordId: record.id,
     intent: safeTaskText(data.intent), currentState: safeTaskText(data.currentState),
     nextSteps: list(data.nextSteps), pendingJobs: list(data.pendingJobs),
     criticalContext: safeTaskText(data.criticalContext), errorsAndFixes: list(data.errorsAndFixes),
@@ -149,6 +152,7 @@ export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null } 
     if (asOfMs !== null) {
       const start = validDate(r.createdAt) ? r.createdAt : r.validFrom;
       if (validDate(start) && Date.parse(start) > asOfMs) continue;
+      if (validDate(r.validFrom) && Date.parse(r.validFrom) > asOfMs) continue;
       // 关闭快照沿用原 createdAt，变更真正生效于 validTo。无时间的墓碑仍遮蔽旧行。
       if (validDate(r.validTo) && Date.parse(r.validTo) > asOfMs &&
           (r.status === 'superseded' || r.status === 'tombstoned' || r.tombstone || r.kind === 'tombstone')) {
@@ -160,12 +164,15 @@ export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null } 
     }
     byId.set(r.id, r);
   }
+  const liveIds = liveSegmentIds(memoHome, taskId, asOfMs);
   let latest = -Infinity;
   for (const record of byId.values()) {
-    if (record.status !== 'active' || record.tombstone || record.kind === 'tombstone'
+    if (unsupportedCapture(record, liveIds) || record.status !== 'active' || record.tombstone || record.kind === 'tombstone'
       || record.suspicious || flagged(record.tags) || flagged(record.taint)) continue;
     const ms = Date.parse(validDate(record.createdAt) ? record.createdAt : record.validFrom);
-    if (asOfMs !== null && (!Number.isFinite(ms) || ms > asOfMs || Date.parse(record.validTo) <= asOfMs)) continue;
+    if (asOfMs !== null && (!Number.isFinite(ms) || ms > asOfMs
+      || (record.validFrom != null && !(Date.parse(record.validFrom) <= asOfMs))
+      || (record.validTo != null && !(asOfMs < Date.parse(record.validTo))))) continue;
     if (record.subject === 'session') {
       if (record.predicate !== 'checkpoint' || !Number.isFinite(ms) || ms < latest) continue;
       const checkpoint = parseCheckpoint(record);
@@ -199,6 +206,7 @@ export function listTaskSummaries(memoHome, { status = 'open', parentScope } = {
     tasks.push({
       id, scope: 'session:' + id, title: safeTaskText(meta.title) || id, status: meta.status ?? 'unknown',
       parentScope: meta.parentScope, repo, cwd, startedAt, updatedAt, hostSessionIds,
+      checkpointTrust: checkpoint?.trust, checkpointTaint: checkpoint?.taint, checkpointRecordId: checkpoint?.recordId,
       currentState: checkpoint?.currentState ?? '', nextSteps: checkpoint?.nextSteps ?? [],
     });
   }

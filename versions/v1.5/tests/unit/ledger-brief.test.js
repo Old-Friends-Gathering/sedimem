@@ -204,7 +204,7 @@ describe('ledger-brief: 预算', () => {
 
     assert.equal(brief.budget.truncated, true);
     assert.equal(brief.budget.maxChars, 10);
-    assert.equal(brief.budget.usedChars, 9, '只有第一条决策「决定采用 A 方案」= 9 字放得进去');
+    assert.equal(brief.budget.usedChars, 10, '第一条决策占 9 字，摘要占余下 1 字');
     assert.ok(brief.budget.usedChars <= brief.budget.maxChars);
     assert.equal(brief.decisions.length, 1);
     assert.deepEqual(brief.gotchas, []);
@@ -217,6 +217,7 @@ describe('ledger-brief: 预算', () => {
       { kind: 'budget', reason: 'maxChars', count: 2 }, // gotchas 丢 2
       { kind: 'budget', reason: 'maxChars', count: 3 }, // nextSteps 丢 3
       { kind: 'budget', reason: 'maxChars', count: 2 }, // references 丢 2
+      { kind: 'budget', reason: 'maxChars', count: 1 }, // 摘要截断
     ]);
     // 段级排除行仍在 budget 行之前
     assert.deepEqual(brief.excluded.slice(0, 2), [

@@ -6,12 +6,11 @@
 import { readFile } from 'node:fs/promises';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { itemsFileName } from '../config/paths.js';
 import { coded } from '../core/errors.js';
 import { systemClock } from '../core/clock.js';
 import { defaultPolicy } from '../config/policy.js';
 import { parseArgs, parseJsonOr } from './commands/shared.js';
-import { PROMOTE_KINDS, closeSessionWithPromotion } from '../session/cli-support.js';
+import { PROMOTE_KINDS, closeSessionWithPromotion, runCloseCapture, forgetStaleRecords } from '../session/cli-support.js';
 
 // 兼容旧导出路径：常量本体已迁到 session/cli-support.js（arch 边界：mcp 不依赖 cli）。
 export { PROMOTE_KINDS };
@@ -19,7 +18,7 @@ import {
   SESSION_PREFIX, isSessionScope,
   startSession, sessionStatus, sweepSessions,
   resolveParentScope,
-  listSessions, renameSession, removeSession,
+  listSessions, renameSession, removeSession, listTaskRemovalPaths,
 } from '../session/lifecycle.js';
 import { normalizeCheckpoint, parseDshSummary, writeCheckpoint } from '../session/checkpoint.js';
 import { autoCheckpoint } from '../session/checkpoint-llm.js';
@@ -216,7 +215,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
       try {
         const status = sessionStatus({ service: svc });
         // 幂等：meta 已是 closed → 直接返回 already-closed，不再晋升/落盘
-        if (status.meta && status.meta.status === 'closed') {
+        if (status.status === 'closed') {
           return emit(`session ${sessionId} 已关闭（幂等，无动作）\n`,
             { scope, alreadyClosed: true, status });
         }
@@ -234,6 +233,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
 
         // ① 晋升 → ② handoff state → ③ 交接文档 → ④ closed meta + tombstone
         //（与 MCP memory_session_close 的公共主体，见 session/cli-support.js）
+        const capture = await runCloseCapture({ service: svc, memoHome, taskId: sessionId, policy: service.policy });
         const { promoted, checkpoint, handoffPath, forgotten } = await closeSessionWithPromotion({
           service: svc, main, memoHome, scope, meta: status.meta, closedAt: () => clock.now(),
         });
@@ -241,7 +241,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
         return emit(
           `session ${sessionId} 已关闭：晋升 ${promoted.length} 条到主库，` +
             `tombstone ${forgotten} 条；交接文档 ${handoffPath}\n`,
-          { scope, alreadyClosed: false, promoted, forgotten, handoffPath, checkpoint },
+          { scope, alreadyClosed: false, promoted, forgotten, handoffPath, checkpoint, ...capture },
         );
       } finally {
         // main 是 close 内现开的主库服务时要关；沿用入口 service 时不关（归调用方）
@@ -297,7 +297,10 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
           memoHome, taskId, sourceKind, codexFile, claudeFile, agyFile, mode, llmPort, dryRun,
           cwd: typeof opts.cwd === 'string' ? opts.cwd : process.cwd(),
           sessionId: typeof opts['session-id'] === 'string' ? opts['session-id'] : undefined,
-          ...(!dryRun ? { writeSessionRecord: ({ record }) => svc.write(record) } : {}),
+          ...(!dryRun ? {
+            writeSessionRecord: ({ record, checkActive }) => svc.write(record, { checkActive }),
+            forgetStaleRecords: args => forgetStaleRecords(svc, args),
+          } : {}),
         });
       } finally {
         await svc?.close();
@@ -452,13 +455,7 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
       const sessionId = scope.slice(SESSION_PREFIX.length);
       // 预览（无 --yes）：打印将移动的文件，退出码 2（与用法错误同档，提示需确认）
       if (opts.yes !== true) {
-        const candidates = [
-          path.join(memoHome, 'items', itemsFileName(scope)),
-          path.join(memoHome, 'sessions', `${sessionId}.json`),
-        ].filter((p) => existsSync(p));
-        if (candidates.length === 0) {
-          throw coded('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
-        }
+        const candidates = listTaskRemovalPaths(memoHome, scope);
         writeOut(`将移动以下文件到 ${path.join(memoHome, 'trash', '<yyyymmdd-HHMMSS>')}/：\n`);
         for (const p of candidates) writeOut(`  ${path.basename(p)}\n`);
         writeOut(`确认请加 --yes：memo session remove --scope ${scope} --yes\n`);

@@ -140,7 +140,7 @@ export class MemoryService {
   async _commit(record, op = 'write', detail = {}) { return lifecycle.commit(this, record, op, detail); }
 
   // —— write-path ——
-  async write(input) { return writePath.writeRecord(this, input); }
+  async write(input, options) { return writePath.writeRecord(this, input, options); }
   async supersede(args) { return writePath.supersedeRecord(this, args); }
   async forget(args) { return writePath.forgetRecord(this, args); }
   async enforceQuota(opts) { return writePath.enforceQuota(this, opts); }

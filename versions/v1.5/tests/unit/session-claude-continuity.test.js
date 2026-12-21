@@ -68,7 +68,7 @@ test('B7① 无宿主 env + 47 小时前的同 cwd Claude 转录 → 不捕获�
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now - 47 * 3_600_000), new Date(now - 47 * 3_600_000));
     b7Ledger(home, taskId);
     const calls = [];
@@ -93,7 +93,7 @@ test('B7② 无宿主 env + 刚写入的转录 → 捕获一次，但不登记�
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
     b7Ledger(home, taskId);
     const calls = [];
@@ -125,7 +125,7 @@ test('B7③ 嵌套宿主（DSH_SESSION_ID + CLAUDECODE/CLAUDE_CODE_SESSION_ID）
     const claudeRoot = path.join(home, 'claude');
     mkdirSync(claudeRoot, { recursive: true });
     const claudeFile = path.join(claudeRoot, `${SID_A}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
     b7Ledger(home, taskId);
     const calls = [];
@@ -158,7 +158,7 @@ test('B7④ 歧义宿主（DSH_SESSION_ID + ANTIGRAVITY_CONVERSATION_ID 并存�
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
     // B10（M5 夹具）：再放一份 90 秒内的同 cwd DSH 转录——歧义 fail-closed 那一行若被删，
     // 歧义 env 落进 cwd 兜底时这份新鲜转录必须不被捕（0 次调用才是非空转的断言）
@@ -194,7 +194,7 @@ test('B10·M5 歧义 fail-closed：歧义 env + 显式 overrides.sessionId 也�
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
     b7Ledger(home, taskId);
     const calls = [];
@@ -230,12 +230,12 @@ test('B7⑤ 已知宿主（仅 CLAUDECODE）没有会话 id → 只查该宿主�
     const codexRoot = path.join(home, 'codex');
     const codexFile = path.join(codexRoot, yyyy, mm, dd, `rollout-${yyyy}-${mm}-${dd}T09-00-00-${codexSid}.jsonl`);
     mkdirSync(path.dirname(codexFile), { recursive: true });
-    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n`);
+    writeFileSync(codexFile, `${JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'session_meta', payload: { session_id: codexSid, cwd: CWD } })}\n{"type":"response_item","payload":{"role":"user","content":"用户消息"}}\n`);
     utimesSync(codexFile, new Date(now), new Date(now));
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
     b7Ledger(home, taskId);
     const calls = [];
@@ -270,7 +270,7 @@ test('B7⑥ 超过 cwd 兜底时限（cwdFallbackMaxAgeMs）的转录不再被�
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${SID_B}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now - maxAgeMs - 1), new Date(now - maxAgeMs - 1));
     b7Ledger(home, taskId);
     const calls = [];
@@ -298,7 +298,7 @@ test('B7·watcher 兜底猜测不进 hostSessionIds → watcher 不会按猜测�
     const slugDir = path.join(home, 'claude', cwdToClaudeSlug(CWD));
     mkdirSync(slugDir, { recursive: true });
     const claudeFile = path.join(slugDir, `${guessedSid}.jsonl`);
-    writeFileSync(claudeFile, '{}\n');
+    writeFileSync(claudeFile, JSON.stringify({ type: 'user', cwd: CWD, message: { role: 'user', content: '继续工作' } }));
     utimesSync(claudeFile, new Date(now), new Date(now));
     b7Ledger(home, taskId);
     const calls = [];
@@ -310,6 +310,9 @@ test('B7·watcher 兜底猜测不进 hostSessionIds → watcher 不会按猜测�
     assert.equal(calls.length, 1, '前置：猜测捕获发生了一次');
     assert.deepEqual(b7BoundIds(home, taskId), [], '猜测的 id 不在登记表');
 
+    b7Ledger(home, 'watch-control');
+    writeFileSync(path.join(home, 'sessions', 'watch-control', 'meta.json'),
+      JSON.stringify({ status: 'open', hostSessionId: SID_A }));
     // watcher 只按已登记 id 续捕：stub 收集每轮 tick 的 maybeAutoCapture 入参
     const watcherCalls = [];
     const w = startAutoCaptureWatcher({
@@ -508,6 +511,7 @@ test('B9 未改写、只追加：第二次只捕获新增段（幂等语义不�
     // 同一转录上的重叠区间照旧拒绝（未传 staleSegmentIds → 行为不变）
     await assert.rejects(
       () => appendSegment({
+        allowCreate: true,
         memoHome: home, taskId,
         segment: {
           fromSeq: 2, toSeq: 4,
@@ -567,4 +571,39 @@ test('B9 anchorStillValid：锚不带 generation 恒为有效（DSH / Codex / ag
   const anchored = { path: '/x/t.jsonl', fromSeq: 1, toSeq: 3, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' };
   assert.equal(anchorStillValid(anchored, { generation: 'g1', turns: seqd }), true);
   assert.equal(anchorStillValid(anchored, { generation: 'g2', turns: seqd }), false);
+});
+
+test('M1 真实 service + LLM rewind 同步撤回物化记录，旧来源不能进入简报和晋升', async t => {
+  const { serviceFactory } = await import('../support/session-factory.js');
+  const { briefJson } = await import('../../src/session/ledger-brief.js');
+  const support = await import('../../src/session/cli-support.js');
+  const memoHome = mkdtempSync(path.join(tmpdir(), 'memo-llm-rewind-'));
+  t.after(() => rmSync(memoHome, { recursive: true, force: true }));
+  const taskId = 'rewind';
+  const scope = 'session:rewind';
+  b7Ledger(memoHome, taskId);
+  const service = await serviceFactory({ memoHome, scope });
+  const main = await serviceFactory({ memoHome, scope: 'repo:rewind' });
+  t.after(() => Promise.all([service.close(), main.close()]));
+  const file = path.join(memoHome, SID_B + '.jsonl');
+  const run = (rows, db) => {
+    writeFileSync(file, rows.join('\n') + '\n');
+    return captureTask({ ...b9Task(memoHome, taskId, file), mode: 'llm',
+      llmPort: { complete: async () => JSON.stringify({ summary: db, decisions: ['数据库改用 ' + db] }) },
+      writeSessionRecord: ({ record }) => service.write(record),
+      forgetStaleRecords: args => support.forgetStaleRecords(service, args) });
+  };
+  const first = await run(FIRST_BATCH, 'MySQL');
+  const oldTag = 'from-segment:' + first.segments[0].id;
+  const old = [...service._records.values()].find(r => r.tags.includes(oldTag));
+  assert.ok(old);
+  await run([...FIRST_BATCH.slice(0, 2), cl(U3, 'user', '重问'), cl(A3, 'assistant', '改用新库')], 'PostgreSQL');
+  assert.equal(service._records.get(old.id).status, 'tombstoned');
+  await service.write({ text: '漏撤回的 MySQL', kind: 'decision', tags: [oldTag], source: { agent: 'capture' } });
+  await service.write({ text: '人工保留', kind: 'decision', tags: [oldTag], source: { agent: 'cli' } });
+  const brief = briefJson({ memoHome, taskId });
+  assert.doesNotMatch(JSON.stringify(brief), /MySQL/);
+  const result = await support.closeSessionWithPromotion({ memoHome, service, scope, main, closedAt: () => new Date().toISOString() });
+  assert.deepEqual(result.promoted.map(r => r.text).sort(), ['人工保留', '数据库改用 PostgreSQL'].sort());
+  assert.doesNotMatch(JSON.stringify([...main._records.values()]), /MySQL/);
 });

@@ -70,6 +70,7 @@ function makeSegment(fromSeq, toSeq, over = {}) {
 
 async function append(fromSeq, toSeq, over = {}) {
   return appendSegment({
+    allowCreate: true,
     memoHome: home, taskId: 'task-1', segment: makeSegment(fromSeq, toSeq, over), clock: fixedClock(),
   });
 }
@@ -146,6 +147,7 @@ describe('ledger: appendSegment + index', () => {
   test('appendSegment 结构性校验：区间倒置 / anchor 缺失 → E_INVALID_ARG', async () => {
     await assert.rejects(
       () => appendSegment({
+        allowCreate: true,
         memoHome: home, taskId: 'task-1', segment: makeSegment(5, 5), clock: fixedClock(),
       }),
       { code: 'E_INVALID_ARG' },
@@ -153,7 +155,7 @@ describe('ledger: appendSegment + index', () => {
     const noAnchor = makeSegment(1, 2);
     delete noAnchor.anchor;
     await assert.rejects(
-      () => appendSegment({ memoHome: home, taskId: 'task-1', segment: noAnchor, clock: fixedClock() }),
+      () => appendSegment({ allowCreate: true, memoHome: home, taskId: 'task-1', segment: noAnchor, clock: fixedClock() }),
       { code: 'E_INVALID_ARG' },
     );
   });
@@ -385,6 +387,7 @@ describe('ledger: B9 转录改写后的锚有效性（generation / fromUuid / to
     // 传了但不合法（非数组）→ 照旧抛
     await assert.rejects(
       () => appendSegment({
+        allowCreate: true,
         memoHome: home, taskId: 'task-1',
         segment: makeSegment(2, 5, { anchor: { path: anchorPath, fromSeq: 2, toSeq: 5, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' } }),
         clock: fixedClock(),
@@ -394,6 +397,7 @@ describe('ledger: B9 转录改写后的锚有效性（generation / fromUuid / to
     );
     // 传失效段 id → 放行（转录被改写后新区间必然与旧段重叠）
     const again = await appendSegment({
+      allowCreate: true,
       memoHome: home, taskId: 'task-1',
       segment: makeSegment(1, 5, { anchor: { path: anchorPath, fromSeq: 1, toSeq: 5, generation: 'g1', fromUuid: 'u-1', toUuid: 'u-2' } }),
       clock: fixedClock(),

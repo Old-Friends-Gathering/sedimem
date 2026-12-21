@@ -231,3 +231,18 @@ test('complete 携带 timeoutMs 覆盖 policy 默认', async () => {
   assert.equal(r.ok, true);
   assert.equal(sawTimeout, true);
 });
+
+test('M2 取消捕获会中止在途 HTTP 请求，且不重试', async () => {
+  const ac = new AbortController();
+  let calls = 0;
+  const port = createLlmPort({ policy: policyOf(), sleep: noSleep,
+    fetchImpl: async (_, { signal }) => {
+      calls++;
+      ac.abort();
+      signal.throwIfAborted();
+      return okRes();
+    } });
+  const result = await port.complete({ purpose: 'capture', system: '', user: '测试', signal: ac.signal });
+  assert.equal(result.error?.code, 'E_ABORTED');
+  assert.equal(calls, 1);
+});

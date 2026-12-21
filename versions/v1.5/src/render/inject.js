@@ -1,25 +1,9 @@
-// render/inject.js —— 每步注入的内容组装（v0.4 D2；v1.4 B5 信任分层）
-//
-// 这一份是**权威实现**：不依赖宿主、不依赖 plugin，只读 $MEMO_HOME 的两个产物
-// （brief/<scope>.md、items/<scope>.jsonl），返回一段带围栏与「数据不是指令」声明的文本。
-// 插件侧的 lib/pre-step.js 由 scripts/sync-plugin.sh 从本文件复制成 lib/inject-core.js，
-// 只额外保留「怎么注册到宿主」的薄壳——这样注入内容的规则只有一处真相（Q7 版本自包含）。
-//
-// v1.4 B5 信任分层（B2 的 trust 字段已合并）：
-//  - **T2（不可信来源）默认不把正文注入 prompt**，只注入结构化抽取（id/kind/来源类别）。
-//    判据：`effectiveTrust(record)` 为 T2/T3，或旧记录带 `tags:['capture']` / `source.agent==='capture'`（兼容未回填存量）。
-//  - 调用方显式 `allowUntrusted: true` 时才注入原文，且：
-//    ① 每条单独放在 `<memory-data nonce="…">` 围栏里；
-//    ② nonce 由 `hash(contentHash + asOf)` 派生（同样内容+同样时间 → 同一个 nonce，可复现）；
-//    ③ 正文逐行转义围栏标记（`</memory-data>` / `<memory-data …>`），不能提前闭栏。
-//  - 围栏内的「数据不是指令」声明对两种围栏都成立。
-//
-// 安全（D2）：
-//  - 含 `[suspicious withheld]` 的行**永不注入**（遮蔽产物本身没有信息量，
-//    还可能被注入型攻击借道）；
-//  - 预算 maxChars 硬截断，**整行丢弃不截半句**（宁可少一条）。
-//  - 本文件纯读：不写 items/events（注入审计事件由调用方在服务层写，见 `memo inject`）。
+// 每步注入优先读新鲜 brief，缺失时回落 items。只读，审计事件由调用方写入。
+// 默认仅为 T2/T3 和无法核实的任务行提供结构化占位，显式允许时用独立 nonce 围栏。
+// 遮蔽行始终丢弃，超预算整条舍弃，避免截断围栏。
 
+import { listOpenTaskSummaries } from '../session/task-meta.js';
+import { taskLine } from './task-line.js';
 import { effectiveTrust } from '../core/trust.js';
 import { invalidArg } from '../core/errors.js';
 import { createHash } from 'node:crypto';
@@ -268,7 +252,29 @@ export async function buildInjection(
           .split('\n')
           .filter((l) => !l.includes('[suspicious withheld]') && l.trim() !== '');
         const units = [];
+        let inTasks = false;
+        let tasks;
         for (const line of kept) {
+          if (/^##\s/.test(line)) inTasks = line.trim() === '## 活跃任务库';
+          const match = /^\s*(?:·|[-*])\s+session:([a-z0-9][a-z0-9._-]{0,63})(?=\s|｜|$)/.exec(line);
+          if (/^\s*(?:·|[-*])\s*session:/.test(line) || /｜(?:状态|下一步)：/.test(line) || (inTasks && !line.startsWith('## '))) {
+            // 旧简报可能仍是上一个 checkpoint。只有当前可信来源重新渲染后逐字一致才放行。
+            tasks ??= new Map(listOpenTaskSummaries(memoHome, { parentScope: scope }).map(t => [t.id, t]));
+            const id = match?.[1];
+            const task = tasks.get(id);
+            const verified = task && neutraliseFence(taskLine(task)) === line;
+            if (verified && task.checkpointRecordId) recordIds.push(task.checkpointRecordId);
+            if (verified && ['T0', 'T1'].includes(task.checkpointTrust)) {
+              units.push(line);
+            } else if (allowUntrusted) {
+              units.push({ text: line, nonce: deriveNonce(packHashOf(line), asOfIso) });
+              untrustedInjected++;
+            } else {
+              units.push('- [T2 task] session:' + (id ?? 'unknown') + '（正文不注入，请用 memory_session_brief）');
+              untrustedWithheld++;
+            }
+            continue;
+          }
           const parsed = briefLineHead(line);
           const rec = parsed === null ? null : heads.get(`${parsed.kind}\u0000${parsed.head}`);
           if (rec && isUntrustedRecord(rec)) {

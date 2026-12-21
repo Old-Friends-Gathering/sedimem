@@ -23,6 +23,7 @@ async function seedFiveSegments(memoHome) {
     const quarantined = i === 2;
     const future = i === 4;
     await appendSegment({
+      allowCreate: true,
       memoHome,
       taskId: TASK_ID,
       clock: CLOCK,

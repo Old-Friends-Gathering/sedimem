@@ -183,6 +183,7 @@ test('open 摘要包含纯账本和纯登记任务，按项目过滤、时间降
   assert.deepEqual(tasks.map((x) => x.id), ['demo', 'b', 'c']);
   assert.deepEqual(tasks[0], {
     id: taskId, scope, title: original.title, parentScope: original.parentScope, repo: original.repo,
+    checkpointTrust: 'T2', checkpointTaint: [], checkpointRecordId: 'cp',
     cwd: original.cwd, startedAt, updatedAt: closedAt, currentState: '已就绪', nextSteps: ['验证'], hostSessionIds: ['h'],
   });
   assert.equal(existsSync(registry), false);

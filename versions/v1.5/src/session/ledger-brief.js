@@ -3,6 +3,7 @@
 import { readLatestSessionCheckpoint, readUnifiedTaskMeta, safeTaskText } from './task-meta.js';
 import { coded } from '../core/errors.js';
 import { neutraliseFence } from '../render/inject.js';
+import { usableSegment } from './segment-view.js';
 import { readSegments, readIndex } from './ledger.js';
 
 export const DEFAULT_MAX_CHARS = 4000;
@@ -88,7 +89,7 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
   let future = 0;
   const usable = [];
   for (const seg of segments) {
-    if (seg.quarantined === true) quarantined++;
+    if (!usableSegment(seg)) quarantined++;
     else if (Date.parse(seg.createdAt ?? '') <= asOfMs) usable.push(seg);
     else future++; // 无法解析的时间也无法证明在截面内
   }
@@ -114,13 +115,27 @@ export function briefJson({ memoHome, taskId, asOf, maxChars = DEFAULT_MAX_CHARS
   const gotchas = take('gotchas', items.gotchas);
   const nextSteps = take('nextSteps', checkpoint?.nextSteps);
   const references = take('files', checkpoint?.files, 'file');
-  const truncated = excluded.some((item) => item.kind === 'budget');
-  const summary = usable.slice(-SUMMARY_SEGMENTS)
+  const clip = text => {
+    const part = text.slice(0, limit - usedChars);
+    usedChars += part.length;
+    if (part.length < text.length) excluded.push({ kind: 'budget', reason: 'maxChars', count: 1 });
+    return part;
+  };
+  const summary = clip(usable.slice(-SUMMARY_SEGMENTS)
     .map((seg) => safeTaskText(seg.summary).trim().slice(0, SUMMARY_CHARS_PER_SEGMENT))
-    .filter(Boolean).join('\n') || checkpoint?.currentState || checkpoint?.intent || '';
+    .filter(Boolean).join('\n') || checkpoint?.currentState || checkpoint?.intent || '');
+  if (checkpoint) {
+    for (const key of ['currentState', 'intent', 'criticalContext']) checkpoint[key] = clip(checkpoint[key]);
+    for (const key of ['nextSteps', 'pendingJobs', 'errorsAndFixes', 'files']) {
+      checkpoint[key] = checkpoint[key].map(clip).filter(Boolean);
+    }
+  }
+  const truncated = excluded.some((item) => item.kind === 'budget');
   const meta = readTaskMeta(memoHome, taskId)?.meta;
-  const title = safeTaskText(meta?.title) || null;
-  const state = meta?.status === 'closed' ? 'closed' : 'open';
+  const beforeStart = asOf !== undefined && Date.parse(meta?.startedAt) > asOfMs;
+  const title = beforeStart ? null : safeTaskText(meta?.title) || null;
+  const closed = asOf === undefined ? meta?.status === 'closed' : Date.parse(meta?.closedAt) <= asOfMs;
+  const state = !beforeStart && closed ? 'closed' : 'open';
 
   return {
     task: { id: taskId, title, state },

@@ -4,7 +4,7 @@ import { serviceFactory } from '../support/session-factory.js';
 // 晋升到 meta.parentScope 指向的主库，而不是落回 session 库再被 tombstone。
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -20,6 +20,8 @@ const MAIN_SCOPE = 'repo:unit-close-main';
 // 端到端夹具：start（主库 service）→ 写 2 条 decision/gotcha → 返回 session scope
 async function seedSession() {
   const memoHome = mkdtempSync(join(tmpdir(), 'memo-close-'));
+  // 本组只验证既有记录的晋升，避免收官从执行测试的真实宿主导入转录。
+  writeFileSync(join(memoHome, 'autocapture.off'), '');
   const main = await createMemoryService({ memoHome, scope: MAIN_SCOPE, clock });
   const { scope } = await startSession({ service: main, serviceFactory, title: '晋升测试', clock });
   const ssvc = await createMemoryService({ memoHome, scope, clock });

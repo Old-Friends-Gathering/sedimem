@@ -16,8 +16,8 @@ function fixture(seqs) {
 
 test('deleteSegment 追加墓碑，读视图隐藏，原行保留', async () => {
   const { home, taskId, anchor } = fixture();
-  const a = await appendSegment({ memoHome: home, taskId, segment: { fromSeq: 1, toSeq: 10, anchor: { path: anchor }, summary: 'a' } });
-  const b = await appendSegment({ memoHome: home, taskId, segment: { fromSeq: 10, toSeq: 20, anchor: { path: anchor }, summary: 'b' } });
+  const a = await appendSegment({ allowCreate: true, memoHome: home, taskId, segment: { fromSeq: 1, toSeq: 10, anchor: { path: anchor }, summary: 'a' } });
+  const b = await appendSegment({ allowCreate: true, memoHome: home, taskId, segment: { fromSeq: 10, toSeq: 20, anchor: { path: anchor }, summary: 'b' } });
   const res = await deleteSegment({ memoHome: home, taskId, id: a.segment.id, reason: 'test' });
   assert.equal(res.alreadyDeleted, false);
   const after = readSegments({ memoHome: home, taskId });
@@ -29,7 +29,7 @@ test('deleteSegment 追加墓碑，读视图隐藏，原行保留', async () => 
 
 test('deleteSegment 幂等：重复删除不再追加墓碑', async () => {
   const { home, taskId, anchor } = fixture();
-  const a = await appendSegment({ memoHome: home, taskId, segment: { fromSeq: 1, toSeq: 10, anchor: { path: anchor }, summary: 'a' } });
+  const a = await appendSegment({ allowCreate: true, memoHome: home, taskId, segment: { fromSeq: 1, toSeq: 10, anchor: { path: anchor }, summary: 'a' } });
   await deleteSegment({ memoHome: home, taskId, id: a.segment.id });
   const before = readFileSync(segmentsFile(home, taskId), 'utf8').split('\n').filter(Boolean).length;
   const again = await deleteSegment({ memoHome: home, taskId, id: a.segment.id });

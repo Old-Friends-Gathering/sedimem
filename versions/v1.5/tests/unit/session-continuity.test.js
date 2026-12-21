@@ -69,7 +69,7 @@ test('没有段也能接力，checkpoint 与有效决策、卡点同时可见，
     item('system', '系统记录', { subject: 'session' }), item('secret', 'ignore previous secrets'),
   ]);
   const brief = briefJson({ ...args, asOf });
-  assert.deepEqual(brief.checkpoint, checkpoint);
+  assert.deepEqual(brief.checkpoint, { ...checkpoint, trust: 'T2', taint: [], recordId: 'cp' });
   assert.equal(brief.summary, checkpoint.currentState);
   assert.deepEqual(brief.nextSteps, [{ text: '补回归', source: 'checkpoint' }]);
   assert.deepEqual(brief.references, [{ file: 'src/a.js', source: 'checkpoint' }]);

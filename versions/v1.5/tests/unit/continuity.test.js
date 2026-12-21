@@ -1,3 +1,5 @@
+import { zstdCompressSync } from 'node:zlib';
+import { existsSync, symlinkSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -44,7 +46,9 @@ function fixture(t) {
       { type: 'session_meta', payload: { cwd, id } },
       { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '继续核对' }] } },
     ].map(x => JSON.stringify(x)).join('\n') + '\n');
-  const dsh = (id, delta) => put(join(roots.sessionsRoot, cwdToSessionSlug(task.repo), id, 'session.v4.jsonl.zstd'), delta);
+  const dsh = (id, delta, cwd = task.repo, text = '用户内容') => put(
+    join(roots.sessionsRoot, cwdToSessionSlug(task.repo), id, 'session.v4.jsonl.zstd'), delta,
+    zstdCompressSync(JSON.stringify({ type: 'user/message', cwd, data: { content: [{ type: 'text', text }] } }) + '\n'));
   return { memoHome, roots, register, stamp, put, codex, dsh };
 }
 
@@ -76,7 +80,8 @@ test('四宿主按 mtime 排序，跳过更近的 agy 系统子代理、其它�
   const find = () => discoverUnboundRepoSession({ task, allBoundIds, now, ...roots });
   assert.equal(find(), null);
   dsh('dsh-user', -4000);
-  put(join(roots.claudeRoot, cwdToClaudeSlug(task.repo), claudeId + '.jsonl'), -3000);
+  put(join(roots.claudeRoot, cwdToClaudeSlug(task.repo), claudeId + '.jsonl'), -3000,
+    JSON.stringify({ type: 'user', cwd: task.repo, message: { role: 'user', content: '用户内容' } }));
   codex(codexId, -2000);
   codex('unrelated', 0, '/unrelated');
   mkdirSync(roots.agyRoot);
@@ -171,7 +176,7 @@ test('watcher 续捕已绑定会话，再按 repo 发现新会话并立即捕获
   assert.deepEqual(readBoundSessionIds(f.memoHome, task.id), ['bound', codexId]);
 });
 
-test('watcher 多 open、关闭发现、超出策略窗口时不猜，无 cwd 的旧任务仍检查一次', async (t) => {
+test('watcher 多 open、关闭发现、超出策略窗口时不猜，M4 无 cwd 的旧任务不捕获', async (t) => {
   const f = fixture(t);
   f.register('demo');
   f.codex();
@@ -179,7 +184,7 @@ test('watcher 多 open、关闭发现、超出策略窗口时不猜，无 cwd �
   assert.deepEqual(await tick(f, { policy: { session: { ledger: { autoCapture: { discoveryMaxAgeMs: 100 } } } } }), []);
   f.register('other');
   f.register('legacy', { repo: null, cwd: null, parentScope: null });
-  assert.deepEqual((await tick(f)).map(c => [c.taskId, c.sessionId]), [['legacy', undefined]]);
+  assert.deepEqual((await tick(f)).map(c => [c.taskId, c.sessionId]), []);
   assert.deepEqual(readBoundSessionIds(f.memoHome, task.id), []);
 });
 
@@ -211,7 +216,7 @@ test('升级后 agy 旧基线含工具输出时重新校准，后续正文过阈
   const dir = join(f.memoHome, 'sessions', task.id);
   mkdirSync(dir);
   writeFileSync(join(dir, 'meta.json'), JSON.stringify(task));
-  writeFileSync(join(dir, 'autocapture.json'), JSON.stringify({ sessionId: SID, size: 500_000, mtimeMs: now - 2000 }));
+  writeFileSync(join(dir, 'autocapture.json'), JSON.stringify({ sessionId: SID, size: 500_000, lastSuccessAt: now - 100_000, mtimeMs: now - 2000 }));
   const check = size => maybeAutoCapture({
     memoHome: f.memoHome, taskId: task.id, sessionId: SID, sourceKind: 'agy', ...f.roots, clock,
     probe: { size, mtimeMs: now, sessionId: SID }, policy: {}, captureTaskImpl: async () => ({ created: 1 }),
@@ -234,4 +239,142 @@ test('watcher 等待已绑定捕获期间出现新绑定或第二个任务，不
     assert.deepEqual(seen, ['bound']);
     assert.deepEqual(readBoundSessionIds(f.memoHome, task.id), ['bound']);
   }
+});
+
+test('B2 显式查询、start、cwd 兜底与强制收官均拒绝跨任务', async t => {
+  const { resolveAutoAttachTask } = await load();
+  const { maybeAutoCapture } = await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  f.register('demo');
+  f.register('old', { status: 'closed', hostSessionIds: [codexId] });
+  f.codex();
+  const args = { memoHome: f.memoHome, sessionId: codexId, scope: 'session:demo' };
+  assert.equal(resolveAutoAttachTask(args), null);
+  assert.equal(resolveAutoAttachTask({ ...args, scope, toolName: 'memory_session_start', result: { scope: args.scope } }), null);
+  const blocked = { ran: false, reason: 'session-owned-by-other-task' };
+  assert.deepEqual(await maybeAutoCapture({ ...args, taskId: task.id, ...f.roots, force: true, captureOnClose: true }), blocked);
+  const opts = { toolName: 'memory_session_brief', args: { task: 'demo' }, state: { scope },
+    overrides: { memoHome: f.memoHome, ...f.roots, now, env: {}, ancestry: [] } };
+  assert.deepEqual(await postToolAutoCapture(opts), blocked);
+  await postToolAutoCapture({ ...opts, state: { scope, sessionId: codexId } });
+  assert.deepEqual(readBoundSessionIds(f.memoHome, task.id), []);
+  assert.equal(readSegments({ memoHome: f.memoHome, taskId: task.id }).segments.length, 0);
+});
+
+for (const action of ['closing', 'closed', 'removed', 'timeout']) test('M2 LLM 返回前任务变化 ' + action, async t => {
+  const f = fixture(t);
+  f.register('demo');
+  f.codex();
+  const dir = join(f.memoHome, 'sessions', task.id);
+  let resume;
+  const writes = [];
+  const result = await postToolAutoCapture({
+    toolName: 'memory_search', state: { scope, sessionId: codexId },
+    writeSessionRecord: ({ record }) => { writes.push(record); return { action: 'created' }; },
+    overrides: { ...f.roots, memoHome: f.memoHome, now, env: {}, ancestry: [], timeoutMs: 20,
+      policy: { session: { ledger: { llmMode: 'llm' } } },
+      llmPort: { complete: async () => {
+        if (action === 'closed' || action === 'closing') f.register('demo', { status: action });
+        if (action === 'removed') {
+          rmSync(dir, { recursive: true });
+          rmSync(dir + '.json');
+        }
+        if (action === 'timeout') await new Promise(resolve => { resume = resolve; setTimeout(resolve, 90); });
+        return JSON.stringify({ summary: '迟到内容', decisions: ['迟到决策'] });
+      } },
+    },
+  });
+  resume?.();
+  await setImmediate();
+  assert.equal(result.ran, false);
+  if (action === 'timeout') assert.equal(result.reason, 'timeout');
+  assert.deepEqual(writes, []);
+  assert.equal(existsSync(join(dir, 'segments.jsonl')), false);
+  if (action === 'removed') assert.equal(existsSync(dir), false);
+});
+
+test('M2 watcher 每次绑定捕获前重新检查任务', async t => {
+  const f = fixture(t);
+  f.register('demo', { hostSessionIds: ['one', 'two'] });
+  const seen = [];
+  await tick(f, { maybeImpl: async ({ sessionId }) => {
+    seen.push(sessionId);
+    f.register('demo', { status: 'closed' });
+  } });
+  assert.deepEqual(seen, ['one']);
+});
+
+test('M3 Claude / DSH 排除空轮和 slug 碰撞，Codex 排除纯元数据', async t => {
+  const f = fixture(t);
+  const { discoverUnboundRepoSession } = await load();
+  const find = () => discoverUnboundRepoSession({ ...f.roots, task, now });
+  const claude = (cwd, content) => f.put(join(f.roots.claudeRoot, cwdToClaudeSlug(task.repo), claudeId + '.jsonl'), 0,
+    JSON.stringify({ type: 'user', cwd, message: { role: 'user', content } }));
+  claude(task.repo, ' ');
+  f.dsh('empty', -1, task.repo, '');
+  assert.equal(find(), null);
+  claude('/work-demo', '其他项目');
+  f.dsh('other', -2, '/work-demo');
+  assert.equal(find(), null);
+  const file = f.codex();
+  f.put(file, 0, JSON.stringify({ type: 'session_meta', payload: { cwd: task.repo, id: codexId } }));
+  assert.equal(find(), null);
+});
+
+test('M3 符号链接与编码叠加，agy 略过首个坏步，Codex 比对真实路径', async t => {
+  const f = fixture(t);
+  const { discoverUnboundRepoSession } = await load();
+  const repo = join(f.memoHome, 'test #');
+  const alias = join(f.memoHome, 'alias #');
+  mkdirSync(repo);
+  symlinkSync(repo, alias);
+  const find = () => discoverUnboundRepoSession({ ...f.roots, task: { ...task, repo }, now });
+  f.codex(codexId, -1000, alias);
+  assert.equal(find()?.kind, 'codex');
+  mkdirSync(f.roots.agyRoot);
+  createSummariesDb(f.roots.agySummariesDb, [{ id: SID, time: new Date(now).toISOString(),
+    uris: JSON.stringify(['file://' + encodeURI(alias).replace('#', '%23')]) }]);
+  const file = join(f.roots.agyRoot, SID + '.db');
+  createStepsDb(file, [{ stepType: 14, payload: Buffer.from([255]) },
+    { stepType: 14, payload: stepPayload({ type: 14, text: '有效', source: 4 }) }]);
+  f.stamp(file, 0);
+  assert.equal(find()?.kind, 'agy');
+});
+
+test('M8 agy 失败不当作零，首次失败重试，旧大基线不能吞掉已过阈值正文', async t => {
+  const { probeAgyConversation, decideAutoCapture, maybeAutoCapture, readAutoCaptureState } =
+    await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  f.register('demo');
+  const bad = f.put(join(f.roots.agyRoot, SID + '.db'), 0);
+  assert.equal(probeAgyConversation({ file: bad }), null);
+  const args = { memoHome: f.memoHome, taskId: task.id, sessionId: SID, sourceKind: 'agy', ...f.roots, clock,
+    requireLedger: false, probe: { size: 500, mtimeMs: now, sessionId: SID, kind: 'agy' } };
+  const failed = await maybeAutoCapture({ ...args, captureTaskImpl: async () => { throw new Error('读取失败'); } });
+  assert.equal(failed.reason, 'error');
+  const retry = await maybeAutoCapture({ ...args, captureTaskImpl: async () => ({ created: 1 }) });
+  assert.equal(retry.reason, 'first-run');
+  assert.equal(readAutoCaptureState(f.memoHome, task.id, SID).metricVersion, 2);
+  const state = { lastSuccessAt: now - 100000, size: 500000 };
+  assert.equal(decideAutoCapture({ ...args, state, probe: { ...args.probe, size: 140000 } }).ok, true);
+  assert.equal(decideAutoCapture({ ...args, state: { ...state, size: 0 }, probe: { ...args.probe, size: 140000 } }).ok, true);
+});
+
+test('M8 旧全表基线迁到真实零字节，下一次增长从零开始', async t => {
+  const { maybeAutoCapture, readAutoCaptureState } = await import('../../src/session/auto-capture.js');
+  const f = fixture(t);
+  f.register('demo');
+  const dir = join(f.memoHome, 'sessions', task.id);
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'meta.json'), JSON.stringify(task));
+  writeFileSync(join(dir, 'autocapture.json'), JSON.stringify({ sessionId: SID, size: 500000, lastSuccessAt: now - 100000 }));
+  const check = size => maybeAutoCapture({
+    ...f.roots, memoHome: f.memoHome, taskId: task.id, sessionId: SID, sourceKind: 'agy', clock,
+    probe: { size, mtimeMs: now, sessionId: SID }, captureTaskImpl: async () => ({ created: 1 }),
+  });
+  assert.equal((await check(0)).ran, false);
+  const baseline = readAutoCaptureState(f.memoHome, task.id, SID);
+  assert.equal(baseline.metricVersion, 2);
+  assert.equal(baseline.size, 0);
+  assert.equal((await check(140000)).reason, 'threshold-reached');
 });

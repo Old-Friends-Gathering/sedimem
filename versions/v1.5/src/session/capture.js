@@ -1,12 +1,14 @@
 // 任务账本段捕获（SEGMENT-SPEC §4）：读转录 → 跳过已覆盖区间 → 抽取 → 追加 → 可选写回。
 // 所有抽取先脱敏再检测可疑内容。dryRun 不落盘，LLM 不可用时回落规则。
 import path from 'node:path';
+import { defaultPolicy } from '../config/policy.js';
+import { readUnifiedTaskMeta } from './task-meta.js';
 import { clockMs, systemClock } from '../core/clock.js';
 import { newId } from '../core/ids.js';
 import { coded } from '../core/errors.js';
 import { detectSuspicious } from '../hygiene/suspicious.js';
 import { redactText } from '../hygiene/redact.js';
-import { appendSegment, coveredSeqs, deleteSegment, staleSegmentIds, SEGMENT_LIMITS } from './ledger.js';
+import { readSegments, appendSegment, coveredSeqs, deleteSegment, staleSegmentIds, SEGMENT_LIMITS } from './ledger.js';
 import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
 import { claudeConfigRoot, readClaudeSession } from './transcript-claude.js';
 import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
@@ -186,10 +188,10 @@ function filesOf(texts) {
  * 同时套 spec 上限，补默认 trust/taint/mode。
  */
 function finalizeSegment(raw, {
-  mode, policy, fromSeq, toSeq, anchor, source, fallbackReason,
+  mode, policy = defaultPolicy, fromSeq, toSeq, anchor, source, fallbackReason,
 }) {
-  const patterns = Array.isArray(policy?.suspiciousPatterns) ? policy.suspiciousPatterns : [];
-  const heuristics = policy?.suspiciousHeuristics;
+  const patterns = policy?.suspiciousPatterns ?? defaultPolicy.suspiciousPatterns;
+  const heuristics = policy?.suspiciousHeuristics ?? defaultPolicy.suspiciousHeuristics;
   const detectOpts = heuristics && typeof heuristics === 'object' ? { heuristics } : {};
   let suspicious = false;
 
@@ -204,8 +206,7 @@ function finalizeSegment(raw, {
     const out = [];
     for (const item of list) {
       const s = clean(item).slice(0, itemCap).trim();
-      if (s !== '') out.push(s);
-      if (out.length >= cap) break;
+      if (s !== '' && out.length < cap) out.push(s);
     }
     return out;
   };
@@ -261,7 +262,7 @@ function asStringArray(v) {
 }
 
 /** LLM 模式抽取：失败/未就绪一律回落规则，段上 mode='rules' + fallbackReason（永不抛） */
-async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, source }) {
+async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, source, signal }) {
   // extractRules 经 finalizeSegment 固定产出 mode:'rules'，这里只需补 fallbackReason
   const rules = () => extractRules({ turns, fromSeq, toSeq, policy, anchor, source });
   if (!llmPort) {
@@ -281,7 +282,7 @@ async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, 
       '```',
     ].join('\n');
     const res = await llmPort.complete({
-      purpose: 'capture',
+      purpose: 'capture', signal,
       system: '你是会话上下文折叠器。严格 JSON 输出，禁止编造。',
       user,
     });
@@ -368,29 +369,39 @@ export function planSegments({ turns, covered = [], maxTurnsPerSegment = 120 } =
 
 /** rules 同步返回，llm 异步抽取，均由 captureTask 补齐 id 与来源。 */
 export function extractSegment({
-  turns, fromSeq, toSeq, mode = 'rules', llmPort, policy, anchor, source,
+  turns, fromSeq, toSeq, mode = 'rules', llmPort, policy = defaultPolicy, anchor, source, signal,
 } = {}) {
   if (!Number.isInteger(fromSeq) || !Number.isInteger(toSeq) || fromSeq < 0 || fromSeq >= toSeq) {
     throw coded('E_INVALID_ARG', `extractSegment: 需要 0 <= fromSeq < toSeq，收到 [${fromSeq}, ${toSeq})`);
   }
   if (mode === 'llm') {
-    return extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, source });
+    return extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, source, signal });
   }
   return extractRules({ turns, fromSeq, toSeq, policy, anchor, source });
 }
 
 // Claude rewind/compact 后，先写完新段再撤下失效段。单条失败返回清单，下次捕获即使零新段也重试。
-async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
+async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forgetStaleRecords, checkActive }) {
   const errors = [];
+  const removed = [];
   for (const id of Array.isArray(staleIds) ? staleIds : []) {
     try {
-      await deleteSegment({ memoHome, taskId, id, reason: 'transcript-rewritten', clock });
+      await deleteSegment({ memoHome, taskId, id, reason: 'transcript-rewritten', clock, checkActive });
+      removed.push(id);
     } catch (e) {
       errors.push({
         id,
         code: typeof e?.code === 'string' && e.code !== '' ? e.code : 'E_TOMBSTONE_FAILED',
         message: e?.message ?? String(e),
       });
+    }
+  }
+  if (removed.length && forgetStaleRecords) {
+    checkActive?.();
+    try {
+      await forgetStaleRecords({ scope: 'session:' + taskId, segmentIds: removed, checkActive });
+    } catch (e) {
+      errors.push({ id: removed.join(','), code: e.code ?? 'E_FORGET_STALE', message: e.message });
     }
   }
   return errors;
@@ -402,15 +413,23 @@ async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
  */
 export async function captureTask({
   memoHome, taskId, cwd, mode = 'rules', llmPort, dryRun = false,
-  sessionId, sessionsRoot, policy, clock = systemClock, maxTurnsPerSegment,
+  sessionId, sessionsRoot, policy = defaultPolicy, clock = systemClock, maxTurnsPerSegment,
   sourceKind = 'dsh', codexSessionsRoot, codexFile, claudeProjectsRoot, claudeFile,
-  agyConversationsRoot, agyFile, writeSessionRecord,
+  agyConversationsRoot, agyFile, writeSessionRecord, forgetStaleRecords, captureOnClose = false,
+  signal, checkActive, allowCreate,
 } = {}) {
   for (const [name, v] of [['memoHome', memoHome], ['taskId', taskId], ['cwd', cwd]]) {
     if (typeof v !== 'string' || v === '') throw coded('E_INVALID_ARG', `captureTask: ${name} 必填`);
   }
 
   // 1) 读转录（失败抛 E_TRANSCRIPT_UNAVAILABLE；此时零写入 = fail-closed）
+  const guard = () => {
+    if (signal?.aborted) throw coded('E_ABORTED', '捕获已取消');
+    checkActive?.();
+  };
+  guard();
+  // 手工 capture 可从空库起步。自动调用方显式禁用创建。
+  allowCreate ??= !readUnifiedTaskMeta(memoHome, taskId);
   let tx;
   if (sourceKind === 'codex') {
     const root = rootOr(codexSessionsRoot, path.join(process.env.HOME ?? '', '.codex', 'sessions'));
@@ -440,51 +459,32 @@ export async function captureTask({
   }
 
   // 换绑按路径隔离；Claude 改写还需比对代际及首尾 turn 的 uuid。
-  const anchorTurns = sourceKind === 'claude' ? turnsWithSeq(tx.turns) : undefined;
-  const covered = coveredSeqs({
-    memoHome,
-    taskId,
-    anchorPath: tx.file,
-    ...(sourceKind === 'claude'
-      ? { anchorGeneration: tx.generation, anchorTurns }
-      : {}),
-  });
-  const staleIds = sourceKind === 'claude'
-    ? staleSegmentIds({ memoHome, taskId, anchorPath: tx.file, anchorGeneration: tx.generation, anchorTurns })
-    : [];
-  const plans = planSegments({
-    turns: tx.turns,
-    covered,
-    ...(maxTurnsPerSegment ? { maxTurnsPerSegment } : {}),
-  });
+  const origin = { memoHome, taskId, anchorPath: tx.file };
+  if (sourceKind === 'claude') {
+    origin.anchorGeneration = tx.generation;
+    origin.anchorTurns = turnsWithSeq(tx.turns);
+  }
+  const staleIds = sourceKind === 'claude' ? staleSegmentIds(origin) : [];
+  const plans = planSegments({ turns: tx.turns, covered: coveredSeqs(origin), maxTurnsPerSegment });
   const materialization = typeof writeSessionRecord === 'function'
     ? { materialized: 0, materializeErrors: [] } : null;
-  if (plans.length === 0) {
-    const staleTombstoneErrors = dryRun || sourceKind !== 'claude'
-      ? []
-      : await tombstoneStaleSegments({ memoHome, taskId, staleIds, clock });
-    return {
-      created: 0,
-      skipped: 1,
-      segments: [],
-      ...materialization,
-      staleTombstoneErrors,
-      // B10 m5(b)：agy 返回 0 条 turn 时（可能真在生成中）带来源统计，让调用方看得见「为什么零段」
-      ...(sourceKind === 'agy' ? {
-        sourceStats: {
-          incompleteSteps: tx.incompleteSteps ?? 0,
-          systemSteps: tx.systemSteps ?? 0,
-          unknownTypes: Array.isArray(tx.unknownTypes) ? tx.unknownTypes : [],
-          badPayloads: tx.badPayloads ?? 0,
-        },
-      } : {}),
-    };
+  const retire = () => tombstoneStaleSegments({ memoHome, taskId, staleIds, clock, forgetStaleRecords, checkActive: guard });
+  const materialize = async segment => {
+    const { written, errors } = await materializeSegment({
+      segment, taskId, writeSessionRecord, signal, checkActive: guard,
+    });
+    materialization.materialized += written;
+    materialization.materializeErrors.push(...errors);
+  };
+  if (captureOnClose && materialization && !dryRun) {
+    for (const segment of readSegments({ memoHome, taskId }).segments) {
+      if (!staleIds.includes(segment.id)) await materialize(segment);
+    }
   }
-
-  // 3) 逐段抽取 + 追加（dryRun 不碰盘）
   const segments = [];
   let created = 0;
   for (const plan of plans) {
+    guard();
     const anchor = { path: tx.file, fromSeq: plan.fromSeq, toSeq: plan.toSeq };
     if (sourceKind === 'claude') {
       // 段锚带上代际与首、末 turn 的 uuid（turn 没有 uuid 时不加对应键，老转录形态兼容）
@@ -503,40 +503,22 @@ export async function captureTask({
       : sourceKind === 'codex' || sourceKind === 'claude'
         ? { kind: sourceKind, path: tx.file, sessionId: tx.sessionId, events: tx.events }
         : { kind: 'dsh', path: tx.file, sessionId: tx.sessionId, frames: tx.frames };
-    let extracted = extractSegment({
-      turns: plan.turns,
-      fromSeq: plan.fromSeq,
-      toSeq: plan.toSeq,
-      mode,
-      llmPort,
-      policy,
-      anchor,
-      source,
-    });
-    if (extracted && typeof extracted.then === 'function') extracted = await extracted;
-    const segment = {
-      id: newId(clockMs(clock)),
-      taskId,
-      createdAt: clock.now(),
-      ...extracted,
-      // anchor/source 由 captureTask 保证（extractSegment 契约里不含它们）
-      anchor,
-      source,
-    };
+    const extracted = await extractSegment({ ...plan, mode, llmPort, signal, policy, anchor, source });
+    const segment = { id: newId(clockMs(clock)), taskId, createdAt: clock.now(), ...extracted, anchor, source };
     if (!dryRun) {
-      await appendSegment({ memoHome, taskId, segment, clock, staleSegmentIds: staleIds });
+      await appendSegment({ memoHome, taskId, segment, clock, staleSegmentIds: staleIds,
+        signal, checkActive: guard, allowCreate });
       created++;
       // appendSegment 已释放账本锁，写门禁失败不能回滚已落盘的段。
-      if (materialization) {
-        const { written, errors } = await materializeSegment({ segment, taskId, writeSessionRecord });
-        materialization.materialized += written;
-        materialization.materializeErrors.push(...errors);
-      }
+      if (materialization) await materialize(segment);
     }
     segments.push(segment);
   }
-  const staleTombstoneErrors = dryRun || sourceKind !== 'claude' || staleIds.length === 0
-    ? []
-    : await tombstoneStaleSegments({ memoHome, taskId, staleIds, clock });
-  return { created, skipped: 0, segments, staleTombstoneErrors, ...materialization };
+  const staleTombstoneErrors = !dryRun && staleIds.length ? await retire() : [];
+  const result = { created, skipped: plans.length ? 0 : 1, segments, staleTombstoneErrors, ...materialization };
+  if (!plans.length && sourceKind === 'agy') {
+    const { incompleteSteps = 0, systemSteps = 0, unknownTypes = [], badPayloads = 0 } = tx;
+    result.sourceStats = { incompleteSteps, systemSteps, unknownTypes, badPayloads };
+  }
+  return result;
 }

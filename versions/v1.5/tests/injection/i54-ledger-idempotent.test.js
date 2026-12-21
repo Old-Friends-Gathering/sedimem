@@ -84,7 +84,7 @@ test('I54 重复 capture 幂等、重叠 append 抛错、coveredSeqs 合并且�
     summary: 'I54-重叠段（不应落盘）',
   };
   await assert.rejects(
-    appendSegment({ memoHome, taskId: TASK_ID, segment: overlapSeg, clock: CLOCK }),
+    appendSegment({ allowCreate: true, memoHome, taskId: TASK_ID, segment: overlapSeg, clock: CLOCK }),
     (err) => {
       assert.equal(err.code, 'E_ALREADY_CAPTURED', `应抛 E_ALREADY_CAPTURED，实际 ${err.code}: ${err.message}`);
       return true;
@@ -95,6 +95,7 @@ test('I54 重复 capture 幂等、重叠 append 抛错、coveredSeqs 合并且�
 
   // 2b) 跨锚重叠合法（issue #235）：段序号每条转录独立，另一条转录的 [2,4) 不是重复
   const cross = await appendSegment({
+    allowCreate: true,
     memoHome,
     taskId: TASK_ID,
     clock: CLOCK,
@@ -112,6 +113,7 @@ test('I54 重复 capture 幂等、重叠 append 抛错、coveredSeqs 合并且�
 
   // 3) 半开区间相切（[5,7)）可以追加；index 合并为 [1,7)，coveredSeqs 无重叠
   const added = await appendSegment({
+    allowCreate: true,
     memoHome,
     taskId: TASK_ID,
     clock: CLOCK,

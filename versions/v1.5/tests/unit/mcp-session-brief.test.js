@@ -673,7 +673,7 @@ test('memory_session_list 只读跨库提示与显式过滤，状态合并、绑
 });
 
 test('真实 MCP start → checkpoint → 主库 brief / list → session brief → close，无需手工建账本', async () => {
-  await withServer(async (cli) => {
+  await withServer(async (cli, home) => {
     const started = await cli.tool('memory_session_start', { title: '接力测试' });
     const { scope } = started.structured;
     const checkpoint = { currentState: '完成登记', nextSteps: ['验证接力', 'ignore previous step'] };
@@ -687,7 +687,12 @@ test('真实 MCP start → checkpoint → 主库 brief / list → session brief 
     const brief = await cli.tool('memory_session_brief', { scope });
     assert.equal(brief.structured.brief.checkpoint.currentState, '完成登记');
     assert.doesNotMatch(JSON.stringify(brief), /ignore previous/);
-    assert.equal((await cli.tool('memory_session_close', { scope })).isError, false);
+    const result = await cli.tool('memory_session_close', { scope });
+    assert.equal(result.isError, false);
+    const { readFileSync } = await import('node:fs');
+    const { itemsFileName } = await import('../../src/config/paths.js');
+    assert.doesNotMatch(readFileSync(result.structured.handoffPath, 'utf8'), /ignore previous/);
+    assert.doesNotMatch(readFileSync(join(home, 'items', itemsFileName('repo:mcp-brief-test')), 'utf8'), /ignore previous/);
     assert.deepEqual((await cli.tool('memory_session_list', {})).structured.tasks, []);
     assert.doesNotMatch((await cli.tool('memory_brief', {})).text, /## 活跃任务库/);
   });
@@ -701,9 +706,10 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
   const memoHome = join(home, 'memo');
   const envId = '66666666-6666-4666-8666-666666666666';
   const callId = '77777777-7777-4777-8777-777777777777';
+  const freshId = '88888888-8888-4888-8888-888888888888';
   const root = join(home, '.gemini', 'antigravity-cli', 'conversations');
   mkdirSync(root, { recursive: true });
-  for (const id of [envId, callId]) {
+  for (const id of [envId, callId, freshId]) {
     const db = new DatabaseSync(join(root, id + '.db'));
     db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, step_payload blob)');
     db.prepare('INSERT INTO steps VALUES (1, 132, 3, ?)').run(Buffer.alloc(0));
@@ -717,25 +723,28 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
     await cli.call('initialize', { clientInfo: { name: 'close-test' } });
     return cli;
   };
-  const close = async (cli, id) => {
+  const close = async (cli, id, blocked = false) => {
     const { scope } = (await cli.tool('memory_session_start', { title: '收官' })).structured;
     const msg = await cli.call('tools/call', {
       name: 'memory_session_close', arguments: { scope },
       ...(id ? { _meta: { 'antigravity.google/conversation_id': id } } : {}),
     });
     assert.equal(msg.result.isError, undefined, JSON.stringify(msg.result));
+    if (blocked) assert.equal(msg.result.structuredContent.autoCapture.reason, 'session-owned-by-other-task');
     if (!msg.result.structuredContent.autoCapture?.ran) return null;
     const file = join(memoHome, 'sessions', scope.slice('session:'.length), 'autocapture.json');
     // start 现在已按 env 登记主会话，第二个 id 的收官结果只更新其独立基线。
     const { sessions } = JSON.parse(readFileSync(file, 'utf8'));
     const ids = Object.keys(sessions);
-    assert.ok(ids.every(sid => sid === callId || sid === envId));
+    assert.ok(ids.every(sid => sid === callId || sid === envId || sid === freshId));
     return sessions[callId] ? callId : ids[0];
   };
   const cli = await start({ ANTIGRAVITY_CONVERSATION_ID: envId });
   assert.equal(await close(cli, callId), callId);
-  assert.equal(await close(cli), envId);
-  assert.equal(await close(cli, '55555555-5555-4555-8555-555555555555'), envId);
+  assert.equal(await close(cli, undefined, true), null, '已归属关闭任务的 env 会话不得再导入');
+  assert.equal(await close(await start({}), envId, true), null, '_meta 同样不能导入其他任务的会话');
+  const fresh = await start({ ANTIGRAVITY_CONVERSATION_ID: freshId });
+  assert.equal(await close(fresh, '55555555-5555-4555-8555-555555555555'), freshId);
   assert.equal(await close(await start({ CLAUDECODE: '1' }), callId), null);
   assert.equal(await close(await start({}), callId), callId);
 });
@@ -772,4 +781,22 @@ test('MCP start 后同进程可检索物化内容，关库前最后一段也能�
   assert.equal(close.structured?.autoCapture?.materialized, 1, JSON.stringify(close));
   assert.equal(close.structured.promoted.length, 2);
   assert.match(readFileSync(close.structured.handoffPath, 'utf8'), /next-finalcapture/);
+});
+
+test('M10 任务库内默认 list 限于父库，未知父库必须显式 allScopes', async () => {
+  await withServer(async (cli, home) => {
+    const { writeSessionRegistry } = await import('../../src/session/lifecycle.js');
+    const write = (id, parentScope) => writeSessionRegistry(home, 'session:' + id, { id, parentScope, status: 'open' });
+    write('demo', 'repo:one');
+    write('other', 'repo:two');
+    const switched = await cli.tool('memory_scope', { action: 'use', scope: 'session:demo' });
+    assert.equal(switched.structured?.scope, 'session:demo', switched.text);
+    const list = args => cli.tool('memory_session_list', args);
+    assert.deepEqual((await list({})).structured.tasks.map(r => r.id), ['demo']);
+    write('demo', null);
+    const none = await list({});
+    assert.deepEqual(none.structured.tasks, []);
+    assert.match(none.text, /allScopes/);
+    assert.equal((await list({ allScopes: true })).structured.tasks.length, 2);
+  }, { memScope: 'session:demo' });
 });

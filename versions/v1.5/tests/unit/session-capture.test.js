@@ -33,7 +33,7 @@ const SID_B = '22222222-2222-4222-8222-222222222222';
 
 /** 夹具专用：带 staleSegmentIds 的追加（captureTask 的同款入口，模拟「上次追加成功、墓碑失败」）。 */
 const appendSegmentForTest = (memoHome, taskId, segment, staleIds) =>
-  appendSegment({ memoHome, taskId, segment, ...(Array.isArray(staleIds) && staleIds.length > 0 ? { staleSegmentIds: staleIds } : {}) });
+  appendSegment({ allowCreate: true, memoHome, taskId, segment, ...(Array.isArray(staleIds) && staleIds.length > 0 ? { staleSegmentIds: staleIds } : {}) });
 const FAKE_TOKEN_A = 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
 const FAKE_TOKEN_B = 'sk-zyxwvutsrqponmlkjihgfedcba987654';
 

@@ -11,6 +11,7 @@ import { detectSuspicious } from '../hygiene/suspicious.js';
 // S-04（adv）：brief 输出的每行若含 <memory-context> / </memory-context> 会被宿主
 // 当成围栏边界提前闭合注入围栏。转义规则与 inject.js 单一来源（inject.js 只依赖
 // config/paths，不反向依赖本文件，无循环依赖）。
+import { taskLine } from './task-line.js';
 import { neutraliseFence } from './inject.js';
 // 策略单一来源（裁决 20）：loadPolicySafe 唯一实现在 hygiene/policy-loader.js。
 import { loadPolicySafe } from '../hygiene/policy-loader.js';
@@ -56,22 +57,6 @@ export function renderBrief(a, b = {}) {
     return renderLayered(input);
   }
   return renderFlat(input);
-}
-
-// 先检查原字段再缩短，否则可疑模式落在截断点后时会漏出前半句。
-function taskField(value, max) {
-  if (typeof value !== 'string') return '';
-  if (isSuspicious({ text: value })) return '[suspicious withheld]';
-  const text = value.replace(/\s+/g, ' ').trim();
-  return max ? [...text].slice(0, max).join('') : text;
-}
-
-function taskLine(task) {
-  const state = taskField(task.currentState, 50);
-  const step = taskField(task.nextSteps?.[0], 40);
-  const row = '· ' + taskField(task.scope) + ' ' + taskField(task.title)
-    + (state ? '｜状态：' + state : '') + (step ? '｜下一步：' + step : '');
-  return isSuspicious({ text: row }) ? '· [suspicious withheld]' : row;
 }
 
 // 活跃任务与末行提示优先，标题连同首条一起放入。字符预算按转义后的实际输出计算。
