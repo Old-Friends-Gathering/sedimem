@@ -86,6 +86,10 @@ function startServer(memoHome, memScope, { envOverrides, cwd } = {}) {
       };
     },
     kill: () => child.kill(),
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
+    },
   };
 }
 
@@ -722,7 +726,11 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
     assert.equal(msg.result.isError, undefined, JSON.stringify(msg.result));
     if (!msg.result.structuredContent.autoCapture?.ran) return null;
     const file = join(memoHome, 'sessions', scope.slice('session:'.length), 'autocapture.json');
-    return JSON.parse(readFileSync(file, 'utf8')).sessionId;
+    // start 现在已按 env 登记主会话，第二个 id 的收官结果只更新其独立基线。
+    const { sessions } = JSON.parse(readFileSync(file, 'utf8'));
+    const ids = Object.keys(sessions);
+    assert.ok(ids.every(sid => sid === callId || sid === envId));
+    return sessions[callId] ? callId : ids[0];
   };
   const cli = await start({ ANTIGRAVITY_CONVERSATION_ID: envId });
   assert.equal(await close(cli, callId), callId);
@@ -730,4 +738,38 @@ test('close 使用本次 agy _meta 优先于 env，无效 id 或下一次未传�
   assert.equal(await close(cli, '55555555-5555-4555-8555-555555555555'), envId);
   assert.equal(await close(await start({ CLAUDECODE: '1' }), callId), null);
   assert.equal(await close(await start({}), callId), callId);
+});
+
+test('MCP start 后同进程可检索物化内容，关库前最后一段也能晋升和交接', async (t) => {
+  const { mkdirSync, readFileSync, appendFileSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'memo-mcp-material-'));
+  const memoHome = join(home, 'memo');
+  const id = '55555555-5555-4555-8555-555555555555';
+  const dir = join(home, '.claude', 'projects', 'fixture');
+  mkdirSync(dir, { recursive: true });
+  const input = (uuid) => appendFileSync(join(dir, id + '.jsonl'),
+    JSON.stringify({ uuid, type: 'user', message: { role: 'user', content: uuid } }) + '\n');
+  input('one');
+  const stub = join(home, 'llm.mjs');
+  writeFileSync(stub, `globalThis.__memoLlmPort = { ready: true, async complete({ user }) {
+    const word = user.includes('two') ? 'finalcapture' : 'initialcapture';
+    return JSON.stringify({ summary: word, decisions: [word], nextSteps: ['next-' + word] });
+  } };\n`);
+  const cli = startServer(memoHome, 'repo:test', { envOverrides: {
+    HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_CODE_SESSION_ID: id,
+    NODE_OPTIONS: '--import=' + stub,
+  } });
+  t.after(async () => { await cli.stop(); rmSync(home, { recursive: true, force: true }); });
+  await cli.call('initialize', { clientInfo: { name: 'capture-test' } });
+  const start = await cli.tool('memory_session_start', { title: '接力', repo: home });
+  assert.equal(start.structured?.autoCapture?.materialized, 1, JSON.stringify(start));
+  const { scope } = start.structured;
+  await cli.tool('memory_scope', { action: 'use', scope });
+  const search = await cli.tool('memory_search', { query: 'initialcapture' });
+  assert.match(search.text, /initialcapture/);
+  input('two');
+  const close = await cli.tool('memory_session_close', { scope });
+  assert.equal(close.structured?.autoCapture?.materialized, 1, JSON.stringify(close));
+  assert.equal(close.structured.promoted.length, 2);
+  assert.match(readFileSync(close.structured.handoffPath, 'utf8'), /next-finalcapture/);
 });

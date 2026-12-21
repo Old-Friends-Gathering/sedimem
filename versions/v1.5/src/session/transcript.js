@@ -9,7 +9,7 @@
 //   3. 事件 schema 是 `{type:"user/message", time, data:{content:[{type:"text",text}]}}`
 //      （assistant 文本在 `data.message.content`），不是旧的 `user_message` 形状。
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, openSync, readSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
 
@@ -323,21 +323,30 @@ export function readCodexSession({ sessionsRoot, file, sessionId } = {}) {
   };
 }
 
-/** 在 sessionsRoot 下按 sessionId 精确找 rollout 文件（文件名自带 id）。 */
-export function findCodexRolloutById(sessionsRoot, sessionId) {
-  if (!sessionId) return null;
-  const needle = String(sessionId);
-  const years = safeDirs(sessionsRoot).filter((n) => /^\d{4}$/.test(n)).sort().reverse();
-  for (const y of years) {
-    for (const m of safeDirs(path.join(sessionsRoot, y)).sort().reverse()) {
-      for (const d of safeDirs(path.join(sessionsRoot, y, m)).sort().reverse()) {
-        for (const n of safeDirFiles(path.join(sessionsRoot, y, m, d))) {
-          if (n.startsWith('rollout-') && n.endsWith('.jsonl') && n.includes(needle)) {
-            return path.join(sessionsRoot, y, m, d, n);
-          }
+/** 从 rollout 文件名取 Codex session id（rollout-...-<uuid>.jsonl）。 */
+export function codexIdFromPath(file) {
+  const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]{36})?\.jsonl$/i.exec(String(file));
+  return m ? m[1] : path.basename(String(file)).replace(/^rollout-/, '').replace(/\.jsonl$/, '');
+}
+
+// 日期目录代表启动日，恢复旧会话时不能按目录日期过滤。
+export function* codexRollouts(root) {
+  for (const y of safeDirs(root).filter(n => /^\d{4}$/.test(n)).sort().reverse()) {
+    for (const m of safeDirs(path.join(root, y)).sort().reverse()) {
+      for (const d of safeDirs(path.join(root, y, m)).sort().reverse()) {
+        const dir = path.join(root, y, m, d);
+        for (const n of safeDirFiles(dir)) {
+          if (/^rollout-.+\.jsonl$/.test(n)) yield path.join(dir, n);
         }
       }
     }
+  }
+}
+
+export function findCodexRolloutById(sessionsRoot, sessionId) {
+  if (!sessionId) return null;
+  for (const file of codexRollouts(sessionsRoot)) {
+    if (codexIdFromPath(file) === sessionId) return file;
   }
   return null;
 }
@@ -374,13 +383,23 @@ export function safeDirs(p) {
 export function safeDirFiles(p) {
   try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isFile()).map((d) => d.name); } catch { return []; }
 }
-function readFirstCodexMeta(file) {
+export function readFirstCodexMeta(file) {
+  let fd;
   try {
-    const text = readFileSync(file, 'utf8');
-    const first = text.split('\n', 1)[0];
+    fd = openSync(file, 'r');
+    const buf = Buffer.alloc(64 * 1024);
+    const chunks = [];
+    for (;;) {
+      const n = readSync(fd, buf);
+      const end = buf.subarray(0, n).indexOf(10);
+      chunks.push(Buffer.from(buf.subarray(0, end < 0 ? n : end)));
+      if (end >= 0 || !n) break;
+    }
+    const first = Buffer.concat(chunks).toString('utf8');
     const rec = JSON.parse(first);
     return rec?.payload && typeof rec.payload === 'object' ? rec.payload : null;
   } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
 
 /**

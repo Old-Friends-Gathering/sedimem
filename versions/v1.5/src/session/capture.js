@@ -1,16 +1,5 @@
-// session/capture.js — 段捕获（v1.2 B1，契约：versions/v1.2/docs/SEGMENT-SPEC.md §4）
-//
-// 三步：读转录 turns → planSegments（半开区间、跳过 covered、按 turn 数切块）
-//       → extractSegment（默认规则抽取零 token；mode:'llm' 才调 llmPort）
-//       → appendSegment（锁内判重叠 + 追加 + 重建 index）。
-//
-// 硬规则（SPEC §2/§4、裁决 118-121）：
-//   - 段区间 [fromSeq, toSeq) 与 coveredSeqs 不相交；重复 capture 是幂等的（第二次 created===0）。
-//   - 写段前对每条抽取文本先 redactText 再 detectSuspicious；命中可疑 → quarantined:true + taint:['suspicious']。
-//   - fail-closed：读转录失败时零写入；dryRun 只返回将写入的段，不落盘。
-//
-// 零运行时依赖：只 import node: 内置与同仓模块。
-
+// 任务账本段捕获（SEGMENT-SPEC §4）：读转录 → 跳过已覆盖区间 → 抽取 → 追加 → 可选写回。
+// 所有抽取先脱敏再检测可疑内容。dryRun 不落盘，LLM 不可用时回落规则。
 import path from 'node:path';
 import { clockMs, systemClock } from '../core/clock.js';
 import { newId } from '../core/ids.js';
@@ -21,6 +10,7 @@ import { appendSegment, coveredSeqs, deleteSegment, staleSegmentIds, SEGMENT_LIM
 import { compactTranscript, readCodexSession, readDshTranscript } from './transcript.js';
 import { claudeConfigRoot, readClaudeSession } from './transcript-claude.js';
 import { findAgyConversationById, readAgyConversation } from './transcript-agy.js';
+import { materializeSegment } from './materialize.js';
 import { extractJson } from './checkpoint-llm.js';
 
 /** summary 每条 turn 取前多少字（SPEC §4：首尾各 2 条 turn 拼接；单条只取前 120 字防长 turn 吞预算） */
@@ -99,11 +89,7 @@ function textsOf(turns) {
   return out;
 }
 
-/** 规则摘要（SPEC §4）：首尾各 2 条 turn 的句子拼接（每条取前 120 字）；整段不足 400 字则整段拼 */
-/**
- * 把一段文本压成「一行人话」：去代码围栏与行内代码、去 markdown 标记、折叠空白、截断。
- * 摘要要能塞进简报的一行里，不能带换行和代码块。
- */
+/** 去代码和 Markdown 标记，折叠成一行简报。 */
 function toOneLine(text, max = SUMMARY_EDGE_CHARS) {
   const flat = String(text ?? '')
     .replace(/```[\s\S]*?```/g, ' ')      // 代码围栏整体丢弃
@@ -325,14 +311,7 @@ async function extractWithLlm({ turns, fromSeq, toSeq, llmPort, policy, anchor, 
   }
 }
 
-/**
- * turn 的序号口径（B9，唯一实现——planSegments / expand.js / captureTask 的锚与覆盖判定都走它）：
- * turn 自带有限 seq 就用它（agy 的 seq = idx+1，序号可能有洞），否则用「数组下标 + 1」。
- * 返回 [{ turn, seq }]；captureTask（Claude 分支）与 expandSegment 必须把同一形状传给
- * ledger 的 anchorStillValid / coveredSeqs / staleSegmentIds。
- * @param {Array<object>} turns
- * @returns {Array<{turn: object, seq: number}>}
- */
+// plan、锚校验和 expand 共用序号。agy 的 seq = idx+1，可有洞；其余缺省用下标 + 1。
 export function turnsWithSeq(turns) {
   const list = Array.isArray(turns) ? turns : [];
   const out = [];
@@ -344,12 +323,7 @@ export function turnsWithSeq(turns) {
   return out;
 }
 
-/**
- * 按 turn 数切段（SPEC §3/§4）。跳过 covered 已覆盖的 seq；序号一律经 turnsWithSeq 取
- * （turn 自带 seq 优先，否则下标 + 1）。返回段的区间恒不与 covered 相交。
- * @param {{turns: object[], covered?: Array<[number, number]>, maxTurnsPerSegment?: number}} args
- * @returns {Array<{fromSeq: number, toSeq: number, turns: object[]}>}
- */
+/** 按 turn 数切段，保证每段的半开区间均不与 covered 相交。 */
 export function planSegments({ turns, covered = [], maxTurnsPerSegment = 120 } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   const max = Number.isInteger(maxTurnsPerSegment) && maxTurnsPerSegment > 0 ? maxTurnsPerSegment : 120;
@@ -392,13 +366,7 @@ export function planSegments({ turns, covered = [], maxTurnsPerSegment = 120 } =
   return plans;
 }
 
-/**
- * 抽取一段（返回不含 id/taskId 的 segment；captureTask 负责补全）。
- * 规则模式同步返回；mode='llm' 返回 Promise（失败回落规则，永不 reject）。
- * @param {{turns: object[], fromSeq: number, toSeq: number, mode?: string,
- *          llmPort?: object, policy?: object, anchor?: object, source?: object}} args
- * @returns {object|Promise<object>}
- */
+/** rules 同步返回，llm 异步抽取，均由 captureTask 补齐 id 与来源。 */
 export function extractSegment({
   turns, fromSeq, toSeq, mode = 'rules', llmPort, policy, anchor, source,
 } = {}) {
@@ -411,17 +379,7 @@ export function extractSegment({
   return extractRules({ turns, fromSeq, toSeq, policy, anchor, source });
 }
 
-/**
- * 对失效旧段打墓碑（B10，仅 Claude 分支）：转录被宿主 rewind / compact 改写后，旧段没有任何
- * 可读标记，brief / 段列表 / index 会把被撤回的旧决定与新决定并列成现行事实。复用 deleteSegment
- * 的墓碑机制（append 一行 segment-tombstone，原行不删不改；readSegments 过滤带墓碑的段）。
- * 必须在全部新段追加成功之后调用：追加失败时旧段还在（宁可重复，不可丢失）。
- * 单个墓碑失败不抛出——记进返回的 staleTombstoneErrors（含 id 与错误码），新段照常返回；
- * 失败清单随 captureTask / maybeAutoCapture 的成功返回值带出（B12，终审 R3-5：失败不得静默）。
- * 失败后的状态：新段已写入、旧段仍可见（与新段并列）；下次捕获（含零新段）会重试打墓碑。
- * @param {{memoHome: string, taskId: string, staleIds: string[], clock?: object}} args
- * @returns {Array<{id: string, code: string, message: string}>} 失败清单（全部成功为空数组）
- */
+// Claude rewind/compact 后，先写完新段再撤下失效段。单条失败返回清单，下次捕获即使零新段也重试。
 async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
   const errors = [];
   for (const id of Array.isArray(staleIds) ? staleIds : []) {
@@ -439,29 +397,14 @@ async function tombstoneStaleSegments({ memoHome, taskId, staleIds, clock }) {
 }
 
 /**
- * 捕获任务：读宿主转录（DSH / Codex / Claude Code / Antigravity CLI）→ plan → 逐段 extract → append。
- * sourceKind='dsh'（默认）读 ~/.dsh/sessions；sourceKind='codex' 读 ~/.codex/sessions 的 rollout；
- * sourceKind='claude' 读 ~/.claude/projects 的 JSONL 转录；sourceKind='agy' 读
- * ~/.gemini/antigravity-cli/conversations 的 SQLite 会话库（step_payload protobuf 解码）。
- * sessionId 省略即取该 cwd 下最新会话；Codex 需要 codexFile 或 sessionId；agy 需要 agyFile 或
- * sessionId（后者经 agyConversationsRoot 按 <id>.db 解析）。
- * dryRun=true 时只返回将写入的段，不落盘。无新 turn → {created:0, skipped:1, segments:[]}。
- * @param {{memoHome: string, taskId: string, cwd: string, mode?: string, llmPort?: object,
- *          dryRun?: boolean, sessionId?: string, sessionsRoot?: string, policy?: object,
- *          clock?: object, maxTurnsPerSegment?: number, sourceKind?: 'dsh'|'codex'|'claude'|'agy',
- *          codexSessionsRoot?: string, codexFile?: string,
- *          claudeProjectsRoot?: string, claudeFile?: string,
- *          agyConversationsRoot?: string, agyFile?: string}} args
- * @returns {Promise<{created: number, skipped: number, segments: object[],
- *          staleTombstoneErrors: Array<{id, message}>, sourceStats?: object}>}
- *   staleTombstoneErrors：失效段打墓碑失败清单（B10，Claude 分支；空数组 = 全部成功）。
- *   sourceStats：agy 在 created:0 时带回的来源统计（incompleteSteps/systemSteps/unknownTypes/badPayloads）。
+ * 从四宿主按文件或会话 id 捕获未覆盖的区间。返回 created、skipped、segments、staleTombstoneErrors。
+ * agy 无正文时附 sourceStats。注入 writeSessionRecord 时另附 materialized 和 materializeErrors。
  */
 export async function captureTask({
   memoHome, taskId, cwd, mode = 'rules', llmPort, dryRun = false,
   sessionId, sessionsRoot, policy, clock = systemClock, maxTurnsPerSegment,
   sourceKind = 'dsh', codexSessionsRoot, codexFile, claudeProjectsRoot, claudeFile,
-  agyConversationsRoot, agyFile,
+  agyConversationsRoot, agyFile, writeSessionRecord,
 } = {}) {
   for (const [name, v] of [['memoHome', memoHome], ['taskId', taskId], ['cwd', cwd]]) {
     if (typeof v !== 'string' || v === '') throw coded('E_INVALID_ARG', `captureTask: ${name} 必填`);
@@ -496,10 +439,7 @@ export async function captureTask({
     tx = readDshTranscript({ sessionsRoot: root, cwd, sessionId });
   }
 
-  // 2) 只捕获上次以来的新增区间（覆盖区间按转录锚过滤：换绑转录后新转录从自己的 turn 1 开始，
-  //    不会被旧转录的覆盖区间吞掉——issue #223 端到端）。
-  //    B9：Claude 转录会被宿主 compact / rewind 改写——锚记 generation（首条带 uuid 记录的 uuid）
-  //    与首、末 turn 的 uuid，覆盖区间只纳入仍然有效的段；失效旧段算出 staleIds，重叠守卫放行。
+  // 换绑按路径隔离；Claude 改写还需比对代际及首尾 turn 的 uuid。
   const anchorTurns = sourceKind === 'claude' ? turnsWithSeq(tx.turns) : undefined;
   const covered = coveredSeqs({
     memoHome,
@@ -517,8 +457,9 @@ export async function captureTask({
     covered,
     ...(maxTurnsPerSegment ? { maxTurnsPerSegment } : {}),
   });
+  const materialization = typeof writeSessionRecord === 'function'
+    ? { materialized: 0, materializeErrors: [] } : null;
   if (plans.length === 0) {
-    // 没有新段：失效旧段同样要打墓碑（转录被改写后即使区间恰好为空，也不能把旧段留在现行视图）
     const staleTombstoneErrors = dryRun || sourceKind !== 'claude'
       ? []
       : await tombstoneStaleSegments({ memoHome, taskId, staleIds, clock });
@@ -526,6 +467,7 @@ export async function captureTask({
       created: 0,
       skipped: 1,
       segments: [],
+      ...materialization,
       staleTombstoneErrors,
       // B10 m5(b)：agy 返回 0 条 turn 时（可能真在生成中）带来源统计，让调用方看得见「为什么零段」
       ...(sourceKind === 'agy' ? {
@@ -582,21 +524,19 @@ export async function captureTask({
       source,
     };
     if (!dryRun) {
-      await appendSegment({
-        memoHome,
-        taskId,
-        segment,
-        clock,
-        ...(sourceKind === 'claude' ? { staleSegmentIds: staleIds } : {}),
-      });
+      await appendSegment({ memoHome, taskId, segment, clock, staleSegmentIds: staleIds });
       created++;
+      // appendSegment 已释放账本锁，写门禁失败不能回滚已落盘的段。
+      if (materialization) {
+        const { written, errors } = await materializeSegment({ segment, taskId, writeSessionRecord });
+        materialization.materialized += written;
+        materialization.materializeErrors.push(...errors);
+      }
     }
     segments.push(segment);
   }
-  // B10：全部新段追加成功之后，对失效旧段打墓碑（reason transcript-rewritten，见函数注释）。
-  // 先追加后打墓碑：追加抛错时旧段还在（宁可重复，不可丢失）。打墓碑的失败不抛出。
   const staleTombstoneErrors = dryRun || sourceKind !== 'claude' || staleIds.length === 0
     ? []
     : await tombstoneStaleSegments({ memoHome, taskId, staleIds, clock });
-  return { created, skipped: 0, segments, staleTombstoneErrors };
+  return { created, skipped: 0, segments, staleTombstoneErrors, ...materialization };
 }

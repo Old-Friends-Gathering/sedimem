@@ -272,16 +272,6 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
       const mode = opts.rules === true ? 'rules'
         : opts.llm === true ? 'llm'
           : defaultPolicy?.session?.ledger?.llmMode === 'llm' ? 'llm' : 'rules';
-      // llm 模式才构造 LlmPort（规则模式零 token、也不需要 key）
-      let llmPort;
-      if (mode === 'llm') {
-        // service 构造时已套用 MEMO_LLM_* 环境覆盖，直接借它的 port
-        const svc = await openScoped(scope);
-        llmPort = svc.llmPort;
-        if (!llmPort?.ready) {
-          writeOut('提示：LLM 未就绪（缺 key 或 provider=none），本次将回落到规则抽取\n');
-        }
-      }
       // --codex <file> / --claude <file> / --agy <file>：从对应宿主转录捕获；不带值则配合 --session-id 按 id 找。
       // 优先级：显式 --agy > --claude > --codex > 默认 dsh。
       const agyOpt = opts.agy;
@@ -295,21 +285,28 @@ export async function sessionCli(args, { service, memoHome, clock = systemClock,
       const codexFile = typeof codexOpt === 'string' ? codexOpt : undefined;
       const claudeFile = typeof claudeOpt === 'string' ? claudeOpt : undefined;
       const agyFile = typeof agyOpt === 'string' ? agyOpt : undefined;
-      const res = await captureTask({
-        memoHome,
-        taskId,
-        cwd: typeof opts.cwd === 'string' ? opts.cwd : process.cwd(),
-        sessionId: typeof opts['session-id'] === 'string' ? opts['session-id'] : undefined,
-        sourceKind,
-        codexFile,
-        claudeFile,
-        agyFile,
-        mode,
-        llmPort,
-        dryRun: opts['dry-run'] === true,
-      });
+      const dryRun = opts['dry-run'] === true;
+      const svc = mode === 'llm' || !dryRun ? await openScoped(scope) : null;
+      let res;
+      try {
+        const llmPort = mode === 'llm' ? svc.llmPort : undefined;
+        if (!asJson && mode === 'llm' && !llmPort?.ready) {
+          writeOut('提示：LLM 未就绪（缺 key 或 provider=none），本次将回落到规则抽取\n');
+        }
+        res = await captureTask({
+          memoHome, taskId, sourceKind, codexFile, claudeFile, agyFile, mode, llmPort, dryRun,
+          cwd: typeof opts.cwd === 'string' ? opts.cwd : process.cwd(),
+          sessionId: typeof opts['session-id'] === 'string' ? opts['session-id'] : undefined,
+          ...(!dryRun ? { writeSessionRecord: ({ record }) => svc.write(record) } : {}),
+        });
+      } finally {
+        await svc?.close();
+      }
       // B12（终审零散项）：结构化输出里有 staleTombstoneErrors / sourceStats 时文本也带一行
       //（非空才带）；agy 全部步未完成时不写「已覆盖全部 turn」（按 incompleteSteps 给出步数）。
+      if (!asJson && res.materializeErrors?.length) {
+        writeOut(`警告：${res.materializeErrors.length} 条记忆写入失败，段已保留\n`);
+      }
       const stats = res.sourceStats;
       const incomplete = stats && Number.isFinite(stats.incompleteSteps) ? stats.incompleteSteps : 0;
       const tail = res.segments.length === 0

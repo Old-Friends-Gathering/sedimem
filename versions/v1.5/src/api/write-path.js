@@ -98,13 +98,13 @@ export async function writeRecord(svc, input) {
   if (warnings.some((w) => w.code === 'E_RECORD_LONG') && !tags.includes('long-form')) tags.push('long-form');
 
   // B2（docs/02 §3.24）：普通写路径不得自报 T0/T1。显式 trust 非法 fail-loud；
-  // 合法显式值也不采信——真实等级恒由 deriveTrust(mode:'write') 给出（T2）。
+  // 允许显式降低到 T3，不能高于写入来源的默认等级。
   if (input.trust !== undefined && !isTrustLevel(input.trust)) {
     throw invalid(`write: trust must be one of T0|T1|T2|T3, got ${JSON.stringify(input.trust)}`);
   }
   const trustProblem = taintError(input.taint);
   if (trustProblem) throw invalid(`write: ${trustProblem}`);
-  const trust = deriveTrust({ source: writeInput.source, tags }, { mode: 'write' });
+  const trust = weakestTrust(deriveTrust({ source: writeInput.source, tags }, { mode: 'write' }), input.trust);
   const candidate = createRecord({
     ...writeInput,
     tags,

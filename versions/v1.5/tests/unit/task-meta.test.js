@@ -266,3 +266,47 @@ test('账本单独存活时 status 仍能告知原主库和真实标题，不暴
   assert.equal(result.meta.title, original.title);
   assert.equal(result.meta.hostSessionId, undefined);
 });
+
+test('asOf 在两次 checkpoint 之间还原旧版本，生效边界包含替换与删除', async (t) => {
+  const { readLatestSessionCheckpoint } = await import('../../src/session/task-meta.js');
+  const { memoHome } = fixture(t);
+  const end = '2026-12-03T00:00:00.000Z';
+  const cp = { id: 'one', createdAt: startedAt, subject: 'session', predicate: 'checkpoint',
+    status: 'active', value: { currentState: '第一次' } };
+  const next = { ...cp, id: 'two', createdAt: closedAt, value: { currentState: '第二次' } };
+  mkdirSync(join(memoHome, 'items'));
+  const rows = [cp, next, { ...cp, status: 'superseded', validTo: closedAt },
+    { ...next, status: 'tombstoned', validTo: end },
+    { ...cp, id: 'deleted', createdAt: undefined, validFrom: startedAt },
+    { id: 'deleted', status: 'tombstoned', createdAt: startedAt }];
+  writeFileSync(join(memoHome, 'items', itemsFileName(scope)), rows.map(x => JSON.stringify(x)).join('\n') + '\n');
+  const at = (asOfMs) => readLatestSessionCheckpoint(memoHome, taskId, { asOfMs }).checkpoint?.currentState;
+  assert.equal(at(Date.parse(startedAt) + 1), '第一次');
+  assert.equal(at(Date.parse(closedAt)), '第二次');
+  assert.equal(at(Date.parse(end)), undefined);
+  assert.equal(at(null), undefined);
+});
+
+test('摘要 updatedAt 比较有效时间的最大值，忽略无效时间', async (t) => {
+  const { listTaskSummaries } = await import('../../src/session/task-meta.js');
+  const { memoHome, seedLedger } = fixture(t);
+  const updatedAt = '2026-12-05T00:00:00.000Z';
+  seedLedger({ ...original, closedAt, updatedAt });
+  const latest = () => listTaskSummaries(memoHome, { status: 'all' }).tasks[0].updatedAt;
+  assert.equal(latest(), updatedAt);
+  seedLedger({ ...original, closedAt: 'bad', updatedAt: 'bad' });
+  assert.equal(latest(), startedAt);
+});
+
+test('asOf 支持仅带 validFrom 的历史行，忽略同 id 的未来修订', async (t) => {
+  const { readLatestSessionCheckpoint } = await import('../../src/session/task-meta.js');
+  const { memoHome } = fixture(t);
+  mkdirSync(join(memoHome, 'items'));
+  const cp = { id: 'entry', subject: 'session', predicate: 'checkpoint', status: 'active',
+    validFrom: startedAt, value: { currentState: '旧内容' } };
+  const rows = [cp, { ...cp, validFrom: closedAt, value: { currentState: '新内容' } }];
+  writeFileSync(join(memoHome, 'items', itemsFileName(scope)), rows.map(x => JSON.stringify(x)).join('\n') + '\n');
+  const { checkpoint } = readLatestSessionCheckpoint(memoHome, taskId, { asOfMs: Date.parse(startedAt) });
+  assert.equal(checkpoint.currentState, '旧内容');
+  assert.equal(checkpoint.recordedAt, startedAt);
+});

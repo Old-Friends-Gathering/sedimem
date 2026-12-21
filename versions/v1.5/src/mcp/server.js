@@ -16,6 +16,8 @@ import { checkMcpToken, createMcpTokenGate } from './token-gate.js';
 import { coded } from '../core/errors.js';
 import { postToolAutoCapture, startAutoCaptureWatcher } from '../session/auto-capture.js';
 
+const writeSessionRecord = async ({ scope, record }) => (await getService(scope)).write(record);
+
 /**
  * 解析 server 参数（B6）：`memo mcp --surface core|all [--session-tools]`。
  * 默认 all：v1.4 之前的所有客户端都不带参数，改默认会让它们静默少工具（兼容性红线）。
@@ -130,11 +132,11 @@ async function handleMessage(msg, _service, state) {
         const { text, structured } = await tool.handler(makeServiceFacade(state), args, state);
         const result = { content: [{ type: 'text', text }] };
         if (structured !== undefined) result.structuredContent = structured;
-        // 挂车自动捕获（issue #223）：session scope + 候选工具调用成功后，检查绑定转录是否
+        // 挂车自动捕获（issue #223）：任务路由命中且候选工具调用成功后，检查绑定转录是否
         // 增长并按守卫链决定是否入账。fail-closed —— 任何失败只记进 structuredContent.autoCapture，
         // 绝不影响主调用的返回（docs/06 §22.1）。
         // meta（params._meta）：宿主可能随每次调用下发自己的会话 id（agy 实测形态，B14）。
-        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: state._callMeta });
+        const autoCap = await postToolAutoCapture({ state, toolName, args, meta: state._callMeta, result: structured, writeSessionRecord });
         if (autoCap) result.structuredContent = { ...(result.structuredContent ?? {}), autoCapture: autoCap };
         return rpcResult(id, result);
       } catch (err) {
@@ -166,6 +168,7 @@ async function main() {
   const tokenGate = await createMcpTokenGate();
   // v1.4.1：周期扫描 open 任务（不依赖 memory_* 工具调用）。pid 锁保证多端只有一个 watcher。
   const autoWatcher = startAutoCaptureWatcher({
+    writeSessionRecord,
     log: (m) => process.stderr.write(`[memo] ${m}\n`),
   });
 

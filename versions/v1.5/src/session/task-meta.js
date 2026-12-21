@@ -132,7 +132,7 @@ function parseCheckpoint(record) {
     intent: safeTaskText(data.intent), currentState: safeTaskText(data.currentState),
     nextSteps: list(data.nextSteps), pendingJobs: list(data.pendingJobs),
     criticalContext: safeTaskText(data.criticalContext), errorsAndFixes: list(data.errorsAndFixes),
-    files: list(data.files), recordedAt: validDate(data.recordedAt) ? data.recordedAt : record.createdAt,
+    files: list(data.files), recordedAt: [data.recordedAt, record.createdAt, record.validFrom].find(validDate),
   };
 }
 
@@ -145,14 +145,27 @@ export function readLatestSessionCheckpoint(memoHome, taskId, { asOfMs = null } 
   try { raw = readFileSync(file, 'utf8'); } catch { return result; }
   const byId = new Map();
   for (const r of parseJsonl(raw).records) {
-    if (nonempty(r.id)) byId.set(r.id, r);
+    if (!nonempty(r.id)) continue;
+    if (asOfMs !== null) {
+      const start = validDate(r.createdAt) ? r.createdAt : r.validFrom;
+      if (validDate(start) && Date.parse(start) > asOfMs) continue;
+      // 关闭快照沿用原 createdAt，变更真正生效于 validTo。无时间的墓碑仍遮蔽旧行。
+      if (validDate(r.validTo) && Date.parse(r.validTo) > asOfMs &&
+          (r.status === 'superseded' || r.status === 'tombstoned' || r.tombstone || r.kind === 'tombstone')) {
+        if (!byId.has(r.id) && ['superseded', 'tombstoned'].includes(r.status)) {
+          byId.set(r.id, { ...r, status: 'active', validTo: null });
+        }
+        continue;
+      }
+    }
+    byId.set(r.id, r);
   }
   let latest = -Infinity;
   for (const record of byId.values()) {
     if (record.status !== 'active' || record.tombstone || record.kind === 'tombstone'
       || record.suspicious || flagged(record.tags) || flagged(record.taint)) continue;
-    const ms = nonempty(record.createdAt) ? Date.parse(record.createdAt) : NaN;
-    if (asOfMs !== null && (!Number.isFinite(ms) || ms > asOfMs)) continue;
+    const ms = Date.parse(validDate(record.createdAt) ? record.createdAt : record.validFrom);
+    if (asOfMs !== null && (!Number.isFinite(ms) || ms > asOfMs || Date.parse(record.validTo) <= asOfMs)) continue;
     if (record.subject === 'session') {
       if (record.predicate !== 'checkpoint' || !Number.isFinite(ms) || ms < latest) continue;
       const checkpoint = parseCheckpoint(record);
@@ -181,7 +194,8 @@ export function listTaskSummaries(memoHome, { status = 'open', parentScope } = {
     }
     const { id, repo, cwd, startedAt, hostSessionIds } = meta;
     const { checkpoint } = readLatestSessionCheckpoint(memoHome, id);
-    const updatedAt = [meta.closedAt, checkpoint?.recordedAt, meta.updatedAt, startedAt].find(validDate) ?? null;
+    const updatedAt = [meta.closedAt, checkpoint?.recordedAt, meta.updatedAt, startedAt]
+      .filter(validDate).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
     tasks.push({
       id, scope: 'session:' + id, title: safeTaskText(meta.title) || id, status: meta.status ?? 'unknown',
       parentScope: meta.parentScope, repo, cwd, startedAt, updatedAt, hostSessionIds,

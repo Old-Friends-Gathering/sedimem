@@ -254,14 +254,14 @@ function openAgyDbReadOnly(file) {
   }
 }
 
-/** 会话库的内容字节数（steps.step_payload 长度之和，B14）：给自动捕获的守卫链当增长量用，只增不减——
+/** 会话库的内容字节数（只计 14/15，排除大体积工具输出）：给自动捕获的守卫链当增长量用，只增不减——
  *  按「主库 + WAL」文件大小计会在 checkpoint 时回落。库打不开 / 没有 steps 表 → null（空表是 0）。 */
 export function agyContentBytes(file) {
   const { db } = openAgyDbReadOnly(file);
   if (!db) return null;
   try {
     // COALESCE：空表是「读得出、0 字节」，不算读不出
-    const row = db.prepare('SELECT COALESCE(SUM(length(step_payload)), 0) AS n FROM steps').get();
+    const row = db.prepare('SELECT COALESCE(SUM(length(step_payload)), 0) AS n FROM steps WHERE step_type IN (14, 15)').get();
     return Number.isFinite(row?.n) ? row.n : null;
   } catch {
     return null;
@@ -408,25 +408,8 @@ function agyTimeToMs(v) {
   return t;
 }
 
-/**
- * workspace_uris 是否命中 file://<cwd> 或其子路径。真实形态（agy 1.5.23）是 JSON 数组字符串
- * （如 '["file:///abs/path"]'，元素带百分号编码、末尾不带斜杠）→ 优先 JSON.parse 成数组逐元素处理
- * （非字符串元素忽略）；解析失败（将来格式变化 / 手工写入的裸字符串）退回按逗号/空白切分。
- * 逐个元素先 decodeURI（失败用原文）再比较：编码后的 URI（空格是 %20）内部没有裸空白，先切分后解码
- * 的次序不能反——解码会把 URI 里的空格误当分隔符。
- * 命中条件（B9）：decoded === want、raw === wantEnc、或各自加 '/' 前缀（子路径）——
- * 宿主把 # 等保留字符编成 %23，decodeURI 不会还原它们，所以编码形态也要比对一次。
- * decoded 与 want 另做一次 realpath 等价比对（B14，见 agyPathHits）。
- */
-/**
- * 解码后的 URI 是否就是 want 或它的子路径（两者都是 file:// URI）。B14（agy 1.5.25 端到端
- * 实测）：字面不等时两边各去掉 file:// 再做一次 realpath 比对——agy 记的 workspace 是启动时的
- * $PWD 形态，MCP server 的 process.cwd() 是内核规范形态；macOS 上从 /tmp/… 启动时两者是
- * `/tmp/x` 与 `/private/tmp/x`，同一目录却字面不等，只按字面比对时 cwd 兜底永远找不到会话。
- * realpath 失败（目录已删 / 无权限 / 不是本地路径）的一侧保持原样。
- */
-/** realpath，失败保持原样（目录已删 / 无权限 / 不是本地路径）；结果记在 cache 里——一次查找里同一工作区
- *  的行往往成百上千，同一路径只解析一次（审核实测：窗口内 500 行、不缓存时每次查找 6–7.5 ms）。 */
+// agy 记的是 $PWD，服务器拿到的可能是 realpath（例如 macOS /tmp 和 /private/tmp）。
+// 同一工作区可有数百行，一次扫描只解析一次每个路径；失效路径仍按原文匹配。
 function agyRealpath(p, cache) {
   if (!cache.has(p)) {
     let r = p;
@@ -446,6 +429,7 @@ function agyPathHits(decodedUri, wantUri, cache) {
   return a === b || a.startsWith(`${b}/`);
 }
 
+// 先切分再解码，避免 %20 被当成分隔符。工作区可为 JSON 数组，也可为逗号或空格分隔的 URI。
 function agyUrisMatch(raw, want, cache) {
   const s = String(raw ?? '');
   if (s === '') return false;
@@ -473,6 +457,58 @@ function agyUrisMatch(raw, want, cache) {
   });
 }
 
+// 宿主写入 WAL 期间主库可能数小时不动，空 WAL 则不代表有新内容。
+export function agyActivityTime(file) {
+  const { mtimeMs } = statSync(file);
+  try {
+    const wal = statSync(file + '-wal');
+    if (wal.size > 0) return Math.max(mtimeMs, wal.mtimeMs);
+  } catch { /* 已 checkpoint */ }
+  return mtimeMs;
+}
+
+// 发现时只读用户步，避免为排除子代理而加载大量工具输出。
+export function hasAgyUserTurn(file) {
+  const { db } = openAgyDbReadOnly(file);
+  if (!db) return false;
+  try {
+    const rows = db.prepare('SELECT status, step_payload FROM steps WHERE step_type = 14').iterate();
+    for (const row of rows) {
+      if (agyStepToTurn({ stepType: 14, status: row.status, payload: row.step_payload })) return true;
+    }
+    return false;
+  } catch { return false; } finally { db.close(); }
+}
+
+export function agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd, from = -Infinity, to = Infinity }) {
+  if (!existsSync(summariesDb)) return [];
+  const opened = openAgyDbReadOnly(summariesDb);
+  if (!opened.db) return [];
+  const db = opened.db;
+  let rows = [];
+  try {
+    const cols = db.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")
+      .all().map((r) => String(r.name));
+    if (!cols.includes('workspace_uris') || !cols.includes('last_modified_time')) return [];
+    rows = db.prepare('SELECT conversation_id, last_modified_time, workspace_uris FROM conversation_summaries').all();
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+  const want = 'file://' + cwd;
+  const cache = new Map();
+  const files = [];
+  for (const row of rows) {
+    const id = String(row.conversation_id ?? '');
+    if (!validAgyConversationId(id)) continue;
+    const t = agyTimeToMs(row.last_modified_time);
+    if (!(t >= from && t <= to) || !agyUrisMatch(row.workspace_uris, want, cache)) continue;
+    files.push({ t, f: path.join(conversationsRoot, id + '.db') });
+  }
+  return files;
+}
+
 /**
  * 找某个 cwd 最近活跃的 agy 会话（兜底）：只读打开 summariesDb 遍历 conversation_summaries。
  * 过滤条件（按序）：conversation_id 是合法 uuid 形态（复用 findAgyConversationById 的校验，
@@ -485,34 +521,8 @@ export function findLatestAgyConversation({ conversationsRoot, summariesDb, cwd,
   if (!conversationsRoot || !summariesDb || !cwd) {
     throw coded('E_INVALID_ARG', 'findLatestAgyConversation: conversationsRoot/summariesDb/cwd 必填');
   }
-  if (!existsSync(summariesDb)) return null;
-  const opened = openAgyDbReadOnly(summariesDb);
-  if (!opened.db) return null;
-  const db = opened.db;
-  let rows = [];
-  try {
-    const cols = db.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")
-      .all().map((r) => String(r.name));
-    if (!cols.includes('workspace_uris') || !cols.includes('last_modified_time')) return null;
-    rows = db.prepare('SELECT conversation_id, last_modified_time, workspace_uris FROM conversation_summaries').all();
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
-  const windowStart = now - Math.max(1, lookbackDays) * 86_400_000;
-  const windowEnd = now + 3_600_000;
-  const want = `file://${String(cwd)}`;
-  const realCache = new Map(); // realpath 结果：一次查找共用（见 agyRealpath）
-  const scored = [];
-  for (const row of rows) {
-    const id = String(row.conversation_id ?? '');
-    if (!validAgyConversationId(id)) continue;
-    const t = agyTimeToMs(row.last_modified_time);
-    if (!Number.isFinite(t) || t < windowStart || t > windowEnd) continue;
-    if (!agyUrisMatch(row.workspace_uris, want, realCache)) continue;
-    scored.push({ t, f: path.join(String(conversationsRoot), `${id}.db`) });
-  }
+  const scored = agyWorkspaceFiles({ conversationsRoot, summariesDb, cwd,
+    from: now - Math.max(1, lookbackDays) * 86_400_000, to: now + 3_600_000 });
   scored.sort((a, b) => b.t - a.t);
   for (const c of scored) {
     try {

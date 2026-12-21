@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { SESSION_PREFIX, updateSessionRegistry } from './lifecycle.js';
 import { syncTaskMeta } from './task-meta.js';
+import { briefJson } from './ledger-brief.js';
 import { normalizeCheckpoint } from './checkpoint.js';
 import { renderHandoff, writeHandoff } from './handoff.js';
 
@@ -38,7 +39,9 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
       confidence: r.confidence,
       tags,
       privacy: r.privacy,
-      source: { agent: r.source?.agent ?? 'cli' },
+      source: r.source ?? { agent: tags.includes('capture') ? 'capture' : 'cli' },
+      ...(r.trust || tags.includes('capture') || r.source?.agent === 'capture' ? { trust: r.trust ?? 'T2' } : {}),
+      ...(r.taint?.length ? { taint: r.taint } : {}),
     });
     promoted.push({ kind: r.kind, id: w.record.id, title: r.title, text: r.text });
   }
@@ -54,16 +57,32 @@ export async function closeSessionWithPromotion({ service, main, memoHome, scope
     } catch { /* 坏 checkpoint 不阻断 close，只是交接缺底稿 */ }
   }
 
+  const fromLedger = !checkpoint;
+  if (fromLedger) {
+    try {
+      const brief = briefJson({ memoHome, taskId: sessionId });
+      if (brief.summary || brief.nextSteps.length) {
+        checkpoint = {
+          intent: meta0.title || '', currentState: brief.summary || '',
+          nextSteps: brief.nextSteps.map(x => x.text), files: brief.references.map(x => x.file),
+          pendingJobs: [], concepts: [], errorsAndFixes: [], criticalContext: '',
+        };
+      }
+    } catch { /* 损坏或缺失的账本不阻断关库 */ }
+  }
+
   // ② nextSteps 写成主库一条 handoff state（§2.5）
-  if (checkpoint && Array.isArray(checkpoint.nextSteps) && checkpoint.nextSteps.length > 0) {
+  const handoff = checkpoint?.nextSteps?.join('；') || (fromLedger && checkpoint?.currentState);
+  if (handoff) {
     await main.write({
-      text: `session ${sessionId} handoff: ${checkpoint.nextSteps.join('；')}`,
+      text: `session ${sessionId} handoff: ${handoff}`,
       kind: 'state',
       subject: 'session',
       predicate: 'handoff',
       value: JSON.stringify({ sessionId, nextSteps: checkpoint.nextSteps }),
       tags: [`from-session:${sessionId}`],
-      source: { agent: 'cli' },
+      source: { agent: fromLedger ? 'capture' : 'cli' },
+      ...(fromLedger ? { trust: 'T2' } : {}),
     });
   }
 

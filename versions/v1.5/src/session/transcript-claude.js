@@ -281,7 +281,7 @@ function claudeFirstRecordCwd(file) {
  * cwd，path.resolve 相等（两侧 NFC）者入候选，取 mtime 最新；读不出/解析失败/无 cwd 跳过。
  * projectsRoot 缺省 <claudeConfigRoot()>/projects。没有候选返回 null。
  */
-export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2, now = Date.now() } = {}) {
+export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2, now = Date.now(), accept } = {}) {
   if (!cwd) throw coded('E_INVALID_ARG', 'findLatestClaudeTranscript: cwd 必填');
   const root = typeof projectsRoot === 'string' && projectsRoot !== ''
     ? projectsRoot
@@ -291,7 +291,7 @@ export function findLatestClaudeTranscript({ projectsRoot, cwd, lookbackDays = 2
   const inWindow = (mtime) => mtime >= windowStart && mtime <= windowEnd;
   const latest = (list) => {
     list.sort((a, b) => b.mtime - a.mtime);
-    return list.length > 0 ? list[0].f : null;
+    return list.find(({ f, mtime }) => !accept || accept(f, mtime))?.f ?? null;
   };
 
   const slug = cwdToClaudeSlug(cwd);
