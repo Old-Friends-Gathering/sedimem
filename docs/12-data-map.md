@@ -1,9 +1,9 @@
 # 12. 数据地图与保留期
 
 > doc-kind: manual
-> doc-version: 1.4
-> verified-at: 2026-11-17
-> verified-against: versions/CURRENT（v1.4 / 1.4.0）
+> doc-version: 1.5
+> verified-at: 2026-12-21
+> verified-against: versions/CURRENT（v1.5 / 1.5.0）
 
 本页回答四个问题：数据落在哪里、属于哪一类、保留多久、怎么导出/删除。它是 P0b 的运维与隐私契约，不替代 [`02-data-model-and-contract.md`](02-data-model-and-contract.md) 的字段级规格。
 

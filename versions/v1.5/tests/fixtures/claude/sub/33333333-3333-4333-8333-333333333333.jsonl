@@ -1,0 +1,2 @@
+{"type":"user","uuid":"u-201","timestamp":"2026-12-01T11:00:00.000Z","message":{"role":"user","content":"按 id 找转录时要在 projects 根下的子目录里扫描。"}}
+{"type":"assistant","uuid":"a-201","timestamp":"2026-12-01T11:00:03.000Z","message":{"role":"assistant","content":[{"type":"text","text":"结论：先查根下的直置文件，再遍历子目录，找不到返回 null。"}]}}

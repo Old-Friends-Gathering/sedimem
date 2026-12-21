@@ -13,8 +13,10 @@ import { systemClock } from '../core/clock.js';
 import { coded } from '../core/errors.js';
 import { parseJsonl } from '../core/jsonl.js';
 import { itemsFileName, scopeFromItemsFileName } from '../config/paths.js';
+import { withLockSync } from '../storage/lock.js';
 import { appendAuditedEventSync } from '../storage/audit.js';
-import { MEMO_FILE_MODE } from '../config/perms.js';
+import { MEMO_DIR_MODE, MEMO_FILE_MODE } from '../config/perms.js';
+import { readTaskObject, listTaskMetas, readUnifiedTaskMeta, syncTaskMeta } from './task-meta.js';
 // 只取形状常量，scope-state.js 无反向依赖（无循环）
 import { SCOPE_PATTERN } from '../core/scope-state.js';
 
@@ -90,10 +92,8 @@ export function assertWritableKind(scope, kind, opts = {}) {
   }
 }
 
-// ===== 会话登记文件（真相在记忆流之外，对抗 B-02 / B-03）=====
-// startSession 写 meta 的同时写 <memoHome>/sessions/<id>.json；close / status 以该文件为准，
-// 文件缺失才回落 meta（回落时只接受非 session 型且匹配 SCOPE_PATTERN 的 parentScope）。
-// meta 仍在记忆流里保留（brief/图谱可见 session 骨架），但不再是晋升目标的真相源。
+// B-02：晋升目标优先取登记文件，防止记忆流中伪造的 meta 重定向晋升。
+// B-03：状态、展示和绑定统一读 task-meta.js，任一侧关闭即拒写。
 
 /** 登记文件路径：<memoHome>/sessions/<sessionId>.json */
 export function sessionRegistryPath(memoHome, sessionId) {
@@ -103,22 +103,15 @@ export function sessionRegistryPath(memoHome, sessionId) {
 /** 读登记文件；scope 非 session / 文件缺失 / 损坏 → null（缺失按 open 处理） */
 export function readSessionRegistry(memoHome, scope) {
   if (!isSessionScope(scope)) return null;
-  try {
-    const parsed = JSON.parse(
-      readFileSync(sessionRegistryPath(memoHome, scope.slice(SESSION_PREFIX.length)), 'utf8'),
-    );
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  return readTaskObject(sessionRegistryPath(memoHome, scope.slice(SESSION_PREFIX.length)));
 }
 
 /** 写/覆盖登记文件（startSession 与 close 用） */
 export function writeSessionRegistry(memoHome, scope, data) {
   requireSessionScope('writeSessionRegistry: scope 必须是', scope);
   const file = sessionRegistryPath(memoHome, scope.slice(SESSION_PREFIX.length));
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
+  mkdirSync(path.dirname(file), { recursive: true, mode: MEMO_DIR_MODE });
+  writeFileSync(file, JSON.stringify(data, null, 2) + '\n', { mode: MEMO_FILE_MODE });
   return file;
 }
 
@@ -146,13 +139,10 @@ export function resolveParentScope(memoHome, scope, meta) {
   return { parentScope: null, source: 'none' };
 }
 
-/**
- * 写路径门禁（B-03）：session 状态为 closed 时拒绝写入（E_SESSION_CLOSED）。
- * 状态以 sessions/<id>.json 为准，缺失则按 open（兼容修复前创建的 session）。
- */
+// 登记或账本任一进入 closing/closed 即拒写。无元数据的旧任务仍兼容普通写入。
 export function assertSessionOpen(memoHome, scope) {
-  const reg = readSessionRegistry(memoHome, scope);
-  if (reg && reg.status === 'closed') {
+  if (!isSessionScope(scope)) return;
+  if (['closed', 'closing'].includes(readUnifiedTaskMeta(memoHome, scope.slice(SESSION_PREFIX.length))?.meta.status)) {
     throw coded('E_SESSION_CLOSED',
       `任务库 ${scope} 已关闭，不再接受写入；被 close 后写入的记录既不会晋升也不会被清理。` +
       `请用 memory_session_start 新建任务库，或把当前 scope 切回主库。`);
@@ -174,21 +164,14 @@ function readMetaFrom(records) {
   if (!last) return null;
   try {
     const parsed = JSON.parse(last.value);
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
 }
 
 /**
- * 开始一个 session：生成 id、写 meta（kind=state, subject=session, predicate=meta）。
- * 传入的 service 必须绑定主库 scope（close 时晋升目标）；传入 sessionScope 可显式指定
- * 临时库 scope，否则生成新 id 并用 service.memoHome 现开一个 session-scoped 服务。
- * meta 里记录 parentScope = service.scope（主库 scope），close 时据此开主库服务做晋升，
- * 避免「入口 service 因 MEMO_SCOPE 被切到 session 库」导致晋升落错库（v0.6 修复）。
- * 工厂由调用方给（CLI / MCP 各持一把），本模块**不 import api/service.js**——
- * 否则 api/write-path → session/lifecycle → api/service → … 会形成环（W1 用状态机解析器抓到的真环）。
- * @param {{service: object, title?: string, repo?: string, clock?: object, sessionScope?: string}} args
+ * 入口 service 必须绑定主库。工厂由调用方注入，避免 lifecycle → service → write-path 的环。
  * @returns {Promise<{scope: string, meta: object, parentScope: string}>}
  */
 export async function startSession({
@@ -212,17 +195,9 @@ export async function startSession({
       '（请传 serviceFactory，或直接传 sessionScope 让调用方自行绑定）');
   }
   const svc = await serviceFactory({ memoHome: service.memoHome, scope, clock });
-  // 晋升目标：调用方保证 service 绑主库；记录进 meta，close 时反查
   const parentScope = service.scope;
-  const startedAt = clock.now();
   const meta = {
-    id,
-    title: title ?? '',
-    startedAt,
-    cwd: process.cwd(),
-    repo: repo ?? null,
-    status: 'open',
-    parentScope,
+    id, title: title ?? '', startedAt: clock.now(), cwd: process.cwd(), repo: repo ?? null, status: 'open', parentScope,
   };
   try {
     await svc.write({
@@ -235,65 +210,42 @@ export async function startSession({
       _sessionInternal: true, // 内部旁路：meta 只允许 lifecycle 写（E_SESSION_META_PROTECTED）
     });
     // 真相源（B-02）：parentScope/status 写进记忆流之外的登记文件，close 以此为准
-    writeSessionRegistry(service.memoHome, scope, {
-      id,
-      parentScope,
-      title: title ?? '',
-      startedAt,
-      cwd: process.cwd(),
-      repo: repo ?? null,
-      status: 'open',
-    });
+    const patch = { ...meta, titleHistory: [{ title: meta.title, at: meta.startedAt }] };
+    syncTaskMeta({ memoHome: service.memoHome, taskId: id, patch, clock, writeRegistry: true });
   } finally {
     await svc.close();
   }
   return { scope, meta, parentScope };
 }
 
-/**
- * session 概况：meta / checkpoint 数 / 期间事实数 / 最后一次 checkpoint 时间。
- * @param {{service: object}} args service 必须绑定在该 session scope 上
- * @returns {{scope: string, sessionId: string, meta: object|null, checkpoints: number,
- *            facts: number, lastCheckpointAt: string|null, status: string}}
- */
+/** 状态实时合并，计数仍含 superseded 历史记录，不含墓碑。 */
 export function sessionStatus({ service }) {
   if (!service) throw coded('E_INVALID_ARG', 'sessionStatus: service is required');
   requireSessionScope('sessionStatus: service.scope 必须是', service.scope);
-  const records = [...service._records.values()];
-  const meta = readMetaFrom(records);
-  // 状态以登记文件为准（B-03：别的进程 close 过，这里不能仍显示 open）；缺失回落 meta
-  const registry = readSessionRegistry(service.memoHome, service.scope);
-  // 计数口径保持「非 tombstoned」（含被 supersede 的历史版本，即 checkpoint 次数）；
-  // brief 渲染面只有 1 条 active（writeCheckpoint 保证，arch S1 修复）
-  const checkpoints = records.filter(
-    (r) => r.subject === 'session' && r.predicate === 'checkpoint' && r.status !== 'tombstoned',
-  );
-  const facts = records.filter(
-    (r) => !(r.subject === 'session' && (r.predicate === 'meta' || r.predicate === 'checkpoint'))
-      && r.status !== 'tombstoned',
-  );
-  let lastCheckpointAt = null;
-  for (const c of checkpoints) {
-    if (!lastCheckpointAt || (c.createdAt ?? '') > lastCheckpointAt) lastCheckpointAt = c.createdAt ?? null;
+  const { scope, memoHome, _records } = service;
+  const sessionId = scope.slice(SESSION_PREFIX.length);
+  const current = readUnifiedTaskMeta(memoHome, sessionId)?.meta;
+  const meta = readMetaFrom(_records.values()) ?? (current ? { id: sessionId } : null);
+  // 只同步公共字段，避免把宿主会话列表写回记忆流或交接文档。
+  if (current) {
+    for (const key of ['title', 'parentScope', 'repo', 'cwd', 'startedAt', 'status', 'closedAt']) {
+      if (current[key] != null) meta[key] = current[key];
+    }
   }
-  return {
-    scope: service.scope,
-    sessionId: service.scope.slice(SESSION_PREFIX.length),
-    meta,
-    checkpoints: checkpoints.length,
-    facts: facts.length,
-    lastCheckpointAt,
-    status: registry?.status ?? (meta ? meta.status : 'unknown'),
-  };
+  let checkpoints = 0;
+  let facts = 0;
+  let lastCheckpointAt = null;
+  for (const r of _records.values()) {
+    if (r.status === 'tombstoned' || (r.subject === 'session' && r.predicate === 'meta')) continue;
+    if (r.subject === 'session' && r.predicate === 'checkpoint') {
+      checkpoints++;
+      if ((r.createdAt ?? '') > (lastCheckpointAt ?? '')) lastCheckpointAt = r.createdAt;
+    } else facts++;
+  }
+  return { scope, sessionId, meta, checkpoints, facts, lastCheckpointAt, status: meta?.status ?? 'unknown' };
 }
 
-/**
- * 兜底扫描：找出「仍 open 且 startedAt 早于 olderThanMs」的僵尸 session。
- * **只报告候选，不改不删**（自动关闭永远不做，边界只到「提示」）。
- * 实现上直接读 items/<scope>.jsonl 的最后 meta 版本，不现开服务（扫描可能覆盖几十个库）。
- * @param {{service?: object, memoHome: string, olderThanMs: number, clock?: object}} args
- * @returns {{scanned: number, candidates: Array<{scope, sessionId, title, startedAt, ageMs}>}}
- */
+/** 只报告超过年龄阈值的 open 会话，不自动关闭。 */
 export function sweepSessions({ service, memoHome, olderThanMs, clock = systemClock }) {
   const home = memoHome ?? service?.memoHome;
   if (!home) throw coded('E_INVALID_ARG', 'sweepSessions: memoHome is required');
@@ -309,10 +261,8 @@ export function sweepSessions({ service, memoHome, olderThanMs, clock = systemCl
     const scope = scopeFromItemsFileName(name);
     if (!scope || !isSessionScope(scope)) continue;
     scanned++;
-    // 登记文件优先（B-02/B-03 后的真相源）；缺失才回落记忆流里的 meta。回落时逐行找
-    // 最后一个 meta 版本（同 id 最后一行胜出，但 meta 可能被 supersede 出新 id；
-    // 取 createdAt 最大的那条——readMetaFrom 与 sessionStatus 同一实现）
-    const info = readSessionRegistry(home, scope)
+    // 两份元数据都不可用时，兼容仅在记忆流中登记的早期会话。
+    const info = readUnifiedTaskMeta(home, scope.slice(SESSION_PREFIX.length))?.meta
       ?? readMetaFrom(parseJsonl(readFileSync(path.join(itemsDir, itemsFileName(scope)), 'utf8')).records);
     if (!info || info.status !== 'open' || !info.startedAt) continue;
     const ageMs = nowMs - Date.parse(info.startedAt);
@@ -328,10 +278,6 @@ export function sweepSessions({ service, memoHome, olderThanMs, clock = systemCl
   return { scanned, candidates };
 }
 
-// ===== 任务库管理（I52）：listSessions / renameSession / removeSession =====
-// 用户要求「任务库按任务标题命名」「可以自由删减」：会话临时库在 UI 里就是任务库，
-// 这里提供跨 session 的数据层操作（不自动触发、不现开服务，直接读真相层文件）。
-
 /** items/<scope>.jsonl 里 status==='active' 的行数；文件缺失/坏行按 0 处理 */
 function countActiveRecords(itemsPath) {
   try {
@@ -340,26 +286,13 @@ function countActiveRecords(itemsPath) {
   return 0;
 }
 
-/**
- * 列出 $MEMO_HOME/sessions/*.json 里的全部任务库（含已关闭），按 updatedAt 降序。
- * 坏文件（非 JSON / 非对象）跳过不抛；records 只数 active 行。
- * @param {{memoHome: string}} args
- * @returns {{tasks: Array<{scope, id, title, status, startedAt, closedAt, records, updatedAt}>}}
- */
+/** 只读任务列表。保留旧版 records 的 active 行计数与 items 修改时间排序。 */
 export function listSessions({ memoHome }) {
   if (!memoHome) throw coded('E_INVALID_ARG', 'listSessions: memoHome is required');
-  const sessionsDir = path.join(memoHome, 'sessions');
   const tasks = [];
-  if (!existsSync(sessionsDir)) return { tasks };
-  for (const name of readdirSync(sessionsDir)) {
-    if (!name.endsWith('.json')) continue;
-    const id = name.slice(0, -'.json'.length);
+  for (const meta of listTaskMetas(memoHome)) {
+    const id = meta.id;
     const scope = SESSION_PREFIX + id;
-    let meta;
-    try {
-      meta = JSON.parse(readFileSync(path.join(sessionsDir, name), 'utf8'));
-    } catch { continue; }
-    if (!meta || typeof meta !== 'object') continue;
     const itemsPath = path.join(memoHome, 'items', itemsFileName(scope));
     // updatedAt：优先真相层文件 mtime（写入越晚越新），缺失回落 startedAt
     let updatedAt = typeof meta.startedAt === 'string' ? meta.startedAt : '';
@@ -367,27 +300,17 @@ export function listSessions({ memoHome }) {
       updatedAt = statSync(itemsPath).mtime.toISOString();
     } catch { /* items 缺失回落 */ }
     tasks.push({
-      scope,
-      id: typeof meta.id === 'string' && meta.id !== '' ? meta.id : id,
-      title: typeof meta.title === 'string' && meta.title !== '' ? meta.title : id,
-      status: typeof meta.status === 'string' ? meta.status : 'unknown',
-      startedAt: typeof meta.startedAt === 'string' ? meta.startedAt : null,
-      closedAt: typeof meta.closedAt === 'string' ? meta.closedAt : null,
-      records: countActiveRecords(itemsPath),
-      updatedAt,
+      scope, id, parentScope: meta.parentScope, repo: meta.repo, title: meta.title || id,
+      status: meta.status ?? 'unknown', startedAt: meta.startedAt, closedAt: meta.closedAt,
+      records: countActiveRecords(itemsPath), updatedAt,
     });
   }
   tasks.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
   return { tasks };
 }
 
-/**
- * 任务库改名（只改登记文件里的 title，保留其它字段）。
- * title 去首尾空白后须 1..80 字符且不含换行，否则抛 E_INVALID_ARG。
- * @param {{memoHome: string, scope: string, title: string}} args
- * @returns {{scope, title, previous}}
- */
-export function renameSession({ memoHome, scope, title }) {
+/** 改名后同步已有账本。title 去首尾空白后须 1..80 字符且不含换行。 */
+export function renameSession({ memoHome, scope, title, clock = systemClock }) {
   if (!memoHome) throw coded('E_INVALID_ARG', 'renameSession: memoHome is required');
   requireSessionScope('renameSession: scope 必须形如', scope);
   if (typeof title !== 'string') {
@@ -403,38 +326,46 @@ export function renameSession({ memoHome, scope, title }) {
     throw coded('E_NOT_FOUND', `renameSession: session ${scope} 不存在（sessions/<id>.json 缺失或损坏）`);
   }
   const previous = typeof cur.title === 'string' ? cur.title : '';
-  writeSessionRegistry(memoHome, scope, { ...cur, title: trimmed });
-  // meta.json 也存标题（任务页顶栏读它）；改名不能只改登记文件，否则界面还显示 id。
-  const sessionId = scope.slice(SESSION_PREFIX.length);
-  const metaFile = path.join(memoHome, 'sessions', sessionId, 'meta.json');
-  try {
-    const meta = JSON.parse(readFileSync(metaFile, 'utf8'));
-    if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
-      meta.title = trimmed;
-      writeFileSync(metaFile, `${JSON.stringify(meta, null, 2)}\n`, { mode: MEMO_FILE_MODE });
-    }
-  } catch { /* 没有 meta 或坏 meta：改名仍以登记文件为准 */ }
+  const taskId = scope.slice(SESSION_PREFIX.length);
+  const history = readUnifiedTaskMeta(memoHome, taskId).meta.titleHistory ?? [];
+  const patch = { title: trimmed, titleHistory: [...history, { title: trimmed, at: clock.now() }] };
+  if (existsSync(path.join(memoHome, 'sessions', taskId, 'meta.json'))) {
+    syncTaskMeta({ memoHome, taskId, patch });
+  } else writeSessionRegistry(memoHome, scope, { ...cur, ...patch });
   return { scope, title: trimmed, previous };
 }
 
-/**
- * 删除任务库：把 items/<scope>.jsonl 与 sessions/<id>.json 移到
- * $MEMO_HOME/trash/<yyyymmdd-HHMMSS>/ 下（可人工恢复），并向 events.jsonl
- * 追加 {ts, op:'session_remove', scope, detail:{movedTo}} 审计行。
- * 两个文件都不存在时抛 E_NOT_FOUND。
- * @param {{memoHome: string, scope: string, clock?: object}} args
- * @returns {{scope, movedTo, files: string[]}} files 为移动的文件名列表
- */
-export function removeSession({ memoHome, scope, clock = systemClock }) {
+/** 删除预览和实际移动共用同一组存在性与文件类型检查。 */
+export function listTaskRemovalPaths(memoHome, scope) {
   if (!memoHome) throw coded('E_INVALID_ARG', 'removeSession: memoHome is required');
   requireSessionScope('removeSession: scope 必须形如', scope);
   const sessionId = scope.slice(SESSION_PREFIX.length);
   const itemsPath = path.join(memoHome, 'items', itemsFileName(scope));
   const regPath = sessionRegistryPath(memoHome, sessionId);
-  const sources = [itemsPath, regPath].filter((p) => existsSync(p));
+  // 不能把 sessions 本身或其父目录作为待移动账本。
+  if (!SCOPE_PATTERN.test(scope)) throw coded('E_INVALID_ARG', 'removeSession: 非法任务库 scope');
+  const ledgerDir = path.join(memoHome, 'sessions', sessionId);
+  const sources = [itemsPath, regPath].filter((p) => statSync(p, { throwIfNoEntry: false })?.isFile());
+  if (statSync(ledgerDir, { throwIfNoEntry: false })?.isDirectory()) sources.push(ledgerDir);
   if (sources.length === 0) {
     throw coded('E_NOT_FOUND', `removeSession: session ${scope} 不存在（items 与 sessions 文件均缺失）`);
   }
+  return sources;
+}
+
+export function removeSession({ memoHome, scope, clock = systemClock }) {
+  if (!memoHome) throw coded('E_INVALID_ARG', 'removeSession: memoHome is required');
+  requireSessionScope('removeSession: scope 必须是', scope);
+  return withLockSync(memoHome, () => {
+    if (readUnifiedTaskMeta(memoHome, scope.slice(SESSION_PREFIX.length))?.meta.status === 'closing') {
+      throw coded('E_SESSION_CLOSING', '任务正在关闭，不能删除');
+    }
+    return moveToTrash(memoHome, scope, clock);
+  });
+}
+
+function moveToTrash(memoHome, scope, clock) {
+  const sources = listTaskRemovalPaths(memoHome, scope);
   const movedTo = path.join(memoHome, 'trash', formatSessionStamp(clock.nowMs ? clock.nowMs() : Date.now()));
   mkdirSync(movedTo, { recursive: true });
   const files = [];

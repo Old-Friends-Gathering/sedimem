@@ -1,11 +1,11 @@
 # 06 · 使用与运维（memo）
 
 > doc-kind: manual
-> doc-version: 1.4
-> verified-at: 2026-11-16
-> verified-against: versions/CURRENT（v1.4 / 1.4.0）
+> doc-version: 1.5
+> verified-at: 2026-12-21
+> verified-against: versions/CURRENT（v1.5 / 1.5.0）
 
-> 当前版本 = **v1.4.0**（由仓库根的 `versions/CURRENT` 指向 `v1.4`）。下文所有命令都从仓库根
+> 当前版本 = **v1.5.0**（由仓库根的 `versions/CURRENT` 指向 `v1.5`）。下文所有命令都从仓库根
 > 用 `cd versions/$(cat versions/CURRENT)` 进入当前版本目录后执行，**不写死任何 v0.x 路径**。
 > 安装位置与本次落地的真实路径见 §1；日常用法见 §2；每天/每周做什么见 §3；换机器怎么装见 §4；出问题查 §5。
 
@@ -568,9 +568,9 @@ memo session close --scope session:20261113-1200-abcd
 # session 20261113-1200-abcd 已关闭：晋升 2 条到主库，tombstone 3 条；交接文档 ~/.memo/handoffs/20261113-1200-abcd.md
 ```
 
-MCP 侧一一对应 `src/mcp/session-tools.js` 实际注册的七个工具（`tools/list` 里 `memory_session_*` 共 7 个）：
-`memory_session_start / checkpoint / status / close / sweep / brief / segments`（同一份
-`src/session/*` 实现，语义与 CLI 完全一致；`brief` / `segments` 是 v1.2 账本加入后的读侧入口）。
+MCP 侧一一对应 `src/mcp/session-tools.js` 实际注册的八个工具（`tools/list` 里 `memory_session_*` 共 8 个）：
+`memory_session_start / checkpoint / status / close / sweep / list / brief / segments`（同一份
+`src/session/*` 实现，语义与 CLI 完全一致；`brief` / `segments` 是 v1.2 账本加入后的读侧入口，`list` 是 v1.5 新增的活跃任务库清单入口）。
 
 ### 17.3 8 段 checkpoint
 
@@ -718,7 +718,7 @@ memo derive --json                  # 机读
 ### 20.1 开启写模式
 
 ```bash
-MEMO_HOME=$HOME/.memo node versions/v1.4/src/cli/memo.js serve --port 7788 --write
+MEMO_HOME=$HOME/.memo node versions/v1.5/src/cli/memo.js serve --port 7788 --write
 # 或：MEMO_WRITE=1 ... memo serve --port 7788
 ```
 
@@ -735,14 +735,14 @@ MEMO_HOME=$HOME/.memo node versions/v1.4/src/cli/memo.js serve --port 7788 --wri
 
 ```bash
 # 预览（默认 dry-run，不写盘）
-node versions/v1.4/src/cli/memo.js import agents ~/.codex/AGENTS.md
-node versions/v1.4/src/cli/memo.js import basic-memory ~/notes
-node versions/v1.4/src/cli/memo.js import obsidian ~/vault/some-folder
-node versions/v1.4/src/cli/memo.js import mem0 ~/mem0-export.json
-node versions/v1.4/src/cli/memo.js import cline ~/myproject/memory-bank
+node versions/v1.5/src/cli/memo.js import agents ~/.codex/AGENTS.md
+node versions/v1.5/src/cli/memo.js import basic-memory ~/notes
+node versions/v1.5/src/cli/memo.js import obsidian ~/vault/some-folder
+node versions/v1.5/src/cli/memo.js import mem0 ~/mem0-export.json
+node versions/v1.5/src/cli/memo.js import cline ~/myproject/memory-bank
 
 # 真写
-node versions/v1.4/src/cli/memo.js import agents ~/.codex/AGENTS.md --apply
+node versions/v1.5/src/cli/memo.js import agents ~/.codex/AGENTS.md --apply
 ```
 
 导入页（`#/import`）做的是同一件事，只是走 HTTP：先预览再写入。
@@ -885,23 +885,31 @@ stat 级字节→token 折算系数，精确计数需解压全量转录违背零
 收官捕获，另加 `now + 1 小时` 的未来上界，见挂车捕获第 2 条）。
 v1.4.1 起不再用 `minIntervalMs` 的「任意增长兜底」——只有到 30k 才落段，避免大量小段。
 
-**关闭**：`memo session auto-capture off` 写 `$MEMO_HOME/autocapture.off` 哨兵（实现常量 `OFF_FILE`），挂车与周期扫描都会跳过；`on` 删除哨兵，`status` 查看。要全局永久关，仍改 `session.ledger.autoCapture.enabled=false`。`autocapture.json` 是可删的运行状态文件（删了只影响下一次
-守卫判断，重新积累）。
+**关闭**：`memo session auto-capture off` 写 `$MEMO_HOME/autocapture.off` 哨兵（实现常量 `OFF_FILE`），挂车与周期扫描都会跳过；`on` 删除哨兵，`status` 查看。要全局永久关，仍改 `session.ledger.autoCapture.enabled=false`。`autocapture.json` 同时保存增长基线与一次性归属记录。
+
+### 22.2 会话连续性与自动捕获闭环（v1.5.0）
+
+v1.5.0 在上述账本能力之上打通四条日常闭环：
+
+1. **双源元数据统一**：`sessions/<id>.json` 与 `sessions/<id>/meta.json` 统一读写同步，纯 MCP 建库不再缺少账本元数据，关闭期（`closing`）锁内禁止 `remove` / `archive` 并发破坏。
+2. **跨会话一键接力**：新增 MCP 工具 `memory_session_list`；主库 `memory_brief` 在存在 open 任务库时自动渲染 `## 活跃任务库`；`memory_session_brief` 统一融合最新 8 段 `checkpoint`、有效 `decision`/`gotcha` 与账本 `segments`。
+3. **无歧义自动接轨与高质量节奏**：`memory_session_start` 后即刻绑定捕获；主库调用仅在同项目唯一 open 任务且精确会话 ID 无冲突时自动挂载；watcher 按任务 `repo` 跨四宿主发现新活跃会话，并在锁内按规范路径 + `dev:ino` 物理身份防跨任务抢占；`agy` 增长量仅计正文步（`step_type IN (14, 15)`），消除工具输出导致的 1–2 轮微段。
+4. **LLM 段→任务记忆物化与收官兜底**：非隔离且通过可疑复检的 `mode==='llm'` 段，其 `decisions`/`gotchas` 自动幂等物化到 `session:<id>`（强制 `trust:'T2'`）；`memory_session_close` 在晋升前先执行收官捕获并透传 `params._meta`，外部超时不影响本地安全段补写，无手工 checkpoint 时交接自动回落账本 `nextSteps` 且严格保留原 `trust`/`taint`。
 
 
 ## 23、P0b：工具面 / 读取预算 / 隔离区 / 审计（v1.4）
 
 ### 23.1 MCP 工具面（`--surface`）
 
-默认 **all（17 个工具）**：v1.4 之前所有客户端都不带参数，改默认会让老客户端升级后静默少工具，
+默认 **all（18 个工具，v1.5 新增 `memory_session_list`）**：v1.4 之前所有客户端都不带参数，改默认会让老客户端升级后静默少工具，
 所以 `core` 只能是**显式选项**，不是新默认。
 
 | 场景 | 启动参数 | 工具数 | 说明 |
 |---|---|---|---|
-| 现有 DSH / Codex / Claude 客户端（不带参数） | `memo mcp`（或 `memo-mcp`） | 17 | 兼容默认，升级不漏工具 |
+| 现有 DSH / Codex / Claude 客户端（不带参数） | `memo mcp`（或 `memo-mcp`） | 18 | 兼容默认，升级不漏工具 |
 | 上下文很贵、只要最小闭环 | `memo mcp --surface core` | 3 | `memory_search` / `memory_write` / `memory_brief` |
-| core + 任务库 | `memo mcp --surface core --session-tools` | 10 | 再加 7 个 `memory_session_*` |
-| 显式声明全量 | `memo mcp --surface all` | 17 | 等同默认 |
+| core + 任务库 | `memo mcp --surface core --session-tools` | 11 | 再加 8 个 `memory_session_*` |
+| 显式声明全量 | `memo mcp --surface all` | 18 | 等同默认 |
 
 `tools/list` 与 `tools/call` 用同一张表：core 下列不出来的工具也调不到（不是「藏起来但还能调」）。
 非法值（如 `--surface tiny`）直接启动失败，不会静默降级成 all。CLI 两种入口等价：
@@ -974,9 +982,9 @@ memo audit anchor --git      # 额外 git add/commit 两个本地文件（永不
 
 ## 24、多 CLI 接入（v1.4.4）
 
-任何支持 stdio MCP 的 agent CLI 都能接上 memo——工具面（10 个 `memory_*` + 7 个 `memory_session_*`，
-`tools/list` 实返 17）完全一致。
-机读事实源是 [`versions/v1.4/configs/clients.json`](../versions/v1.4/configs/clients.json)（本表与其一致；
+任何支持 stdio MCP 的 agent CLI 都能接上 memo——工具面（10 个 `memory_*` + 8 个 `memory_session_*`，
+`tools/list` 实返 18）完全一致。
+机读事实源是 [`versions/v1.5/configs/clients.json`](../versions/v1.5/configs/clients.json)（本表与其一致；
 `verified` 只标本机实测过的条目；`verifiedLevel` 是核实等级闭集：`registered`=本机已注册并连通 /
 `manual`=手工命令在本机实测过 / `help-only`=只核对过命令行帮助 / `docs`=按公开文档整理，未实测）。
 会话捕获口径：**四家均已本机实测**（Antigravity 的实测范围是 agy 1.5.25 的 print 模式，见下表 agy 行与 §24.2）。
@@ -996,7 +1004,7 @@ memo audit anchor --git      # 额外 git add/commit 两个本地文件（永不
 一键自检（协议自检必做，逐客户端体检是信息性的；全程只读、幂等）：
 
 ```bash
-bash versions/v1.4/configs/verify-mcp-clients.sh            # 体检；只认 --strict 与 --help，未知参数退出 2
+bash versions/v1.5/configs/verify-mcp-clients.sh            # 体检；只认 --strict 与 --help，未知参数退出 2
 # --strict 语义：只要有「已安装但未确认配置」的客户端就非零退出——三种形态都算：
 # 列表命令里看不到本 server（未配置）、列表命令本身出错（无法确认）、已安装但没有 listCommand 可自动确认。
 ```
@@ -1006,13 +1014,13 @@ bash versions/v1.4/configs/verify-mcp-clients.sh            # 体检；只认 --
 
 ```bash
 # Claude Code
-bash versions/v1.4/configs/claude-mcp.sh                    # 或 --local / --remove；脚本带桩实跑通过（三种模式）
+bash versions/v1.5/configs/claude-mcp.sh                    # 或 --local / --remove；脚本带桩实跑通过（三种模式）
 #   等价手打：claude mcp add --scope user memo --env MEMO_HOME="$HOME/.memo" --env MEMO_NODE="$(command -v node)" \
 #     -- /bin/sh /ABS/PATH/sedimem/scripts/sedimem-run.sh mcp
 #   需要本机开启 LLM 时追加（仓库默认 provider=none，默认不出站；不要改仓库 policy.json）：
 #   -e MEMO_LLM_PROVIDER=openai-compatible -e MEMO_LLM_BASE_URL=… -e MEMO_LLM_MODEL=…
 
-bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy mcp add --env MEMO_HOME=… --env MEMO_NODE=… memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp）
+bash versions/v1.5/configs/agy-mcp.sh                       # Antigravity（agy mcp add --env MEMO_HOME=… --env MEMO_NODE=… memo -- /bin/sh <repo>/scripts/sedimem-run.sh mcp）
 # Codex：把 configs/codex-config.toml 的 [mcp_servers.memo] 段合入 ~/.codex/config.toml（command=/bin/sh，args=[<repo>/scripts/sedimem-run.sh, mcp]）
 # DSH：  把 configs/dsh-cordis.patch.yml 的 insert 条目合入 cordis.patch.yml 后完全重启 DSH
 # Gemini / Qwen / OpenCode / Cursor：合并对应 *.snippet.json（合并前删掉 _comment 键）
@@ -1027,7 +1035,7 @@ bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy 
 （`E_AGY_FORMAT_UNSUPPORTED`）而不是静默。未覆盖的范围（交互式 TUI 长会话等）见 §24.2。
 捕获只读这些位置的转录，段只存路径与锚点，不复制正文。`capture:false` 的端只接 MCP 工具面
 （写事实 / 检索 / 简报照常可用），会话过程不自动入账——这是如实标注，不是缺陷。
-官方三步验证（写 → 新进程召回 → 作答）仍跑 `bash versions/v1.4/configs/verify-three-clients.sh`。
+官方三步验证（写 → 新进程召回 → 作答）仍跑 `bash versions/v1.5/configs/verify-three-clients.sh`。
 
 ### 24.1 Claude Code 捕获的行为（v1.4.4 B8）
 
@@ -1047,7 +1055,7 @@ bash versions/v1.4/configs/agy-mcp.sh                       # Antigravity（agy 
   没有则退回首条带 uuid 的记录，再没有取首行 sha256——宿主日后在文件头前插入非消息记录不应让整份账本
   被判改写而全量重捕）、`fromUuid`、`toUuid`（该段首、末 turn 的 uuid）。
   转录被改写后旧段判为失效：不计入覆盖区间、不拦重叠，新内容从 turn 1 重新计数——**账本里可能出现
-  内容重复的段**（段契约细节见 `versions/v1.4/docs/SEGMENT-SPEC.md` §2）。
+  内容重复的段**（段契约细节见 `versions/v1.5/docs/SEGMENT-SPEC.md` §2）。
   B10 起，失效旧段在**下次捕获时打墓碑**（`segment-tombstone`，reason `transcript-rewritten`）：
   简报 / 段列表 / `index.json` 不再把被撤回的内容当现行事实，原行保留为历史；打墓碑前按 id 直接展开
   失效段报 `E_TRANSCRIPT_REWRITTEN`，绝不静默返回错位内容。

@@ -1,5 +1,5 @@
 > doc-kind: manual
-> doc-version: 1.4
+> doc-version: 1.5
 
 <div align="center">
 
@@ -204,13 +204,13 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE="$(comman
 
 更多客户端（Antigravity / Gemini CLI / Qwen Code / OpenCode / Cursor / 任意 stdio MCP）的注册方式与实测状态，
 见 [docs/06 §24「多 CLI 接入」](docs/06-usage.md)；机读事实源是
-`versions/v1.4/configs/clients.json`（`verified` 只标本机实测过；`verifiedLevel` 标注核实等级：
+`versions/v1.5/configs/clients.json`（`verified` 只标本机实测过；`verifiedLevel` 标注核实等级：
 registered / manual / help-only / docs）。
 
-自检：`bash versions/v1.4/configs/verify-mcp-clients.sh`（多端体检）与
-`bash versions/v1.4/configs/verify-three-clients.sh`（官方三步验证，期望 `PASS`）。
+自检：`bash versions/v1.5/configs/verify-mcp-clients.sh`（多端体检）与
+`bash versions/v1.5/configs/verify-three-clients.sh`（官方三步验证，期望 `PASS`）。
 
-工具面：10 个 `memory_*` + 7 个 `memory_session_*`（tools/list 实返 17），多端完全一致。
+工具面：10 个 `memory_*` + 8 个 `memory_session_*`（tools/list 实返 18），多端完全一致。
 
 </details>
 
@@ -233,7 +233,7 @@ registered / manual / help-only / docs）。
 | `memory_supersede` / `memory_forget` | 取代 / 删除 |
 | `memory_dedupe_scan` / `memory_curate` | 去重扫描 / 裁决 |
 | `memory_scope` | 查看或切换分库 |
-| `memory_session_*`（7 个） | 临时库 start / checkpoint / status / close / sweep / brief / segments |
+| `memory_session_*`（8 个） | 临时库 start / checkpoint / status / close / sweep / list / brief / segments |
 
 </details>
 
@@ -284,7 +284,7 @@ registered / manual / help-only / docs）。
 | `memo session expand --scope session:<id> --segment <segId> [--to-file]` | — |
 | `memo session archive --scope session:<id> [--yes]` | — |
 | `memo migrate dsh-memory [--db path]` | — |
-| `memo mcp [--surface core|all] [--session-tools]` | MCP server：默认 all（17 工具），`--surface core` 只留 search/write/brief（3 个） |
+| `memo mcp [--surface core|all] [--session-tools]` | MCP server：默认 all（18 工具），`--surface core` 只留 search/write/brief（3 个） |
 | `memo inject [--max-chars N] [--allow-untrusted] [--no-audit] [--json]` | 构建一次注入并写 `kind:"inject"` 审计（默认扣留 T2 原文） |
 | `memo audit verify|anchor [--git] [--json]` | events.jsonl 哈希链本地校验 / 写链头锚（不抗同 UID 重算；不 push） |
 | `memo quarantine list|accept|reject [--ids a,b] [--by 人] [--json]` | 隔离区只存引用；accept 仅人工提升 |
@@ -296,7 +296,7 @@ registered / manual / help-only / docs）。
 
 ![五层门禁：质量 → 安全 → 覆盖率 → docs-drift → pages-verify](docs/shots/diagrams/gates.png)
 
-本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 1070 tests 与 eval I1–I56。
+本地脚本 = CI 脚本：质量 15 项 + 安全 9 项 + 覆盖率（lines ≥ 85 / branches ≥ 70 / functions ≥ 90）+ docs-drift + pages-verify，另含 1201 tests 与 eval I1–I56。
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -318,6 +318,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 
 | 版本 | 主题 | 状态 |
 |---|---|---|
+| **v1.5.0** | 会话连续性与自动捕获闭环重构：统一任务元数据与关闭期保护、新增 `memory_session_list` / 主库 brief 活跃任务与融合简报、无歧义自动接轨与物理文件排他、`agy` 正文步计量、LLM 捕获段 T2 安全物化与收官交接兜底（#316） | ✅ 已发布 |
 | **v1.4.0** | P0b 启动：英文 README/项目站（英文示意图 + `?lang=en` UI）、两版 README 加项目站链接 | ✅ 已发布 |
 | **v1.4.1** | 自动捕获周期扫描：open 任务每 60s 检查，30k 上下文自动落段（不依赖 memory 工具调用） | ✅ 已发布 |
 | **v1.4.2** | 任务库多会话关联：自动登记全部开发会话，watcher 逐会话捕获，不再手动 bind | ✅ 已发布 |
@@ -340,7 +341,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | v1.0.0 | 14 模块重构 + LLM 总结层 + 九页重做 | ✅ 已交付 |
 | 更早（v0.1–v0.6） | 核心层、语义道、pages-verify 等 | 🔒 冻结 |
 
-`X.Y` 换目录、`X.Y.Z` 同目录补丁；指针在 `versions/CURRENT`（当前 v1.4）。
+`X.Y` 换目录、`X.Y.Z` 同目录补丁；指针在 `versions/CURRENT`（当前 v1.5）。
 
 ## FAQ
 

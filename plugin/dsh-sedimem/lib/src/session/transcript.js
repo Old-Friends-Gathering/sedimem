@@ -1,20 +1,36 @@
-// session/transcript.js — 会话转录读取与压缩（W4 / B0）
-// 读取 DSH（session.v4.jsonl.zstd，多帧 zstd）与 Codex（rollout-*.jsonl）两类会话记录，
-// 抽成统一的 {role, text, ts} turns；compactTranscript 超限时保留头尾、省略中间。
-// 零依赖（只用 node 内置）；坏行/坏帧跳过并计数，不抛栈。
-//
-// B0 修复的三处真实数据不匹配（2026-11 实测）：
-//   1. DSH 目录 slug 两侧各有一个 `--`（`--Users-yeager-work-yeager-ldywoker--`）；
-//   2. 一个文件内含多帧 zstd（当前会话实测 17k+ 帧），必须按 magic 切帧逐帧解；
-//   3. 事件 schema 是 `{type:"user/message", time, data:{content:[{type:"text",text}]}}`
-//      （assistant 文本在 `data.message.content`），不是旧的 `user_message` 形状。
+// 读取 DSH 多帧 zstd 与 Codex rollout JSONL，输出统一的文本 turn。坏帧、坏行单独计数。
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { realpathSync, closeSync, openSync, readSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
 
 import { coded } from '../core/errors.js';
 import { parseJsonl } from '../core/jsonl.js';
+
+export function normPath(p) {
+  try { return realpathSync.native(p); } catch { return path.resolve(p); }
+}
+
+// slug 只用于定位候选，不足以证明项目归属。精确 id 查询不依赖 cwd。
+export function matchesTranscript(file, kind, cwd) {
+  try {
+    const raw = readFileSync(file);
+    const { records } = parseJsonl(kind === 'dsh' ? decompressZstdFrames(raw).text : raw.toString('utf8'));
+    const target = normPath(cwd);
+    if (kind === 'codex') {
+      const meta = records.find(r => r?.type === 'session_meta')?.payload;
+      if (!meta?.cwd || normPath(meta.cwd) !== target) return false;
+      if ((meta.session_id ?? meta.id ?? codexIdFromPath(file)) !== codexIdFromPath(file)) return false;
+    } else {
+      const dirs = records.flatMap(r => [r?.cwd, r?.data?.cwd, r?.payload?.cwd]).filter(Boolean);
+      if (!dirs.length || dirs.some(dir => !path.isAbsolute(dir) || normPath(dir) !== target)) return false;
+    }
+    return records.some(rec => {
+      const turn = recordToTurn(rec);
+      return turn?.role === 'user' && turn.text.trim();
+    });
+  } catch { return false; }
+}
 
 /** 跳过的事件类型：这些不是对话 turn（工具调用/审批/沙箱/状态机事件） */
 const SKIP_TYPES = new Set(['turn/start', 'turn/end', 'session']);
@@ -28,13 +44,7 @@ function isSkippedType(type) {
   return SKIP_PREFIXES.some((p) => type.startsWith(p));
 }
 
-/**
- * cwd → DSH 会话目录名：非 [A-Za-z0-9._-] 折成 '-'，去掉首尾多余的 '-',
- * 再在两侧各加一个 '--'（与 DSH 实际目录命名一致）。
- * 例：绝对路径 `<root>/work/my-project` 折成 `--<root>-work-my-project--`（首尾各加一个 --）
- * @param {string} cwd
- * @returns {string}
- */
+// DSH slug 折叠连续特殊字符，去两端短横线后再各加两个短横线。
 export function cwdToSessionSlug(cwd) {
   if (typeof cwd !== 'string' || cwd === '') {
     throw coded('E_INVALID_ARG', 'cwdToSessionSlug: cwd 必须是非空字符串');
@@ -62,10 +72,7 @@ function normalizeTs(rec) {
   return undefined;
 }
 
-/**
- * 从 content（字符串或块数组）里抽文本：只取 `type:'text'` 的块，join('\n')。
- * 不是 DSH 的 text 块（reasoning / tool-call / image …）一律忽略。
- */
+// 仅保留文本块，忽略工具载荷。
 function textFromContent(content) {
   if (typeof content === 'string') return content === '' ? null : content;
   if (!Array.isArray(content)) return null;
@@ -77,10 +84,7 @@ function textFromContent(content) {
   return parts.length > 0 ? parts.join('\n') : null;
 }
 
-/**
- * 从一条记录里尽力抽 {role, text, ts}；抽不出有效文本返回 null。
- * 新 DSH schema 优先，旧形状（user_message / payload.role）最后兜底。
- */
+// 优先支持 DSH v4，兼容旧消息与 Codex 的 payload 结构。
 function recordToTurn(rec) {
   if (!rec || typeof rec !== 'object') return null;
   const type = typeof rec.type === 'string' ? rec.type : '';
@@ -136,10 +140,7 @@ function recordToTurn(rec) {
   return null;
 }
 
-/**
- * 逐行解析 JSONL 文本，坏行跳过并计数（唯一实现在 core/jsonl.js；expand.js /
- * transcript-claude.js 经这里再导出取用，行为与原实现逐行相同）。
- */
+// 与 expand 和 Claude 读取器共用坏行计数逻辑。
 export { parseJsonl };
 
 /** zstd 帧 magic：0x28 0xB5 0x2F 0xFD */
@@ -156,14 +157,7 @@ function findFrameStarts(buf) {
   return starts;
 }
 
-/**
- * 多帧 zstd → 完整 UTF-8 文本：按 magic 切帧、逐帧解压、数组 push 后 join。
- * 压缩载荷里偶然出现 magic 时先按下一个 magic 切会解压失败；此时把结束点扩到
- * 更后面的 magic 重试，避免把一帧误切成两帧而丢数据。
- * 唯一实现（readDshTranscript 与 session/expand.js 的重读路径共用）。
- * @param {Buffer} buf
- * @returns {{text: string, frames: number, badFrames: number, bytes: number}}
- */
+// 按 magic 切多帧 zstd。载荷内可能偶然出现 magic，解压失败时延长到下一边界重试。
 export function decompressZstdFrames(buf) {
   let starts = findFrameStarts(buf);
   if (starts.length === 0) starts = [0]; // 没有 magic（旧格式/异常）：整块当一帧试一次
@@ -194,10 +188,7 @@ export function decompressZstdFrames(buf) {
   return { text: chunks.join(''), frames, badFrames, bytes };
 }
 
-/**
- * 在 sessionsRoot 下线性扫目录做宽松兜底：目录名归一化后以 cwd 归一化名结尾（或包含）即候选。
- * @returns {string|null} 命中的目录名
- */
+// 精确 slug 缺失时按规范化目录名后缀或子串匹配，仅用于读取。
 function findLooseSessionDir(sessionsRoot, cwd) {
   let entries;
   try {
@@ -233,16 +224,7 @@ function findTranscriptById(sessionsRoot, sessionId, fileName) {
   return null;
 }
 
-/**
- * 读 DSH 会话转录：<sessionsRoot>/<cwd-slug>/<sessionId>/session.v4.jsonl.zstd。
- * 先按 cwdToSessionSlug 精确找；找不到再在 sessionsRoot 里线性扫目录做宽松兜底。
- * 多帧 zstd：按 magic 切帧、逐帧解压、拼接；坏帧跳过并计数。
- * @param {{sessionsRoot: string, cwd: string, sessionId: string}} args
- * @returns {{turns: Array<{role: string, text: string, ts?: string}>,
- *            frames: number, badFrames: number, bytes: number, events: number}}
- *   frames=帧候选数，badFrames=解压失败的帧数，bytes=解压后 UTF-8 字节数，
- *   events=解析出的 JSONL 事件条数。
- */
+// 按 slug 或精确 sessionId 定位 DSH session.v4.jsonl.zstd。指定 id 时允许跨 slug 查找。
 export function readDshTranscript({ sessionsRoot, cwd, sessionId }) {
   if (typeof zlib.zstdDecompressSync !== 'function') {
     throw coded('E_TRANSCRIPT_UNAVAILABLE',
@@ -297,12 +279,7 @@ export function readDshTranscript({ sessionsRoot, cwd, sessionId }) {
   return { turns, frames, badFrames, bytes, events: records.length, sessionId: resolvedId, file };
 }
 
-/**
- * 读 Codex 会话并转成统一 turns。
- * 优先 file；否则按 sessionId 在 sessionsRoot 下找 rollout-*<id>*.jsonl。
- * @param {{sessionsRoot: string, file?: string, sessionId?: string}} args
- * @returns {{turns: Array<{role: string, text: string, ts?: string}>, events: number, file: string, sessionId: string}}
- */
+// Codex 优先读取指定文件，否则按 sessionId 精确定位 rollout。
 export function readCodexSession({ sessionsRoot, file, sessionId } = {}) {
   if (!sessionsRoot) throw coded('E_INVALID_ARG', 'readCodexSession: sessionsRoot 必填');
   let target = file;
@@ -323,32 +300,38 @@ export function readCodexSession({ sessionsRoot, file, sessionId } = {}) {
   };
 }
 
-/** 在 sessionsRoot 下按 sessionId 精确找 rollout 文件（文件名自带 id）。 */
-export function findCodexRolloutById(sessionsRoot, sessionId) {
-  if (!sessionId) return null;
-  const needle = String(sessionId);
-  const years = safeDirs(sessionsRoot).filter((n) => /^\d{4}$/.test(n)).sort().reverse();
-  for (const y of years) {
-    for (const m of safeDirs(path.join(sessionsRoot, y)).sort().reverse()) {
-      for (const d of safeDirs(path.join(sessionsRoot, y, m)).sort().reverse()) {
-        for (const n of safeDirFiles(path.join(sessionsRoot, y, m, d))) {
-          if (n.startsWith('rollout-') && n.endsWith('.jsonl') && n.includes(needle)) {
-            return path.join(sessionsRoot, y, m, d, n);
-          }
+/** 从 rollout 文件名取 Codex session id（rollout-...-<uuid>.jsonl）。 */
+export function codexIdFromPath(file) {
+  const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]{36})?\.jsonl$/i.exec(String(file));
+  return m ? m[1] : path.basename(String(file)).replace(/^rollout-/, '').replace(/\.jsonl$/, '');
+}
+
+// 日期目录代表启动日，恢复旧会话时不能按目录日期过滤。
+export function* codexRollouts(root) {
+  for (const y of safeDirs(root).filter(n => /^\d{4}$/.test(n)).sort().reverse()) {
+    for (const m of safeDirs(path.join(root, y)).sort().reverse()) {
+      for (const d of safeDirs(path.join(root, y, m)).sort().reverse()) {
+        const dir = path.join(root, y, m, d);
+        for (const n of safeDirFiles(dir)) {
+          if (/^rollout-.+\.jsonl$/.test(n)) yield path.join(dir, n);
         }
       }
     }
   }
+}
+
+export function findCodexRolloutById(sessionsRoot, sessionId) {
+  if (!sessionId) return null;
+  for (const file of codexRollouts(sessionsRoot)) {
+    if (codexIdFromPath(file) === sessionId) return file;
+  }
   return null;
 }
 
-/**
- * 找某个 cwd 最近活跃的 Codex rollout（自动捕获用：Codex 没有 DSH_SESSION_ID）。
- * 只扫最近 lookbackDays 天；按 mtime 降序，读首条 session_meta 的 cwd 匹配。
- */
-export function findLatestCodexRollout({ sessionsRoot, cwd, lookbackDays = 2, now = Date.now() } = {}) {
+// 只扫最近 lookbackDays 个日期目录。自动发现还需验证元数据和真实用户轮次。
+export function findLatestCodexRollout({ sessionsRoot, cwd, requireUser = false, lookbackDays = 2, now = Date.now() } = {}) {
   if (!sessionsRoot || !cwd) throw coded('E_INVALID_ARG', 'findLatestCodexRollout: sessionsRoot/cwd 必填');
-  const want = path.resolve(cwd);
+  const want = normPath(cwd);
   const seen = [];
   for (let i = 0; i < Math.max(1, lookbackDays); i += 1) {
     const t = new Date(now - i * 86_400_000);
@@ -361,7 +344,8 @@ export function findLatestCodexRollout({ sessionsRoot, cwd, lookbackDays = 2, no
     .sort((a, b) => b.mtime - a.mtime);
   for (const { f } of scored) {
     const meta = readFirstCodexMeta(f);
-    if (meta && meta.cwd && path.resolve(meta.cwd) === want) return f;
+    if (typeof meta?.cwd === 'string' && meta.cwd && normPath(meta.cwd) === want
+        && (!requireUser || matchesTranscript(f, 'codex', cwd))) return f;
   }
   return null;
 }
@@ -374,21 +358,26 @@ export function safeDirs(p) {
 export function safeDirFiles(p) {
   try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isFile()).map((d) => d.name); } catch { return []; }
 }
-function readFirstCodexMeta(file) {
+export function readFirstCodexMeta(file) {
+  let fd;
   try {
-    const text = readFileSync(file, 'utf8');
-    const first = text.split('\n', 1)[0];
+    fd = openSync(file, 'r');
+    const buf = Buffer.alloc(64 * 1024);
+    const chunks = [];
+    for (;;) {
+      const n = readSync(fd, buf);
+      const end = buf.subarray(0, n).indexOf(10);
+      chunks.push(Buffer.from(buf.subarray(0, end < 0 ? n : end)));
+      if (end >= 0 || !n) break;
+    }
+    const first = Buffer.concat(chunks).toString('utf8');
     const rec = JSON.parse(first);
     return rec?.payload && typeof rec.payload === 'object' ? rec.payload : null;
   } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
 
-/**
- * 从记录集合抽统一 turns：{role, text, ts}；抽不出文本的记录跳过。
- * 有 seq 的按 seq 升序（稳定排序）；没有 seq 的保持原相对顺序。
- * @param {object[]} records
- * @returns {{turns: Array<{role: string, text: string, ts?: string}>}}
- */
+// 保持转录顺序，只为成功解析的文本消息生成 turn。
 export function toTurns(records) {
   const entries = [];
   for (const rec of Array.isArray(records) ? records : []) {
@@ -406,12 +395,7 @@ export function toTurns(records) {
   return { turns: entries.map((e) => e.turn) };
 }
 
-/**
- * 压缩 turns 成一段文本：超 maxChars 时保留头 N 行 + 中间省略说明 + 尾 M 行。
- * @param {Array<{role: string, text: string, ts?: string}>} turns
- * @param {{maxChars?: number}} [opts] maxChars 缺省 12000
- * @returns {string}
- */
+// 超出预算时保留转录首尾，并标明省略的中间部分。
 export function compactTranscript(turns, { maxChars = 12000 } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   const render = (t) => `[${t.role}${t.ts ? ` ${t.ts}` : ''}] ${String(t.text).replace(/\s+/g, ' ').trim()}`;

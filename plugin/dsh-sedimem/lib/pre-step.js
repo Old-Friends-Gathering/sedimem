@@ -1,7 +1,6 @@
 // pre-step.js —— 把「每步注入」注册到宿主（v0.4 D2）。
 //
-// 内容组装在 ./inject-core.js（由 scripts/sync-plugin.sh 从
-// versions/v0.4/src/render/inject.js 复制，勿手改）；本文件只负责：
+// ./inject-core.js 直接导出内嵌 src/render/inject.js 的实现。本文件只负责：
 //  1. 读配置开关（inject.enabled，默认关闭）；
 //  2. 用 systemPrompt.context 注册一个「动态 text」槽位；
 //  3. 在 agent/pre-step 事件里刷新缓存（不改 messages）；

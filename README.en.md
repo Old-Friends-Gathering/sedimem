@@ -1,5 +1,5 @@
 > doc-kind: manual
-> doc-version: 1.4
+> doc-version: 1.5
 
 <div align="center">
 
@@ -213,12 +213,12 @@ claude mcp add --scope user memo -e MEMO_HOME=$HOME/.memo -e MEMO_NODE="$(comman
 
 More clients (Antigravity / Gemini CLI / Qwen Code / OpenCode / Cursor / any stdio MCP): registration
 recipes and tested status live in [docs/06 §24](docs/06-usage.md); the machine-readable source of truth is
-`versions/v1.4/configs/clients.json` (`verified` is honest — tested on this machine only; `verifiedLevel` grades it: registered / manual / help-only / docs).
+`versions/v1.5/configs/clients.json` (`verified` is honest — tested on this machine only; `verifiedLevel` grades it: registered / manual / help-only / docs).
 
-Self-check: `bash versions/v1.4/configs/verify-mcp-clients.sh` (per-client sweep) and
-`bash versions/v1.4/configs/verify-three-clients.sh` (official three-step verification, expect `PASS`).
+Self-check: `bash versions/v1.5/configs/verify-mcp-clients.sh` (per-client sweep) and
+`bash versions/v1.5/configs/verify-three-clients.sh` (official three-step verification, expect `PASS`).
 
-Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), identical across all clients.
+Tool surface: 10 `memory_*` + 8 `memory_session_*` (tools/list returns 18), identical across all clients.
 
 </details>
 
@@ -241,7 +241,7 @@ Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), iden
 | `memory_supersede` / `memory_forget` | Replace / delete |
 | `memory_dedupe_scan` / `memory_curate` | Dedupe scan / adjudicate |
 | `memory_scope` | View or switch store scope |
-| `memory_session_*` (7 tools) | Scratch store start / checkpoint / status / close / sweep / brief / segments |
+| `memory_session_*` (8 tools) | Scratch store start / checkpoint / status / close / sweep / list / brief / segments |
 
 </details>
 
@@ -292,7 +292,7 @@ Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), iden
 | `memo session expand --scope session:<id> --segment <segId> [--to-file]` | 按锚点还原原文（仅本地） |
 | `memo session archive --scope session:<id> [--yes]` | 归档整个任务目录 → archive/ |
 | `memo migrate dsh-memory [--db path]` | — |
-| `memo mcp [--surface core|all] [--session-tools]` | MCP server: default all (17 tools); `--surface core` keeps search/write/brief (3) |
+| `memo mcp [--surface core|all] [--session-tools]` | MCP server: default all (18 tools); `--surface core` keeps search/write/brief (3) |
 | `memo inject [--max-chars N] [--allow-untrusted] [--no-audit] [--json]` | Build one injection and audit it as `kind:"inject"` (T2 body withheld by default) |
 | `memo audit verify|anchor [--git] [--json]` | Verify the events.jsonl hash chain / write a local anchor (not tamper-proof vs same UID; no push) |
 | `memo quarantine list|accept|reject [--ids a,b] [--by who] [--json]` | Quarantine stores references only; accept is human-only |
@@ -304,7 +304,7 @@ Tool surface: 10 `memory_*` + 7 `memory_session_*` (tools/list returns 17), iden
 
 ![Five gate layers: quality → security → coverage → docs-drift → pages-verify](docs/shots/diagrams/gates-en.png)
 
-Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 1070 tests and eval I1–I56.
+Local scripts = CI scripts: 15 quality checks + 9 security checks + coverage (lines ≥ 85 / branches ≥ 70 / functions ≥ 90) + docs-drift + pages-verify, plus 1201 tests and eval I1–I56.
 
 ```bash
 node tools/quality-check.mjs && node tools/security-check.mjs && node tools/coverage-gate.mjs
@@ -326,6 +326,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 
 | Version | Theme | Status |
 |---|---|---|
+| **v1.5.0** | Session continuity & auto-capture loop refactor: unified task metadata & closing protection, `memory_session_list` / active tasks in main brief / fused session brief, unambiguous auto-attach & physical-file ownership, `agy` body-step sizing, trust-safe LLM segment T2 materialization & close handoff fallback (#316) | ✅ Released |
 | **v1.4.0** | P0b start: English README/site (English diagrams + `?lang=en` UI) and project-site links in both READMEs | ✅ Released |
 | **v1.4.1** | Periodic auto-capture: scan open tasks every 60s, capture at 30k context without memory tool calls | ✅ Released |
 | **v1.4.2** | Multi-session task stores: auto-register every developing session, watcher captures each session, no manual bind | ✅ Released |
@@ -341,7 +342,7 @@ node tools/quality-check.mjs && node tools/security-check.mjs && node tools/cove
 | v1.0.x | Module refactor + LLM summary layer + nine-page rebuild | ✅ Shipped |
 | Earlier (v0.1–v0.6) | Core layer, semantic lane, pages-verify, etc. | 🔒 Frozen |
 
-`X.Y` gets a new directory; `X.Y.Z` patches in place. The pointer lives in `versions/CURRENT` (currently v1.4).
+`X.Y` gets a new directory; `X.Y.Z` patches in place. The pointer lives in `versions/CURRENT` (currently v1.5).
 
 ## FAQ
 

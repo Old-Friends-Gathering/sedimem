@@ -22,8 +22,8 @@ function makeHome() {
 }
 
 /** items 行工厂（与真相层字段对齐的最小子集）。 */
-function item({ id, title, text, status = 'active', createdAt = '2026-01-01T00:00:00Z' }) {
-  return JSON.stringify({ id, title, text, status, createdAt });
+function item({ id, title, text, status = 'active', trust = 'T1', createdAt = '2026-01-01T00:00:00Z' }) {
+  return JSON.stringify({ id, title, text, status, trust, createdAt });
 }
 
 test('maxChars=100：围栏内收敛，整行丢弃不截半句', async () => {

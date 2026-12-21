@@ -11,13 +11,14 @@ import { defaultPolicy as POLICY } from '../config/policy.js';
 import { invalid, notFound } from '../core/errors.js';
 // session 库写入门禁（v0.6 修复：之前 assertWritableKind 写了但没人调用，fact 仍能落临时库）。
 // lifecycle.js 只静态依赖 core/config/mcp-常量，不依赖 api/*，此处静态 import 无循环。
-import { assertWritableKind, assertSessionOpen } from '../session/lifecycle.js';
+import { isSessionScope, assertWritableKind, assertSessionOpen } from '../session/lifecycle.js';
 // B2：信任派生/污点并集只走 core/trust.js，写路径不自己拼条件。
 import {
   deriveTrust, effectiveTrust, effectiveTaint, weakestTrust, unionTaint, sameTaint,
   isTrustLevel, taintError, normalizeTaint,
 } from '../core/trust.js';
 
+const strictCaptureText = s => String(s ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ');
 
 /**
  * 统一脱敏入口（对抗审核 B1）：text / value / title / source.quote **四个面**都要过一遍，
@@ -51,7 +52,7 @@ function redactInput(svc, input) {
  * 写入。严格按契约动作优先级：hash 命中 → 同 slot 同值 → 同 slot 异值 → created。
  * @returns {{action: string, record: MemoryRecord, supersededId?: string}}
  */
-export async function writeRecord(svc, input) {
+export async function writeRecord(svc, input, { checkActive } = {}) {
   svc._ensureOpen();
   if (!input || typeof input.text !== 'string' || input.text.length === 0) {
     throw invalid('write: input.text (non-empty string) is required');
@@ -68,7 +69,8 @@ export async function writeRecord(svc, input) {
   assertWritableKind(svc.scope, input.kind ?? 'fact', { internal, input });
   // B-03：session 状态为 closed 时拒绝写入（状态以 sessions/<id>.json 为准，缺失按 open；
   // 非 session scope 该检查为 no-op）
-  assertSessionOpen(svc.memoHome, svc.scope);
+  const lifecycleMeta = internal && input.subject === 'session' && input.predicate === 'meta';
+  if (!lifecycleMeta) assertSessionOpen(svc.memoHome, svc.scope);
   // 投毒防线：可疑输入打标（I5）——写入成功但不进 brief。
   // 检测来自 hygiene/suspicious.js（归一化 + 启发式），pattern 单一来源 POLICY.suspiciousPatterns；
   // 启发式开关 POLICY.suspiciousHeuristics（缺省全 true）。
@@ -98,13 +100,13 @@ export async function writeRecord(svc, input) {
   if (warnings.some((w) => w.code === 'E_RECORD_LONG') && !tags.includes('long-form')) tags.push('long-form');
 
   // B2（docs/02 §3.24）：普通写路径不得自报 T0/T1。显式 trust 非法 fail-loud；
-  // 合法显式值也不采信——真实等级恒由 deriveTrust(mode:'write') 给出（T2）。
+  // 允许显式降低到 T3，不能高于写入来源的默认等级。
   if (input.trust !== undefined && !isTrustLevel(input.trust)) {
     throw invalid(`write: trust must be one of T0|T1|T2|T3, got ${JSON.stringify(input.trust)}`);
   }
   const trustProblem = taintError(input.taint);
   if (trustProblem) throw invalid(`write: ${trustProblem}`);
-  const trust = deriveTrust({ source: writeInput.source, tags }, { mode: 'write' });
+  const trust = weakestTrust(deriveTrust({ source: writeInput.source, tags }, { mode: 'write' }), input.trust);
   const candidate = createRecord({
     ...writeInput,
     tags,
@@ -123,14 +125,22 @@ export async function writeRecord(svc, input) {
     svc._inScopeLock = true;
     try {
       await svc._refreshIncremental();
+      checkActive?.();
+      if (!lifecycleMeta) assertSessionOpen(svc.memoHome, svc.scope);
 
       // candidates: 同 scope 且允许参与判定的记录（active + disputed）
       const candidates = [...svc._records.values()].filter(
         (r) => r.status === 'active' || r.status === 'disputed',
       );
 
-      const gate = decideWrite(candidate, candidates, { clock: svc.clock });
+      let gate = decideWrite(candidate, candidates, { clock: svc.clock });
       if (!gate || !gate.action) throw invalid('write: decideWrite returned no action');
+      // 相似度不能证明两个段支持同一决定，尤其是只改了一个数值的改写。
+      if (candidate.source.agent === 'capture' && candidate.tags.some(tag => tag.startsWith('from-segment:'))
+          && ['noop_same_value', 'noop_duplicate'].includes(gate.action)
+          && strictCaptureText(candidate.text) !== strictCaptureText(gate.record.text)) {
+        gate = { action: 'created', record: candidate, reason: 'distinct capture text' };
+      }
       let record = gate.record ?? candidate;
       // B2：supersede 的新版本必须继承旧记录的污点并取并集（taint 单调不减），
       // trust 取两侧更弱者，禁止借「覆盖写」把 T2 洗成 T0。
@@ -165,8 +175,13 @@ export async function writeRecord(svc, input) {
           // 给已有记录追加一次 v+1 快照（真相层多一行，但 taint 语义正确）。
           const mergedTaint = unionTaint(record.taint, candidate.taint);
           let outRecord = record;
-          if (!sameTaint(mergedTaint, record.taint)) {
-            outRecord = withPatch(record, { taint: mergedTaint });
+          // 同一决定可能由多个段共同支持。撤回一个段不能撤回另一个段的证据。
+          const captured = isSessionScope(svc.scope) && candidate.source.agent === 'capture'
+            && record.source?.agent === 'capture' && strictCaptureText(candidate.text) === strictCaptureText(record.text);
+          const mergedTags = captured ? [...new Set([...record.tags, ...candidate.tags])] : record.tags;
+          const trust = captured ? weakestTrust(record.trust, candidate.trust) : record.trust;
+          if (!sameTaint(mergedTaint, record.taint) || mergedTags.length !== record.tags.length || trust !== record.trust) {
+            outRecord = withPatch(record, { tags: mergedTags, trust, ...(mergedTaint.length ? { taint: mergedTaint } : {}) });
             await svc._commit(outRecord, 'write', { action: gate.action, reason: 'taint-merged' });
           }
           // 每次写操作必返回 action —— hook 静默失败防线。
@@ -198,7 +213,19 @@ export async function writeRecord(svc, input) {
 }
 
 /** 人工 supersede：新记录 + 旧记录追加 superseded 版本 */
-export async function supersedeRecord(svc, { oldId, value, text, title, source, reason, taint }) {
+export async function supersedeRecord(svc, input) {
+  if (!isSessionScope(svc.scope)) return supersedeOpenRecord(svc, input);
+  return withLock(svc.memoHome, async () => {
+    assertSessionOpen(svc.memoHome, svc.scope);
+    svc._inScopeLock = true;
+    try {
+      await svc._refreshIncremental();
+      return await supersedeOpenRecord(svc, input);
+    } finally { svc._inScopeLock = false; }
+  });
+}
+
+async function supersedeOpenRecord(svc, { oldId, value, text, title, source, reason, taint }) {
   svc._ensureOpen();
   const old = svc._records.get(oldId);
   if (!old) throw notFound(`supersede: record ${oldId} not found`);

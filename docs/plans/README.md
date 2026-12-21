@@ -5,6 +5,7 @@
 
 | 计划 | 对应需求 | 状态 | 覆盖版本 |
 |---|---|---|---|
+| [`v1.5.0-session-continuity.md`](v1.5.0-session-continuity.md) | issue [#316](https://github.com/Old-Friends-Gathering/sedimem/issues/316)：会话连续性与自动捕获闭环重构（统一任务元数据与关闭期保护 / 跨会话接力与 `memory_session_list` / 四宿主自动发现与物理文件排他 / `agy` 正文步计量 / LLM 段 T2 安全物化与收官闭环） | 验收就绪（待 PR 合并） | v1.5.0 |
 | [`v1.4.7-agy-capture-fixes.md`](v1.4.7-agy-capture-fixes.md) | issue [#313](https://github.com/Old-Friends-Gathering/sedimem/issues/313)：agy 会话序号有洞被切成碎段 + 自动捕获未套 `MEMO_LLM_*` 覆盖恒回落规则模式 + agy 状态枚举按 1.6.0 核实（CLEARED 照常读、INTERRUPTED 不越界） | 已合并（PR #314） | v1.4.7 |
 | [`v1.4.6-exit-graph-hygiene.md`](v1.4.6-exit-graph-hygiene.md) | issue [#295](https://github.com/Old-Friends-Gathering/sedimem/issues/295)：MCP server SIGHUP 不走收尾 + `/api/graph` 的 supersedes「记录自身字段」来源恒取不到 + 三条日历依赖用例修正 + CodeQL 旧告警 dismiss + 净减 17 行去重腾 Q2 余量 | 已合并（PR #297） | v1.4.6 |
 | [`v1.4.5-close-flush-graph-await.md`](v1.4.5-close-flush-graph-await.md) | issue [#292](https://github.com/Old-Friends-Gathering/sedimem/issues/292)：`/api/graph` 补 `service.get` 的 await（disputed-with 边）+ MCP server 退出 flush 缓存缺陷 + CodeQL 告警清理 | 已合并（PR #293） | v1.4.5 |
